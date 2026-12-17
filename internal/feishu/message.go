@@ -46,6 +46,13 @@ func ConversationKey(m *Message) string {
 	if thread == "" {
 		thread = m.ParentID
 	}
+	// A top-level group message that mentions the bot is a potential topic
+	// root: Feishu does not attach thread_id/root_id to it until the first
+	// reply, so key it by its own message_id. Replies carry root_id equal to
+	// that message_id and continue the same session.
+	if thread == "" && len(m.Mentions) > 0 && m.MessageID != "" {
+		thread = m.MessageID
+	}
 	if thread != "" {
 		return fmt.Sprintf("group:%s:thread:%s", m.ChatID, thread)
 	}

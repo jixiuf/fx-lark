@@ -524,9 +524,19 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	promptText, images := b.buildPrompt(ctx, msg, text)
 	promptText, images, injectedRootID := b.injectTopicRoot(ctx, conv, msg, promptText, images)
 	result, err := conv.sess.Prompt(ctx, promptText, images, rep.Append)
-	if err == nil && injectedRootID != "" {
-		if err := b.store.MarkTopicRoot(conv.key, injectedRootID); err != nil {
-			b.logger.Printf("[%s] mark topic root %s failed: %v", conv.key, injectedRootID, err)
+	if err == nil {
+		rootID := injectedRootID
+		if rootID == "" && strings.Contains(conv.key, ":thread:") && msg.MessageID != "" &&
+			msg.RootID == "" && msg.ThreadID == "" && msg.ParentID == "" &&
+			strings.HasSuffix(conv.key, ":"+msg.MessageID) {
+			// The top-level mention was processed in its own topic session;
+			// remember it as the root so replies do not inject it again.
+			rootID = msg.MessageID
+		}
+		if rootID != "" {
+			if err := b.store.MarkTopicRoot(conv.key, rootID); err != nil {
+				b.logger.Printf("[%s] mark topic root %s failed: %v", conv.key, rootID, err)
+			}
 		}
 	}
 	finishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

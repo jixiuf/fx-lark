@@ -34,7 +34,8 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 | 场景 | 会话 key |
 | --- | --- |
 | 单聊 | `p2p:<sender_open_id>` |
-| 群聊（非话题） | `group:<chat_id>` |
+| 群聊普通消息（未 @机器人，open 策略） | `group:<chat_id>` |
+| 群聊里 @机器人的顶层消息（潜在话题首句） | `group:<chat_id>:thread:<message_id>` |
 | 群聊话题 / 回复串 | `group:<chat_id>:thread:<thread_id / root_id / parent_id>` |
 
 引用/回复消息：事件本身不包含被引用正文，只有 `parent_id` / `root_id`；桥接收到后调用飞书获取消息接口拉取被引用消息内容，并以 `[引用消息] ... [当前消息] ...` 的形式附在 prompt 前传给 fx（拉取失败时退回原消息文本），引用消息里的图片也会一并拉取。

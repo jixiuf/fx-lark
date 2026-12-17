@@ -18,6 +18,17 @@ func TestConversationKey(t *testing.T) {
 	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1", RootID: "om_r"}); got != "group:oc_1:thread:om_r" {
 		t.Fatalf("root thread key = %q", got)
 	}
+	// A top-level group message mentioning the bot is its own potential topic.
+	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1", MessageID: "om_1", Mentions: []Mention{{OpenID: "ou_bot"}}}); got != "group:oc_1:thread:om_1" {
+		t.Fatalf("mention root key = %q", got)
+	}
+	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1", MessageID: "om_1"}); got != "group:oc_1" {
+		t.Fatalf("plain group key = %q", got)
+	}
+	// Replies to the mention root share its session.
+	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1", MessageID: "om_2", RootID: "om_1"}); got != "group:oc_1:thread:om_1" {
+		t.Fatalf("reply to root key = %q", got)
+	}
 }
 
 func TestIsMentioned(t *testing.T) {
