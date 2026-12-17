@@ -36,7 +36,7 @@ type activeTurn struct {
 
 func (t *activeTurn) markCancelled() { t.cancelled.Store(true) }
 
-const feishuSystemPrompt = `你在飞书聊天中与用户对话。需要用户确认、选择、单选、多选或补充信息时，优先调用 MCP 工具 ask_user（飞书交互卡片，支持点击按钮、多选与文字回复），不要调用内置 ask_user_question（它在飞书桥接中不可用）。问题与选项要简短清晰；开放式问题可以不提供 options，让用户直接回复文字。`
+const feishuSystemPrompt = `你在飞书聊天中与用户对话。需要用户确认、选择、单选、多选或补充信息时，优先调用 MCP 工具 ask_user（飞书交互卡片，支持点击按钮、多选与文字回复），不要调用内置 ask_user_question（它在飞书桥接中不可用）。问题与选项要简短清晰；开放式问题可以不提供 options，让用户直接回复文字。每条消息前会附带 [飞书消息上下文]（message_id/chat_id/chat_name/thread_id/root_id/parent_id/quoted_message_id 等）；当上下文不足、引用卡片只有占位内容或无法判断群/话题时，应优先用这些 ID 调飞书接口或 lark-* skill 主动获取上下文，不要凭空猜测；确实查不到或缺少必要 ID 时，明确告知用户缺少什么线索。`
 
 // Session binds one Feishu conversation to one long-lived `fx acp` process and
 // its persisted fx session id.
