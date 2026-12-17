@@ -1,15 +1,16 @@
 package config
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/BurntSushi/toml"
 )
 
 func TestWriteTemplateContainsAllFields(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
+	path := filepath.Join(t.TempDir(), "config.toml")
 	got, err := WriteTemplate(path, false)
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +30,7 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	var parsed map[string]any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if err := toml.Unmarshal(raw, &parsed); err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range []string{
@@ -53,7 +54,7 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 	if defaultApp["domain"] != "feishu" || defaultApp["permissionMode"] != "auto" || defaultApp["groupPolicy"] != "mention" {
 		t.Fatalf("default app values = %#v", defaultApp)
 	}
-	if defaultApp["system_prompt"] != DefaultSystemPrompt {
+	if strings.TrimSpace(defaultApp["system_prompt"].(string)) != DefaultSystemPrompt {
 		t.Fatalf("template system_prompt should contain the editable default prompt")
 	}
 	if parsed["streaming"] != true || parsed["fxBin"] != "fx" || parsed["mcp"] != "all" || parsed["skills"] != "all" {

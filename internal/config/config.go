@@ -8,52 +8,54 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/BurntSushi/toml"
 )
 
 // GroupConfig holds per-chat prompt additions for one app. The map is keyed
 // by Feishu chat_id (oc_...) and works for both group chats and p2p chats.
 type GroupConfig struct {
-	SystemPrompt string `json:"system_prompt,omitempty"`
+	SystemPrompt string `toml:"system_prompt,omitempty"`
 }
 
-// AppConfig is one Feishu/Lark application entry under "apps" in config.json.
+// AppConfig is one Feishu/Lark application entry under "apps" in config.toml.
 type AppConfig struct {
-	AppID          string `json:"appId"`
-	AppSecret      string `json:"appSecret"`
-	Domain         string `json:"domain,omitempty"`
-	PermissionMode string `json:"permissionMode,omitempty"`
-	GroupPolicy    string `json:"groupPolicy,omitempty"`
-	SystemPrompt   string `json:"system_prompt,omitempty"`
+	AppID          string `toml:"appId"`
+	AppSecret      string `toml:"appSecret"`
+	Domain         string `toml:"domain,omitempty"`
+	PermissionMode string `toml:"permissionMode,omitempty"`
+	GroupPolicy    string `toml:"groupPolicy,omitempty"`
+	SystemPrompt   string `toml:"system_prompt,omitempty"`
 	// Groups is keyed by chat_id (oc_...): group chat or p2p chat with the bot.
-	Groups map[string]GroupConfig `json:"groups,omitempty"`
+	Groups map[string]GroupConfig `toml:"groups,omitempty"`
 }
 
 // Config is the fx-lark configuration. Values are read from
-// ~/.fx-lark/config.json (or --config) and can be overridden by FX_LARK_*
+// ~/.fx-lark/config.toml (or --config) and can be overridden by FX_LARK_*
 // environment variables. The selected app (default key "default" or via
 // --lark-appid) supplies AppID, AppSecret, Domain, PermissionMode and
 // GroupPolicy.
 type Config struct {
-	Apps               map[string]AppConfig `json:"apps"`
-	Workspace          string               `json:"workspace"`
-	Streaming          *bool                `json:"streaming,omitempty"`
-	ReactEmoji         string               `json:"reactEmoji,omitempty"`
-	QuestionTimeoutSec int                  `json:"questionTimeoutSec,omitempty"`
-	MCP                string               `json:"mcp,omitempty"`
-	Skills             string               `json:"skills,omitempty"`
-	FXBin              string               `json:"fxBin"`
-	StatePath          string               `json:"statePath"`
-	Debug              bool                 `json:"debug,omitempty"`
+	Apps               map[string]AppConfig `toml:"apps"`
+	Workspace          string               `toml:"workspace"`
+	Streaming          *bool                `toml:"streaming,omitempty"`
+	ReactEmoji         string               `toml:"reactEmoji,omitempty"`
+	QuestionTimeoutSec int                  `toml:"questionTimeoutSec,omitempty"`
+	MCP                string               `toml:"mcp,omitempty"`
+	Skills             string               `toml:"skills,omitempty"`
+	FXBin              string               `toml:"fxBin"`
+	StatePath          string               `toml:"statePath"`
+	Debug              bool                 `toml:"debug,omitempty"`
 
-	// Resolved from Apps + selector/env; never read from JSON directly.
-	AppName         string            `json:"-"`
-	AppID           string            `json:"-"`
-	AppSecret       string            `json:"-"`
-	Domain          string            `json:"-"`
-	PermissionMode  string            `json:"-"`
-	GroupPolicy     string            `json:"-"`
-	AppSystemPrompt string            `json:"-"`
-	GroupPrompts    map[string]string `json:"-"`
+	// Resolved from Apps + selector/env; never read from TOML directly.
+	AppName         string            `toml:"-"`
+	AppID           string            `toml:"-"`
+	AppSecret       string            `toml:"-"`
+	Domain          string            `toml:"-"`
+	PermissionMode  string            `toml:"-"`
+	GroupPolicy     string            `toml:"-"`
+	AppSystemPrompt string            `toml:"-"`
+	GroupPrompts    map[string]string `toml:"-"`
 }
 
 // DefaultSystemPrompt is the bridge's default client system prompt written
@@ -109,41 +111,19 @@ func HomeDir() string {
 }
 
 func DefaultConfigPath() string {
-	return filepath.Join(HomeDir(), ".fx-lark", "config.json")
+	return filepath.Join(HomeDir(), ".fx-lark", "config.toml")
 }
 
 func DefaultStatePath() string {
 	return filepath.Join(HomeDir(), ".fx-lark", "state.json")
 }
 
-type templateGroup struct {
-	SystemPrompt string `json:"system_prompt"`
+func tomlQuote(s string) string {
+	raw, _ := json.Marshal(s)
+	return string(raw)
 }
 
-type templateApp struct {
-	AppID          string                   `json:"appId"`
-	AppSecret      string                   `json:"appSecret"`
-	Domain         string                   `json:"domain"`
-	PermissionMode string                   `json:"permissionMode"`
-	GroupPolicy    string                   `json:"groupPolicy"`
-	SystemPrompt   string                   `json:"system_prompt"`
-	Groups         map[string]templateGroup `json:"groups"`
-}
-
-type templateConfig struct {
-	Apps               map[string]templateApp `json:"apps"`
-	Workspace          string                 `json:"workspace"`
-	Streaming          bool                   `json:"streaming"`
-	ReactEmoji         string                 `json:"reactEmoji"`
-	QuestionTimeoutSec int                    `json:"questionTimeoutSec"`
-	MCP                string                 `json:"mcp"`
-	Skills             string                 `json:"skills"`
-	FXBin              string                 `json:"fxBin"`
-	StatePath          string                 `json:"statePath"`
-	Debug              bool                   `json:"debug"`
-}
-
-// WriteTemplate writes a config.json template that explicitly lists every
+// WriteTemplate writes a config.toml template that explicitly lists every
 // supported field (including empty values) for easy editing.
 func WriteTemplate(path string, force bool) (string, error) {
 	if path == "" {
@@ -159,33 +139,34 @@ func WriteTemplate(path string, force bool) (string, error) {
 			return "", err
 		}
 	}
-	tpl := templateConfig{
-		Apps: map[string]templateApp{
-			"default": {
-				AppID:          "",
-				AppSecret:      "",
-				Domain:         DomainFeishu,
-				PermissionMode: "auto",
-				GroupPolicy:    "mention",
-				SystemPrompt:   DefaultSystemPrompt,
-				Groups:         map[string]templateGroup{},
-			},
-		},
-		Workspace:          "",
-		Streaming:          true,
-		ReactEmoji:         "Get",
-		QuestionTimeoutSec: 600,
-		MCP:                "all",
-		Skills:             "all",
-		FXBin:              "fx",
-		StatePath:          "~/.fx-lark/state.json",
-		Debug:              false,
-	}
-	raw, err := json.MarshalIndent(tpl, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	raw = append(raw, '\n')
+	var b strings.Builder
+	b.WriteString("# fx-lark configuration\n")
+	b.WriteString("# 多行 system_prompt 可使用 TOML 多行字符串 \"\"\"...\"\"\"\n\n")
+	fmt.Fprintf(&b, "workspace = %s\n", tomlQuote(""))
+	fmt.Fprintf(&b, "streaming = true\n")
+	fmt.Fprintf(&b, "reactEmoji = %s\n", tomlQuote("Get"))
+	fmt.Fprintf(&b, "questionTimeoutSec = 600\n")
+	fmt.Fprintf(&b, "mcp = %s\n", tomlQuote("all"))
+	fmt.Fprintf(&b, "skills = %s\n", tomlQuote("all"))
+	fmt.Fprintf(&b, "fxBin = %s\n", tomlQuote("fx"))
+	fmt.Fprintf(&b, "statePath = %s\n", tomlQuote("~/.fx-lark/state.json"))
+	fmt.Fprintf(&b, "debug = false\n\n")
+	b.WriteString("[apps.default]\n")
+	fmt.Fprintf(&b, "appId = %s\n", tomlQuote(""))
+	fmt.Fprintf(&b, "appSecret = %s\n", tomlQuote(""))
+	fmt.Fprintf(&b, "domain = %s\n", tomlQuote(DomainFeishu))
+	fmt.Fprintf(&b, "permissionMode = %s\n", tomlQuote("auto"))
+	fmt.Fprintf(&b, "groupPolicy = %s\n", tomlQuote("mention"))
+	b.WriteString("system_prompt = \"\"\"\n")
+	b.WriteString(DefaultSystemPrompt)
+	b.WriteString("\n\"\"\"\n\n")
+	b.WriteString("[apps.default.groups]\n")
+	b.WriteString("# 按 chat_id（群聊或单聊的 oc_...）追加系统提示，例如：\n")
+	b.WriteString("# [apps.default.groups.oc_chat_id]\n")
+	b.WriteString("# system_prompt = \"\"\"\n")
+	b.WriteString("# 该群/单聊的追加提示\n")
+	b.WriteString("# \"\"\"\n")
+	raw := []byte(b.String())
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
@@ -222,11 +203,11 @@ func Load(path, selector string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	if err := json.Unmarshal(raw, cfg); err != nil {
+	if err := toml.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if len(cfg.Apps) == 0 {
-		return nil, fmt.Errorf("%s: no apps configured; add \"apps\": {\"default\": {\"appId\": ..., \"appSecret\": ...}}", path)
+		return nil, fmt.Errorf("%s: no apps configured; add [apps.default] with appId/appSecret", path)
 	}
 
 	if selector == "" {

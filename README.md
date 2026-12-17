@@ -59,49 +59,61 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 
 ### 2. 配置
 
+配置文件为 TOML：`~/.fx-lark/config.toml`（权限 600）。多行 `system_prompt` 可直接使用 TOML 多行字符串 `"""..."""`。
+
 可用 `fx-lark init` 生成包含全部默认字段的配置模板（文件已存在时默认不覆盖，可加 `--force`）：
 
 ```bash
 fx-lark init
 # 或指定路径
-fx-lark init --config ~/.fx-lark/config.json
+fx-lark init --config ~/.fx-lark/config.toml
 ```
 
-模板生成的 `~/.fx-lark/config.json`（权限 600）结构如下，所有字段即使为空也会显式列出，方便手动编辑：
+模板生成的 `~/.fx-lark/config.toml` 结构如下，所有字段即使为空也会显式列出，方便手动编辑：
 
-```json
-{
-  "apps": {
-    "default": {
-      "appId": "cli_xxxxxxxx",
-      "appSecret": "<从飞书开发者后台 凭证与基础信息 复制>",
-      "domain": "feishu",
-      "permissionMode": "auto",
-      "groupPolicy": "mention",
-      "system_prompt": "桥接注入的系统提示（默认模板已写入飞书提示，可自由修改或清空）",
-      "groups": {
-        "oc_6f072508aa1c10f8e327664cb920c6e2": {
-          "system_prompt": "这是测试群，额外说明……"
-        },
-        "oc_p2p_chat_id": {
-          "system_prompt": "这是与助手的单聊，额外说明……"
-        }
-      }
-    },
-    "helper": {
-      "appId": "cli_xxxxxxxx",
-      "appSecret": "<另一个应用的 secret>",
-      "domain": "feishu",
-      "permissionMode": "ask",
-      "groupPolicy": "open"
-    }
-  },
-  "streaming": true,
-  "fxBin": "fx"
-}
+```toml
+workspace = ""
+streaming = true
+reactEmoji = "Get"
+questionTimeoutSec = 600
+mcp = "all"
+skills = "all"
+fxBin = "fx"
+statePath = "~/.fx-lark/state.json"
+debug = false
+
+[apps.default]
+appId = "cli_xxxxxxxx"
+appSecret = "<从飞书开发者后台 凭证与基础信息 复制>"
+domain = "feishu"
+permissionMode = "auto"
+groupPolicy = "mention"
+system_prompt = """
+你在飞书聊天中与用户对话……
+（模板会写入完整的默认飞书提示，可自由修改或清空）
+"""
+
+# 按 chat_id 追加提示；群聊和单聊（p2p）都有 oc_ 开头的 chat_id，都可以放这里
+[apps.default.groups.oc_group_chat_id]
+system_prompt = """
+这是测试群，额外说明……
+"""
+
+[apps.default.groups.oc_p2p_chat_id]
+system_prompt = """
+这是与助手的单聊，额外说明……
+"""
+
+[apps.helper]
+appId = "cli_yyyyyyyy"
+appSecret = "<另一个应用的 secret>"
+domain = "feishu"
+permissionMode = "ask"
+groupPolicy = "open"
+system_prompt = ""
 ```
 
-默认使用 `apps.default`；可用 `--lark-appid helper` 指定 `apps` 中的 key，也可直接填 `appId`（如 `--lark-appid cli_xxxxxxxx`）。`domain`、`permissionMode`、`groupPolicy` 都在各自 app 配置内。
+默认使用 `apps.default`；可用 `--lark-appid helper` 指定 `apps` 中的 key，也可直接填 `appId`（如 `--lark-appid cli_xxxxxxxx`）。`domain`、`permissionMode`、`groupPolicy`、`system_prompt`、`groups` 都在各自 app 配置内。
 
 也可用环境变量覆盖：`FX_LARK_APP_ID`、`FX_LARK_APP_SECRET`、`FX_LARK_DOMAIN`、`FX_LARK_WORKSPACE`、`FX_LARK_PERMISSION_MODE`、`FX_LARK_GROUP_POLICY`、`FX_LARK_FX_BIN`、`FX_LARK_STATE_PATH`、`FX_LARK_REACT_EMOJI`、`FX_LARK_QUESTION_TIMEOUT_SEC`、`FX_LARK_MCP`、`FX_LARK_SKILLS`、`FX_LARK_DEBUG=1`（凭证/domain 环境变量覆盖当前选中 app 的值）。
 
@@ -109,20 +121,8 @@ fx-lark init --config ~/.fx-lark/config.json
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `apps` | - | 多应用配置，key 为应用名（默认使用 `default`），每项含 `appId` / `appSecret` / `domain` / `permissionMode` / `groupPolicy` / `system_prompt` / `groups` |
-| `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
-| `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示 |
-| `groups`（app 内） | - | 按 `chat_id` 指定追加提示：`{"oc_xxx": {"system_prompt": "..."}}`。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头），都可以放这里**；在 app 级 `system_prompt` 之后按顺序拼接，不是覆盖 |
-
-关于“两层”系统提示词：
-
-1. **fx 自身内置提示词**：由 fx 本体提供（编码助手身份、工具规则、安全规则等），ACP 的 `systemPromptMode` 目前只支持 `append`，桥接无法覆盖或删除它。
-2. **桥接注入的 client prompt**：即本配置里的 `system_prompt`（加上当前 chat 的 `groups.<chat_id>.system_prompt`）。这部分现在完全由配置决定，桥接不再自动追加任何默认内容；你修改或清空配置即可完全控制这一层。新的 client prompt 在创建新 fx session 时生效，已有会话需 `/new`。
-
-说明：飞书的单聊同样有 `chat_id`。每条消息的 `[飞书消息上下文]` 里会显示 `chat_type=p2p` 和对应的 `chat_id=oc_...`；如果要给与某助手的单聊加专属提示，就把这个 `oc_...` 作为 key 放进 `groups`（例如 `groups["oc_p2p_chat_id"].system_prompt`），效果与群聊配置完全相同。
+| `apps`（表） | - | 多应用配置，如 `[apps.default]` / `[apps.helper]`，key 为应用名（默认使用 `default`），每项含 `appId` / `appSecret` / `domain` / `permissionMode` / `groupPolicy` / `system_prompt` / `groups` |
 | `workspace` | 启动时当前目录 | `fx acp` 的工作目录；可用 `/workspace` 按会话切换 |
-| `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto` / `ask` / `full-access` |
-| `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人；`open` 表示群里所有消息都处理（需后台开通“获取群组中所有消息”权限） |
 | `streaming` | `true` | CardKit 流式卡片；关闭后完成时一次性回复卡片 |
 | `reactEmoji` | `Get` | 收到消息后先点的表情回执（`none`/`off` 关闭） |
 | `questionTimeoutSec` | `600` | 交互问题卡片等待回答的超时秒数 |
@@ -131,6 +131,18 @@ fx-lark init --config ~/.fx-lark/config.json
 | `fxBin` | `fx` | fx 可执行文件路径 |
 | `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
+| `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
+| `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto` / `ask` / `full-access` |
+| `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人；`open` 表示群里所有消息都处理（需后台开通“获取群组中所有消息”权限） |
+| `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示。多行内容使用 TOML `"""..."""` |
+| `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 指定追加提示。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头），都可以放这里**；在 app 级 `system_prompt` 之后按顺序拼接，不是覆盖 |
+
+关于“两层”系统提示词：
+
+1. **fx 自身内置提示词**：由 fx 本体提供（编码助手身份、工具规则、安全规则等），ACP 的 `systemPromptMode` 目前只支持 `append`，桥接无法覆盖或删除它。
+2. **桥接注入的 client prompt**：即本配置里的 `system_prompt`（加上当前 chat 的 `groups.<chat_id>.system_prompt`）。这部分现在完全由配置决定，桥接不再自动追加任何默认内容；你修改或清空配置即可完全控制这一层。新的 client prompt 在创建新 fx session 时生效，已有会话需 `/new`。
+
+说明：飞书的单聊同样有 `chat_id`。每条消息的 `[飞书消息上下文]` 里会显示 `chat_type=p2p` 和对应的 `chat_id=oc_...`；如果要给与某助手的单聊加专属提示，就把这个 `oc_...` 作为 key 放进 `groups`（例如 `[apps.default.groups.oc_p2p_chat_id]`），效果与群聊配置完全相同。
 
 ### 3. 构建与运行
 
@@ -238,7 +250,7 @@ FX_LARK_LIVE_TEST=1 go test ./internal/fxsession -run TestLivePrompt -v
 
 ```text
 main.go                       入口、信号处理
-internal/config/              配置加载（apps 多应用 config.json / 环境变量）
+internal/config/              配置加载（apps 多应用 config.toml / 环境变量）
 internal/state/               conversation → fx session 绑定持久化
 internal/feishu/              飞书事件模型、消息解析、开放平台 HTTP 客户端
 internal/card/                飞书 2.0 卡片 JSON（回复卡、问题选择卡）
@@ -255,4 +267,4 @@ internal/bridge/              消息路由、去重、命令、待回答问题�
 - 群聊 `open` 策略需要飞书后台额外开通“获取群组中所有消息”权限
 - 尚未实现 `/model`、`/thinking`、历史会话卡片选择、卡片按钮交互式回调等
 - 长回复写入卡片超过飞书卡片大小上限时会回退为分片文本消息
-- 建议不要把 `~/.fx-lark/config.json`、`~/.fx-lark/state.json` 提交到仓库
+- 建议不要把 `~/.fx-lark/config.toml`、`~/.fx-lark/state.json` 提交到仓库

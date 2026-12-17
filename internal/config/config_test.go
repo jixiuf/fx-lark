@@ -9,7 +9,7 @@ import (
 
 func writeConfig(t *testing.T, home, content string) string {
 	t.Helper()
-	path := filepath.Join(home, ".fx-lark", "config.json")
+	path := filepath.Join(home, ".fx-lark", "config.toml")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -35,13 +35,20 @@ func TestLoadMultiApps(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	clearEnv(t)
-	path := writeConfig(t, home, `{
-	  "apps": {
-	    "default": {"appId": "cli_default", "appSecret": "sec_default"},
-	    "helper": {"appId": "cli_helper", "appSecret": "sec_helper", "domain": "lark", "permissionMode": "ask", "groupPolicy": "open"}
-	  },
-	  "workspace": "~/proj"
-	}`)
+	path := writeConfig(t, home, `
+workspace = "~/proj"
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+
+[apps.helper]
+appId = "cli_helper"
+appSecret = "sec_helper"
+domain = "lark"
+permissionMode = "ask"
+groupPolicy = "open"
+`)
 
 	def, err := Load(path, "")
 	if err != nil {
@@ -82,15 +89,24 @@ func TestLoadNoAppsAndMissingSecret(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	clearEnv(t)
-	path := writeConfig(t, home, `{"apps": {}}`)
+	path := writeConfig(t, home, `
+[apps]
+`)
 	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "no apps configured") {
 		t.Fatalf("empty apps err = %v", err)
 	}
-	path = writeConfig(t, home, `{"apps": {"other": {"appId": "cli_other", "appSecret": "s"}}}`)
+	path = writeConfig(t, home, `
+[apps.other]
+appId = "cli_other"
+appSecret = "s"
+`)
 	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), `app "default" not found`) {
 		t.Fatalf("missing default err = %v", err)
 	}
-	path = writeConfig(t, home, `{"apps": {"default": {"appId": "cli_default"}}}`)
+	path = writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+`)
 	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "appId/appSecret not configured") {
 		t.Fatalf("missing secret err = %v", err)
 	}
@@ -100,25 +116,25 @@ func TestLoadSystemPrompts(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	clearEnv(t)
-	path := writeConfig(t, home, `{
-	  "apps": {
-	    "default": {
-	      "appId": "cli_default",
-	      "appSecret": "sec_default",
-	      "system_prompt": "app prompt",
-	      "groups": {
-	        "oc_group1": {"system_prompt": "group prompt"},
-	        "oc_p2p_chat": {"system_prompt": "p2p prompt"},
-	        "oc_empty": {}
-	      }
-	    },
-	    "other": {
-	      "appId": "cli_other",
-	      "appSecret": "sec_other",
-	      "system_prompt": "other app prompt"
-	    }
-	  }
-	}`)
+	path := writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+system_prompt = "app prompt"
+
+[apps.default.groups.oc_group1]
+system_prompt = "group prompt"
+
+[apps.default.groups.oc_p2p_chat]
+system_prompt = "p2p prompt"
+
+[apps.default.groups.oc_empty]
+
+[apps.other]
+appId = "cli_other"
+appSecret = "sec_other"
+system_prompt = "other app prompt"
+`)
 	cfg, err := Load(path, "")
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +164,11 @@ func TestLoadEnvOverridesSelectedApp(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	clearEnv(t)
-	path := writeConfig(t, home, `{"apps": {"default": {"appId": "cli_default", "appSecret": "sec_default"}}}`)
+	path := writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+`)
 	t.Setenv("FX_LARK_APP_SECRET", "env_secret")
 	cfg, err := Load(path, "")
 	if err != nil {

@@ -35,7 +35,7 @@ Commands:
   help [command] 显示帮助
 
 通用 flags（serve / list-mcp / list-skills）:
-  --config <path>       配置文件路径（默认 ~/.fx-lark/config.json 或 FX_LARK_CONFIG）
+  --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
   --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
   --mcp <spec>          启用的 MCP：all（默认）/ none / a,b / all,-a
   --skills <spec>       启用的 skills：all（默认）/ none / a,b / all,-a
@@ -67,13 +67,17 @@ MCP / Skills 过滤语法（大小写不敏感）:
   修改过滤后请重启 serve 并对已有会话发送 /new。
 
 配置与环境变量:
-  ~/.fx-lark/config.json 通过 "apps" 配置多个飞书应用，例如:
-    {"apps": {"default": {"appId": "cli_xxx", "appSecret": "...", "domain": "feishu",
-                          "permissionMode": "auto", "groupPolicy": "mention",
-                          "system_prompt": "桥接注入的完整系统提示（默认模板已写入飞书提示，可自由修改或清空）",
-                          "groups": {"oc_xxx": {"system_prompt": "该群的追加系统提示"}}},
-              "helper":  {"appId": "cli_yyy", "appSecret": "...", "domain": "feishu",
-                          "permissionMode": "ask", "groupPolicy": "open"}}}
+  ~/.fx-lark/config.toml（TOML；多行 system_prompt 用 """..."""）例如:
+    [apps.default]
+    appId = "cli_xxx"
+    appSecret = "..."
+    domain = "feishu"
+    permissionMode = "auto"
+    groupPolicy = "mention"
+    system_prompt = """桥接注入的完整系统提示（默认模板已写入飞书提示，可自由修改或清空）"""
+
+    [apps.default.groups.oc_xxx]
+    system_prompt = """该群的追加系统提示"""
   permissionMode / groupPolicy / domain / system_prompt / groups 跟随各自 app 配置。
   groups 按 chat_id（oc_ 开头）配置追加提示；群聊和单聊（p2p）都有 chat_id，均放 groups 下。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
@@ -88,10 +92,10 @@ const initUsage = `用法:
   fx-lark init [flags]
 
 生成包含所有默认字段（即使为空）的配置文件模板，方便手动编辑。
-默认写入 ~/.fx-lark/config.json；文件已存在时不覆盖。
+默认写入 ~/.fx-lark/config.toml（TOML）；文件已存在时不覆盖。
 
 Flags:
-  --config <path>   目标配置文件路径（默认 ~/.fx-lark/config.json 或 FX_LARK_CONFIG）
+  --config <path>   目标配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
   --force           覆盖已存在的配置文件
   -h, --help        显示帮助
 `
@@ -102,7 +106,7 @@ const serveUsage = `用法:
 启动飞书长连接，并把消息交给本机 fx acp 处理。
 
 Flags:
-  --config <path>       配置文件路径（默认 ~/.fx-lark/config.json 或 FX_LARK_CONFIG）
+  --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
   --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
   --mcp <spec>          MCP 过滤：all（默认）/ none / a,b / all,-a，如 chrome-devtools,feishu
   --skills <spec>       skills 过滤：all（默认）/ none / a,b / all,-a，如 lark-im,lark-doc
@@ -116,7 +120,7 @@ const listMCPUsage = `用法:
 的项目 servers，并按当前过滤显示 [x]/[ ] 启用状态。
 
 Flags:
-  --config <path>       配置文件路径
+  --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml）
   --lark-appid <name>   选择 apps 中的应用（默认 default）
   --mcp <spec>          MCP 过滤，用于计算启用状态（all / none / a,b / all,-a）
   -h, --help            显示帮助
@@ -128,7 +132,7 @@ const listSkillsUsage = `用法:
 列出全局 skill 根及工作区项目 skills，并按当前过滤显示 [x]/[ ] 启用状态。
 
 Flags:
-  --config <path>       配置文件路径
+  --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml）
   --lark-appid <name>   选择 apps 中的应用（默认 default）
   --skills <spec>       skills 过滤，用于计算启用状态（all / none / a,b / all,-a）
   -h, --help            显示帮助
@@ -275,7 +279,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	fs := newFlagSet("init", initUsage, stderr)
-	configPath := fs.String("config", "", "配置文件路径")
+	configPath := fs.String("config", "", "配置文件路径（默认 ~/.fx-lark/config.toml）")
 	force := fs.Bool("force", false, "覆盖已存在的配置文件")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

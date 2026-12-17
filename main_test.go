@@ -36,7 +36,7 @@ func TestHelpAndVersion(t *testing.T) {
 }
 
 func TestInitCommand(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
+	path := filepath.Join(t.TempDir(), "config.toml")
 	var out, errOut bytes.Buffer
 	code := run([]string{"init", "--config", path}, &out, &errOut)
 	if code != 0 {
