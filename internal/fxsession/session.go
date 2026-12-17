@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -271,9 +272,20 @@ type Image struct {
 	Data     string
 }
 
+// File is one locally saved file attached to a prompt turn. Path is sent as a
+// file:// resource URI; Text carries file contents (or a short description for
+// binary files) so the model can see it directly.
+type File struct {
+	Name     string
+	Path     string
+	MIMEType string
+	Text     string
+}
+
 // Prompt runs one turn and returns the final stop reason. onChunk receives
-// streamed assistant text deltas. images are sent as ACP image content blocks.
-func (s *Session) Prompt(ctx context.Context, text string, images []Image, onChunk func(string)) (PromptResult, error) {
+// streamed assistant text deltas. images/files are sent as ACP image/resource
+// content blocks.
+func (s *Session) Prompt(ctx context.Context, text string, images []Image, files []File, onChunk func(string)) (PromptResult, error) {
 	s.promptMu.Lock()
 	defer s.promptMu.Unlock()
 
@@ -299,23 +311,7 @@ func (s *Session) Prompt(ctx context.Context, text string, images []Image, onChu
 		s.turnMu.Unlock()
 	}()
 
-	blocks := make([]any, 0, 1+len(images))
-	if text != "" {
-		blocks = append(blocks, map[string]any{"type": "text", "text": text})
-	}
-	for _, image := range images {
-		if image.MimeType == "" || image.Data == "" {
-			continue
-		}
-		blocks = append(blocks, map[string]any{
-			"type":     "image",
-			"mimeType": image.MimeType,
-			"data":     image.Data,
-		})
-	}
-	if len(blocks) == 0 {
-		blocks = append(blocks, map[string]any{"type": "text", "text": ""})
-	}
+	blocks := promptBlocks(text, images, files)
 	raw, err := p.Request(ctx, "session/prompt", map[string]any{
 		"sessionId": sessionID,
 		"prompt":    blocks,
@@ -337,6 +333,47 @@ func (s *Session) Prompt(ctx context.Context, text string, images []Image, onChu
 		res.StopReason = "cancelled"
 	}
 	return PromptResult{SessionID: sessionID, StopReason: res.StopReason}, nil
+}
+
+func promptBlocks(text string, images []Image, files []File) []any {
+	blocks := make([]any, 0, 1+len(images)+len(files))
+	if text != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": text})
+	}
+	for _, image := range images {
+		if image.MimeType == "" || image.Data == "" {
+			continue
+		}
+		blocks = append(blocks, map[string]any{
+			"type":     "image",
+			"mimeType": image.MimeType,
+			"data":     image.Data,
+		})
+	}
+	for _, file := range files {
+		resource := map[string]any{}
+		if file.Path != "" {
+			uri := url.URL{Scheme: "file", Path: file.Path}
+			resource["uri"] = uri.String()
+		}
+		if file.MIMEType != "" {
+			resource["mimeType"] = file.MIMEType
+		}
+		if file.Text != "" {
+			resource["text"] = file.Text
+		}
+		if len(resource) == 0 {
+			continue
+		}
+		blocks = append(blocks, map[string]any{
+			"type":     "resource",
+			"resource": resource,
+		})
+	}
+	if len(blocks) == 0 {
+		blocks = append(blocks, map[string]any{"type": "text", "text": ""})
+	}
+	return blocks
 }
 
 // Cancel asks the running turn to stop. It returns false when idle.

@@ -85,9 +85,26 @@ func TestParseImageAndPostImages(t *testing.T) {
 	}
 }
 
+func TestParseFileAndPostFiles(t *testing.T) {
+	m := &Message{MsgType: "file", Content: `{"file_key":"f1","file_name":"report.pdf"}`}
+	text, err := ParseContent(m, "ou_bot")
+	if err != nil || text != "" {
+		t.Fatalf("ParseContent file = %q, %v", text, err)
+	}
+	refs := ExtractFileRefs(m)
+	if len(refs) != 1 || refs[0].FileKey != "f1" || refs[0].FileName != "report.pdf" {
+		t.Fatalf("file refs = %+v", refs)
+	}
+	raw := `{"zh_cn":{"content":[[{"tag":"file","file_key":"f2","file_name":"a.txt"},{"tag":"file","file_key":"f2","file_name":"a.txt"}]]}}`
+	refs = ExtractFileRefs(&Message{MsgType: "post", Content: raw})
+	if len(refs) != 1 || refs[0].FileKey != "f2" || refs[0].FileName != "a.txt" {
+		t.Fatalf("post file refs = %+v", refs)
+	}
+}
+
 func TestParseUnsupported(t *testing.T) {
-	m := &Message{MsgType: "file", Content: `{"file_key":"f"}`}
+	m := &Message{MsgType: "audio", Content: `{}`}
 	if _, err := ParseContent(m, "ou_bot"); err == nil {
-		t.Fatal("expected error for file message")
+		t.Fatal("expected error for audio message")
 	}
 }

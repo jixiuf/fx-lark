@@ -99,13 +99,16 @@ func ParseContent(m *Message, botOpenID string) (string, error) {
 	case "image":
 		// Image content is attached to the prompt as an image block.
 		return "", nil
+	case "file":
+		// File content is downloaded and attached to the prompt.
+		return "", nil
 	case "merge_forward":
 		// Content is expanded from the message-detail API at prompt time.
 		return "", nil
 	case "interactive":
 		return "[interactive]\n" + truncate(m.Content, 1500), nil
 	default:
-		return "", fmt.Errorf("暂不支持 %s 消息，请发送文本", m.MsgType)
+		return "", fmt.Errorf("暂不支持 %s 消息，请发送文本、图片或文件", m.MsgType)
 	}
 }
 
@@ -132,6 +135,73 @@ func ExtractImageKeys(m *Message) []string {
 		}
 	}
 	return nil
+}
+
+// FileRef identifies a file resource attached to a Feishu message.
+type FileRef struct {
+	FileKey  string
+	FileName string
+}
+
+// ExtractFileRefs returns file_key/file_name pairs from a file message or a
+// post message containing file nodes.
+func ExtractFileRefs(m *Message) []FileRef {
+	if m == nil {
+		return nil
+	}
+	switch m.MsgType {
+	case "file":
+		return parseFileRef(m.Content)
+	case "post":
+		var raw any
+		if json.Unmarshal([]byte(m.Content), &raw) == nil {
+			var refs []FileRef
+			collectFileRefs(raw, &refs)
+			return uniqueFileRefs(refs)
+		}
+	}
+	return nil
+}
+
+func parseFileRef(raw string) []FileRef {
+	var body struct {
+		FileKey  string `json:"file_key"`
+		FileName string `json:"file_name"`
+	}
+	if json.Unmarshal([]byte(raw), &body) != nil || body.FileKey == "" {
+		return nil
+	}
+	return []FileRef{{FileKey: body.FileKey, FileName: body.FileName}}
+}
+
+func collectFileRefs(v any, out *[]FileRef) {
+	switch value := v.(type) {
+	case map[string]any:
+		if key, ok := value["file_key"].(string); ok && key != "" {
+			name, _ := value["file_name"].(string)
+			*out = append(*out, FileRef{FileKey: key, FileName: name})
+		}
+		for _, child := range value {
+			collectFileRefs(child, out)
+		}
+	case []any:
+		for _, child := range value {
+			collectFileRefs(child, out)
+		}
+	}
+}
+
+func uniqueFileRefs(refs []FileRef) []FileRef {
+	seen := make(map[string]bool, len(refs))
+	out := make([]FileRef, 0, len(refs))
+	for _, ref := range refs {
+		if seen[ref.FileKey] {
+			continue
+		}
+		seen[ref.FileKey] = true
+		out = append(out, ref)
+	}
+	return out
 }
 
 func collectImageKeys(v any, out *[]string) {
@@ -223,6 +293,8 @@ func parsePost(raw, botOpenID string) (string, error) {
 				b.WriteString("[图片]")
 			case "media":
 				b.WriteString("[媒体]")
+			case "file":
+				b.WriteString("[文件]")
 			}
 		}
 		if line := strings.TrimSpace(b.String()); line != "" {

@@ -126,6 +126,13 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 					"body":       map[string]any{"content": `{"title":"回复","elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}`},
 				}},
 			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_file/resources/file_key":
+			if r.URL.Query().Get("type") != "file" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write([]byte("hello file"))
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resources/"):
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write([]byte("PNGDATA"))

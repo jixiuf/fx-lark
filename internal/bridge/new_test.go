@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/base64"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -127,17 +128,17 @@ func TestQuotedContextFetch(t *testing.T) {
 		MsgType:   "text",
 		Content:   `{"text":"你能看到我 quote 的消息吗"}`,
 	}
-	got, images := b.buildPrompt(context.Background(), msg, "你能看到我 quote 的消息吗")
-	if len(images) != 0 {
-		t.Fatalf("unexpected images: %d", len(images))
+	got, att := b.buildPrompt(context.Background(), b.cfg.Workspace, msg, "你能看到我 quote 的消息吗")
+	if len(att.images) != 0 {
+		t.Fatalf("unexpected images: %d", len(att.images))
 	}
 	if !strings.Contains(got, "[引用消息]") || !strings.Contains(got, "被引用的原文") || !strings.Contains(got, "你能看到我 quote 的消息吗") {
 		t.Fatalf("quoted prompt = %q", got)
 	}
 	// Missing quoted message falls back to the original text.
 	missing := &feishu.Message{MessageID: "om_child2", ParentID: "om_missing", ChatType: "p2p", MsgType: "text"}
-	if got, images := b.buildPrompt(context.Background(), missing, "原消息"); got != "原消息" || len(images) != 0 {
-		t.Fatalf("missing quote fallback = %q images=%d", got, len(images))
+	if got, att := b.buildPrompt(context.Background(), b.cfg.Workspace, missing, "原消息"); got != "原消息" || len(att.images) != 0 {
+		t.Fatalf("missing quote fallback = %q images=%d", got, len(att.images))
 	}
 }
 
@@ -149,11 +150,11 @@ func TestImagePromptAttachments(t *testing.T) {
 		MsgType:   "image",
 		Content:   `{"image_key":"img_key"}`,
 	}
-	_, images := b.buildPrompt(context.Background(), msg, "用户发送了一张图片")
-	if len(images) != 1 || images[0].MimeType != "image/png" {
-		t.Fatalf("images = %+v", images)
+	_, att := b.buildPrompt(context.Background(), b.cfg.Workspace, msg, "用户发送了一张图片")
+	if len(att.images) != 1 || att.images[0].MimeType != "image/png" {
+		t.Fatalf("images = %+v", att.images)
 	}
-	data, err := base64.StdEncoding.DecodeString(images[0].Data)
+	data, err := base64.StdEncoding.DecodeString(att.images[0].Data)
 	if err != nil || string(data) != "PNGDATA" {
 		t.Fatalf("decoded image = %q, %v", data, err)
 	}
@@ -165,12 +166,12 @@ func TestImagePromptAttachments(t *testing.T) {
 		MsgType:   "text",
 		Content:   `{"text":"这是什么？"}`,
 	}
-	text, quotedImages := b.buildPrompt(context.Background(), quoted, "这是什么？")
+	text, quotedAtt := b.buildPrompt(context.Background(), b.cfg.Workspace, quoted, "这是什么？")
 	if !strings.Contains(text, "[引用消息]") || !strings.Contains(text, "[图片]") || !strings.Contains(text, "这是什么？") {
 		t.Fatalf("quoted image prompt = %q", text)
 	}
-	if len(quotedImages) != 1 || quotedImages[0].MimeType != "image/png" {
-		t.Fatalf("quoted images = %+v", quotedImages)
+	if len(quotedAtt.images) != 1 || quotedAtt.images[0].MimeType != "image/png" {
+		t.Fatalf("quoted images = %+v", quotedAtt.images)
 	}
 }
 
@@ -183,12 +184,12 @@ func TestMergeForwardQuotedAndDirect(t *testing.T) {
 		MsgType:   "text",
 		Content:   `{"text":"总结一下"}`,
 	}
-	text, images := b.buildPrompt(context.Background(), quoted, "总结一下")
+	text, mergeAtt := b.buildPrompt(context.Background(), b.cfg.Workspace, quoted, "总结一下")
 	if !strings.Contains(text, "合并转发消息（2 条）") || !strings.Contains(text, "第一条消息") || !strings.Contains(text, "[图片]") || !strings.Contains(text, "总结一下") {
 		t.Fatalf("quoted merge prompt = %q", text)
 	}
-	if len(images) != 1 || images[0].MimeType != "image/png" {
-		t.Fatalf("quoted merge images = %+v", images)
+	if len(mergeAtt.images) != 1 || mergeAtt.images[0].MimeType != "image/png" {
+		t.Fatalf("quoted merge images = %+v", mergeAtt.images)
 	}
 
 	direct := &feishu.Message{
@@ -197,9 +198,36 @@ func TestMergeForwardQuotedAndDirect(t *testing.T) {
 		MsgType:   "merge_forward",
 		Content:   `{"content":"[Merged and Forwarded Message]"}`,
 	}
-	directText, directImages := b.buildPrompt(context.Background(), direct, "用户发送了一条合并转发消息")
-	if !strings.Contains(directText, "合并转发消息（2 条）") || !strings.Contains(directText, "第一条消息") || len(directImages) != 1 {
-		t.Fatalf("direct merge prompt = %q images=%d", directText, len(directImages))
+	directText, directAtt := b.buildPrompt(context.Background(), b.cfg.Workspace, direct, "用户发送了一条合并转发消息")
+	if !strings.Contains(directText, "合并转发消息（2 条）") || !strings.Contains(directText, "第一条消息") || len(directAtt.images) != 1 {
+		t.Fatalf("direct merge prompt = %q images=%d", directText, len(directAtt.images))
+	}
+}
+
+func TestFilePromptAttachment(t *testing.T) {
+	b, _, _ := newTestBridge(t)
+	msg := &feishu.Message{
+		MessageID: "om_file",
+		ChatType:  "p2p",
+		MsgType:   "file",
+		Content:   `{"file_key":"file_key","file_name":"note.txt"}`,
+	}
+	text, att := b.buildPrompt(context.Background(), b.cfg.Workspace, msg, "用户发送了文件：note.txt")
+	if text != "用户发送了文件：note.txt" {
+		t.Fatalf("prompt text = %q", text)
+	}
+	if len(att.files) != 1 {
+		t.Fatalf("files = %+v", att.files)
+	}
+	file := att.files[0]
+	if file.Name != "note.txt" || file.Text != "hello file" || !strings.HasPrefix(file.MIMEType, "text/") {
+		t.Fatalf("file = %+v", file)
+	}
+	if !strings.HasSuffix(file.Path, "/.fx-lark-files/om_file/note.txt") {
+		t.Fatalf("file path = %q", file.Path)
+	}
+	if data, err := os.ReadFile(file.Path); err != nil || string(data) != "hello file" {
+		t.Fatalf("saved file = %q, %v", data, err)
 	}
 }
 
@@ -235,7 +263,7 @@ func TestMessageContextBlockAndCachedCard(t *testing.T) {
 		MsgType:   "text",
 		Content:   `{"text":"继续"}`,
 	}
-	got, _ := b.buildPrompt(context.Background(), quoteMsg, "继续")
+	got, _ := b.buildPrompt(context.Background(), b.cfg.Workspace, quoteMsg, "继续")
 	if !strings.Contains(got, "这是机器人之前的真实回复内容") || strings.Contains(got, "请升级至最新版本客户端") {
 		t.Fatalf("cached card prompt = %q", got)
 	}
@@ -254,9 +282,9 @@ func TestInjectTopicRootOnce(t *testing.T) {
 		Content:   `{"text":"本话题的主题是什么"}`,
 	}
 	original := "[引用消息]\n[interactive]\n...\n\n[当前消息]\n本话题的主题是什么"
-	got, images, rootID := b.injectTopicRoot(context.Background(), conv, msg, original, nil)
-	if rootID != "om_topic_root" || len(images) != 0 {
-		t.Fatalf("rootID=%q images=%d", rootID, len(images))
+	got, att, rootID := b.injectTopicRoot(context.Background(), conv, msg, original, promptAttachments{})
+	if rootID != "om_topic_root" || len(att.images) != 0 || len(att.files) != 0 {
+		t.Fatalf("rootID=%q images=%d files=%d", rootID, len(att.images), len(att.files))
 	}
 	if !strings.HasPrefix(got, "[话题根消息]\n") || !strings.Contains(got, "这是话题B 的第1 条消息") || !strings.Contains(got, original) {
 		t.Fatalf("injected prompt = %q", got)
@@ -264,14 +292,14 @@ func TestInjectTopicRootOnce(t *testing.T) {
 	if err := b.store.MarkTopicRoot(key, rootID); err != nil {
 		t.Fatal(err)
 	}
-	again, _, rootID2 := b.injectTopicRoot(context.Background(), conv, msg, original, nil)
+	again, _, rootID2 := b.injectTopicRoot(context.Background(), conv, msg, original, promptAttachments{})
 	if rootID2 != "" || again != original {
 		t.Fatalf("second injection rootID=%q prompt=%q", rootID2, again)
 	}
 	if err := b.store.DeleteSession(key); err != nil {
 		t.Fatal(err)
 	}
-	_, _, rootID3 := b.injectTopicRoot(context.Background(), conv, msg, original, nil)
+	_, _, rootID3 := b.injectTopicRoot(context.Background(), conv, msg, original, promptAttachments{})
 	if rootID3 != "om_topic_root" {
 		t.Fatalf("after reset rootID=%q", rootID3)
 	}
@@ -284,7 +312,7 @@ func TestInjectTopicRootOnce(t *testing.T) {
 		MsgType:   "text",
 		Content:   `{"text":"话题内回复"}`,
 	}
-	gotThread, _, threadRootID := b.injectTopicRoot(context.Background(), &conversation{key: "group:oc_topic:thread:omt_thread"}, threadMsg, "话题内回复", nil)
+	gotThread, _, threadRootID := b.injectTopicRoot(context.Background(), &conversation{key: "group:oc_topic:thread:omt_thread"}, threadMsg, "话题内回复", promptAttachments{})
 	if threadRootID != "om_thread_root" || !strings.Contains(gotThread, "这是话题A 的第1 条消息") {
 		t.Fatalf("thread root injection rootID=%q prompt=%q", threadRootID, gotThread)
 	}

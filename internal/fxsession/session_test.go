@@ -11,6 +11,28 @@ import (
 	"fx-lark/internal/state"
 )
 
+func TestPromptBlocksIncludeFileResources(t *testing.T) {
+	blocks := promptBlocks("请读取文件", []Image{{MimeType: "image/png", Data: "aGk="}}, []File{{
+		Name:     "note.txt",
+		Path:     "/tmp/note.txt",
+		MIMEType: "text/plain",
+		Text:     "hello from file",
+	}})
+	if len(blocks) != 3 {
+		t.Fatalf("blocks = %#v", blocks)
+	}
+	resource, ok := blocks[2].(map[string]any)["resource"].(map[string]any)
+	if !ok {
+		t.Fatalf("resource block = %#v", blocks[2])
+	}
+	if resource["uri"] != "file:///tmp/note.txt" || resource["text"] != "hello from file" || resource["mimeType"] != "text/plain" {
+		t.Fatalf("resource = %#v", resource)
+	}
+	if blocks[1].(map[string]any)["type"] != "image" {
+		t.Fatalf("image block = %#v", blocks[1])
+	}
+}
+
 func TestConnectCreatesAndResetsSession(t *testing.T) {
 	fxBin, err := exec.LookPath("fx")
 	if err != nil {

@@ -65,7 +65,7 @@ func TestLiveSkillsFilter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	var chunks []string
-	res, err := sess.Prompt(ctx, "列出你当前可用的 skills 名称（只列名称，不要调用任何工具）。", nil, func(delta string) {
+	res, err := sess.Prompt(ctx, "列出你当前可用的 skills 名称（只列名称，不要调用任何工具）。", nil, nil, func(delta string) {
 		chunks = append(chunks, delta)
 	})
 	if err != nil {

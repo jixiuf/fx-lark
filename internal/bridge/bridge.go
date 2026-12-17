@@ -62,6 +62,18 @@ type capabilityPlan struct {
 	shadowHome   caps.ShadowHome
 }
 
+type promptAttachments struct {
+	images []fxsession.Image
+	files  []fxsession.File
+}
+
+func (a promptAttachments) prepend(other promptAttachments) promptAttachments {
+	return promptAttachments{
+		images: append(append([]fxsession.Image{}, other.images...), a.images...),
+		files:  append(append([]fxsession.File{}, other.files...), a.files...),
+	}
+}
+
 func (c *conversation) setReplyTarget(messageID string) {
 	c.replyMu.Lock()
 	c.replyTo = messageID
@@ -482,6 +494,18 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 			text = "用户发送了一条合并转发消息"
 		case len(feishu.ExtractImageKeys(msg)) > 0:
 			text = "用户发送了一张图片"
+		case len(feishu.ExtractFileRefs(msg)) > 0:
+			var names []string
+			for _, ref := range feishu.ExtractFileRefs(msg) {
+				if name := strings.TrimSpace(ref.FileName); name != "" {
+					names = append(names, name)
+				}
+			}
+			if len(names) > 0 {
+				text = "用户发送了文件：" + strings.Join(names, "、")
+			} else {
+				text = "用户发送了文件"
+			}
 		default:
 			// A bare @mention in a group with no text: prompt the agent with a
 			// short acknowledgment request rather than dropping the message.
@@ -608,12 +632,13 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.logger.Printf)
 	rep.Start(ctx)
 
-	promptText, images := b.buildPrompt(ctx, msg, text)
-	promptText, images, injectedRootID := b.injectTopicRoot(ctx, conv, msg, promptText, images)
+	workspace := b.conversationWorkspace(conv)
+	promptText, att := b.buildPrompt(ctx, workspace, msg, text)
+	promptText, att, injectedRootID := b.injectTopicRoot(ctx, conv, msg, promptText, att)
 	if meta := b.messageContextBlock(ctx, msg, injectedRootID); meta != "" {
 		promptText = meta + "\n\n" + promptText
 	}
-	result, err := conv.sess.Prompt(ctx, promptText, images, rep.Append)
+	result, err := conv.sess.Prompt(ctx, promptText, att.images, att.files, rep.Append)
 	if err == nil {
 		rootID := injectedRootID
 		if rootID == "" && strings.Contains(conv.key, ":thread:") && msg.MessageID != "" &&
@@ -655,39 +680,52 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 // session. In topic-form groups Feishu sends the root message event without
 // thread_id/root_id/parent_id (so it lands in the group session), and only
 // replies carry the root id; without this the topic session lacks its root.
-func (b *Bridge) injectTopicRoot(ctx context.Context, conv *conversation, msg *feishu.Message, promptText string, images []fxsession.Image) (string, []fxsession.Image, string) {
+func (b *Bridge) injectTopicRoot(ctx context.Context, conv *conversation, msg *feishu.Message, promptText string, att promptAttachments) (string, promptAttachments, string) {
 	if !strings.Contains(conv.key, ":thread:") {
-		return promptText, images, ""
+		return promptText, att, ""
 	}
 	rootID := b.resolveTopicRootID(ctx, msg)
 	if rootID == "" {
-		return promptText, images, ""
+		return promptText, att, ""
 	}
 	saved := b.store.Get(conv.key)
 	if saved.TopicRootID == rootID {
 		b.debugf("topic root %s already injected key=%s", rootID, conv.key)
-		return promptText, images, ""
+		return promptText, att, ""
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	info, err := b.feishu.GetMessage(fetchCtx, rootID)
 	cancel()
 	if err != nil {
 		b.debugf("fetch topic root message %s failed: %v", rootID, err)
-		return promptText, images, ""
+		return promptText, att, ""
 	}
 	if info.MessageID == "" {
 		info.MessageID = rootID
 	}
-	rendered, rootImages := b.expandQuotedMessage(ctx, info)
-	if rendered == "" && len(rootImages) == 0 {
-		return promptText, images, ""
+	rendered, rootAtt := b.expandQuotedMessage(ctx, b.conversationWorkspace(conv), info)
+	if rendered == "" && len(rootAtt.images) == 0 && len(rootAtt.files) == 0 {
+		return promptText, att, ""
 	}
 	if rendered == "" {
-		rendered = "用户发送了一张图片"
+		if len(rootAtt.files) > 0 {
+			rendered = "用户发送了文件"
+		} else {
+			rendered = "用户发送了一张图片"
+		}
 	}
-	b.logger.Printf("[%s] inject topic root message %s type=%s text_len=%d images=%d", conv.key, rootID, info.MsgType, len(rendered), len(rootImages))
+	b.logger.Printf("[%s] inject topic root message %s type=%s text_len=%d images=%d files=%d", conv.key, rootID, info.MsgType, len(rendered), len(rootAtt.images), len(rootAtt.files))
 	b.debugf("injected topic root key=%s root=%s type=%s text=%q", conv.key, rootID, info.MsgType, rendered)
-	return "[话题根消息]\n" + rendered + "\n\n" + promptText, append(rootImages, images...), rootID
+	return "[话题根消息]\n" + rendered + "\n\n" + promptText, att.prepend(rootAtt), rootID
+}
+
+func (b *Bridge) conversationWorkspace(conv *conversation) string {
+	if conv != nil && conv.sess != nil {
+		if st := conv.sess.Status(); st.Workspace != "" {
+			return st.Workspace
+		}
+	}
+	return b.cfg.Workspace
 }
 
 func (b *Bridge) resolveTopicRootID(ctx context.Context, msg *feishu.Message) string {
@@ -788,12 +826,15 @@ func chatModeLabel(info feishu.ChatInfo) string {
 	return info.ChatMode
 }
 
-// buildPrompt resolves quoted/merge-forward messages and images into prompt
-// text plus ACP image blocks. Feishu message receive events carry only
-// parent_id/root_id, image_key and a merge_forward placeholder, not the
-// content itself.
-func (b *Bridge) buildPrompt(ctx context.Context, msg *feishu.Message, text string) (string, []fxsession.Image) {
-	currentImages := b.fetchMessageImages(ctx, msg.MessageID, feishu.ExtractImageKeys(msg))
+// buildPrompt resolves quoted/merge-forward messages, images and files into
+// prompt text plus ACP attachments. Feishu message receive events carry only
+// parent_id/root_id, image_key, file_key and a merge_forward placeholder, not
+// the referenced content itself.
+func (b *Bridge) buildPrompt(ctx context.Context, workspace string, msg *feishu.Message, text string) (string, promptAttachments) {
+	current := promptAttachments{
+		images: b.fetchMessageImages(ctx, msg.MessageID, feishu.ExtractImageKeys(msg)),
+		files:  b.fetchMessageFiles(ctx, workspace, msg.MessageID, feishu.ExtractFileRefs(msg)),
+	}
 
 	if msg.MsgType == "merge_forward" {
 		fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -801,18 +842,17 @@ func (b *Bridge) buildPrompt(ctx context.Context, msg *feishu.Message, text stri
 		cancel()
 		if err != nil {
 			b.debugf("fetch merge_forward message %s failed: %v", msg.MessageID, err)
-			return text, currentImages
+			return text, current
 		}
-		expanded, mergeImages := b.expandQuotedMessage(ctx, info)
+		expanded, mergeAtt := b.expandQuotedMessage(ctx, workspace, info)
 		if expanded != "" {
-			b.debugf("expanded merge_forward message %s text_len=%d images=%d", msg.MessageID, len(expanded), len(mergeImages))
-			return expanded, append(mergeImages, currentImages...)
+			b.debugf("expanded merge_forward message %s text_len=%d images=%d files=%d", msg.MessageID, len(expanded), len(mergeAtt.images), len(mergeAtt.files))
+			return expanded, current.prepend(mergeAtt)
 		}
-		return text, currentImages
+		return text, current
 	}
 
 	promptText := text
-	images := currentImages
 
 	quoteID := msg.ParentID
 	if quoteID == "" {
@@ -828,34 +868,38 @@ func (b *Bridge) buildPrompt(ctx context.Context, msg *feishu.Message, text stri
 			if info.MessageID == "" {
 				info.MessageID = quoteID
 			}
-			quoted, quoteImages := b.expandQuotedMessage(ctx, info)
-			if quoted != "" || len(quoteImages) > 0 {
+			quoted, quoteAtt := b.expandQuotedMessage(ctx, workspace, info)
+			if quoted != "" || len(quoteAtt.images) > 0 || len(quoteAtt.files) > 0 {
 				if quoted == "" {
-					quoted = "用户引用了图片"
+					if len(quoteAtt.files) > 0 {
+						quoted = "用户引用了文件"
+					} else {
+						quoted = "用户引用了图片"
+					}
 				}
 				promptText = "[引用消息]\n" + quoted + "\n\n[当前消息]\n" + text
-				images = append(quoteImages, currentImages...)
-				b.debugf("quoted message %s type=%s len=%d images=%d", quoteID, info.MsgType, len(quoted), len(quoteImages))
+				current = current.prepend(quoteAtt)
+				b.debugf("quoted message %s type=%s len=%d images=%d files=%d", quoteID, info.MsgType, len(quoted), len(quoteAtt.images), len(quoteAtt.files))
 			}
 		}
 	}
-	return promptText, images
+	return promptText, current
 }
 
 // expandQuotedMessage renders a fetched message, expanding merge_forward
-// children into readable lines and collecting their images.
-func (b *Bridge) expandQuotedMessage(ctx context.Context, info *feishu.FetchedMessage) (string, []fxsession.Image) {
+// children into readable lines and collecting their images and files.
+func (b *Bridge) expandQuotedMessage(ctx context.Context, workspace string, info *feishu.FetchedMessage) (string, promptAttachments) {
 	if info == nil {
-		return "", nil
+		return "", promptAttachments{}
 	}
 	if info.MsgType != "merge_forward" {
-		return b.renderFetchedMessage(ctx, info)
+		return b.renderFetchedMessage(ctx, workspace, info)
 	}
 	if len(info.Children) == 0 {
-		return "[合并转发消息：无可见内容]", nil
+		return "[合并转发消息：无可见内容]", promptAttachments{}
 	}
 	var lines []string
-	var images []fxsession.Image
+	var att promptAttachments
 	lines = append(lines, fmt.Sprintf("合并转发消息（%d 条）：", countLeafMessages(info.Children)))
 	var walk func(children []feishu.FetchedMessage, depth int)
 	walk = func(children []feishu.FetchedMessage, depth int) {
@@ -866,16 +910,17 @@ func (b *Bridge) expandQuotedMessage(ctx context.Context, info *feishu.FetchedMe
 				walk(child.Children, depth+1)
 				continue
 			}
-			text, imgs := b.renderFetchedMessage(ctx, &child)
+			text, childAtt := b.renderFetchedMessage(ctx, workspace, &child)
 			if text == "" {
 				text = "[" + child.MsgType + " 消息]"
 			}
 			lines = append(lines, indentMultiline(text, indent+"- ", indent+"  "))
-			images = append(images, imgs...)
+			att.images = append(att.images, childAtt.images...)
+			att.files = append(att.files, childAtt.files...)
 		}
 	}
 	walk(info.Children, 0)
-	return strings.Join(lines, "\n"), images
+	return strings.Join(lines, "\n"), att
 }
 
 func countLeafMessages(children []feishu.FetchedMessage) int {
@@ -902,38 +947,49 @@ func indentMultiline(text, firstPrefix, restPrefix string) string {
 	return strings.Join(parts, "\n")
 }
 
-func (b *Bridge) renderFetchedMessage(ctx context.Context, m *feishu.FetchedMessage) (string, []fxsession.Image) {
+func (b *Bridge) renderFetchedMessage(ctx context.Context, workspace string, m *feishu.FetchedMessage) (string, promptAttachments) {
 	if m == nil {
-		return "", nil
+		return "", promptAttachments{}
 	}
 	if m.Deleted {
-		return "[已撤回消息]", nil
+		return "[已撤回消息]", promptAttachments{}
 	}
 	if m.MsgType == "interactive" {
 		if cached, ok := b.feishu.SentText(m.MessageID); ok {
-			return cached, nil
+			return cached, promptAttachments{}
 		}
 	}
 	msgLike := &feishu.Message{MessageID: m.MessageID, MsgType: m.MsgType, Content: m.Content}
-	images := b.fetchMessageImages(ctx, m.MessageID, feishu.ExtractImageKeys(msgLike))
+	att := promptAttachments{
+		images: b.fetchMessageImages(ctx, m.MessageID, feishu.ExtractImageKeys(msgLike)),
+		files:  b.fetchMessageFiles(ctx, workspace, m.MessageID, feishu.ExtractFileRefs(msgLike)),
+	}
 	if m.MsgType == "image" {
-		return "[图片]", images
+		return "[图片]", att
+	}
+	if m.MsgType == "file" {
+		name := "文件"
+		if refs := feishu.ExtractFileRefs(msgLike); len(refs) > 0 && strings.TrimSpace(refs[0].FileName) != "" {
+			name = strings.TrimSpace(refs[0].FileName)
+		}
+		if len(att.files) == 0 {
+			return "[文件] " + name + "（下载失败）", att
+		}
+		return "[文件] " + name, att
 	}
 	parsed, err := feishu.ParseContent(msgLike, "")
 	if err == nil {
-		return strings.TrimSpace(parsed), images
+		return strings.TrimSpace(parsed), att
 	}
 	switch m.MsgType {
-	case "file":
-		return "[文件]", images
 	case "audio":
-		return "[语音]", images
+		return "[语音]", att
 	case "media":
-		return "[视频]", images
+		return "[视频]", att
 	case "sticker":
-		return "[表情]", images
+		return "[表情]", att
 	default:
-		return "[" + m.MsgType + " 消息]", images
+		return "[" + m.MsgType + " 消息]", att
 	}
 }
 
