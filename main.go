@@ -67,10 +67,12 @@ MCP / Skills 过滤语法（大小写不敏感）:
 配置与环境变量:
   ~/.fx-lark/config.json 通过 "apps" 配置多个飞书应用，例如:
     {"apps": {"default": {"appId": "cli_xxx", "appSecret": "...", "domain": "feishu",
-                          "permissionMode": "auto", "groupPolicy": "mention"},
+                          "permissionMode": "auto", "groupPolicy": "mention",
+                          "system_prompt": "该 app 的额外系统提示",
+                          "groups": {"oc_xxx": {"system_prompt": "该群的额外系统提示"}}},
               "helper":  {"appId": "cli_yyy", "appSecret": "...", "domain": "feishu",
                           "permissionMode": "ask", "groupPolicy": "open"}}}
-  permissionMode / groupPolicy / domain 跟随各自 app 配置。
+  permissionMode / groupPolicy / domain / system_prompt / groups 跟随各自 app 配置。
   --lark-appid 选择 apps 中的 key（默认 default），也可直接填 appId。
   mcp / skills 字段与 --mcp / --skills 等效；环境变量为 FX_LARK_MCP / FX_LARK_SKILLS。
   FX_LARK_APP_ID / FX_LARK_APP_SECRET 可覆盖所选 app 的凭证。flag 优先级最高。

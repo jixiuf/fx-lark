@@ -359,7 +359,7 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		return
 	}
 
-	conv := b.getConversation(key)
+	conv := b.getConversation(key, msg.ChatID)
 	if cmd == "/new" {
 		b.cancelPendingForConversation(key, "已开始新会话")
 		conv.sess.Cancel()
@@ -436,7 +436,7 @@ func (b *Bridge) lookupConversation(key string) *conversation {
 	return b.convs[key]
 }
 
-func (b *Bridge) getConversation(key string) *conversation {
+func (b *Bridge) getConversation(key, chatID string) *conversation {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if conv, ok := b.convs[key]; ok {
@@ -458,6 +458,7 @@ func (b *Bridge) getConversation(key string) *conversation {
 	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionMode, b.store, logf, debugf)
 	sess.ProfileMCPServers = b.profileMCP.UseProfileAll
 	sess.ExtraMCPServers = b.profileMCP.Servers
+	sess.ExtraSystemPrompt = b.cfg.ExtraSystemPrompt(chatID)
 	sess.ExtraEnv = append(sess.ExtraEnv, b.shadowHome.ExtraEnv...)
 	if b.mcpFilter.Allows("feishu") {
 		if qSrv, err := b.ensureQuestionServer(); err == nil {

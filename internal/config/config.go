@@ -10,13 +10,20 @@ import (
 	"strings"
 )
 
+// GroupConfig holds per-chat prompt overrides for one app.
+type GroupConfig struct {
+	SystemPrompt string `json:"system_prompt,omitempty"`
+}
+
 // AppConfig is one Feishu/Lark application entry under "apps" in config.json.
 type AppConfig struct {
-	AppID          string `json:"appId"`
-	AppSecret      string `json:"appSecret"`
-	Domain         string `json:"domain,omitempty"`
-	PermissionMode string `json:"permissionMode,omitempty"`
-	GroupPolicy    string `json:"groupPolicy,omitempty"`
+	AppID          string                 `json:"appId"`
+	AppSecret      string                 `json:"appSecret"`
+	Domain         string                 `json:"domain,omitempty"`
+	PermissionMode string                 `json:"permissionMode,omitempty"`
+	GroupPolicy    string                 `json:"groupPolicy,omitempty"`
+	SystemPrompt   string                 `json:"system_prompt,omitempty"`
+	Groups         map[string]GroupConfig `json:"groups,omitempty"`
 }
 
 // Config is the fx-lark configuration. Values are read from
@@ -37,12 +44,29 @@ type Config struct {
 	Debug              bool                 `json:"debug,omitempty"`
 
 	// Resolved from Apps + selector/env; never read from JSON directly.
-	AppName        string `json:"-"`
-	AppID          string `json:"-"`
-	AppSecret      string `json:"-"`
-	Domain         string `json:"-"`
-	PermissionMode string `json:"-"`
-	GroupPolicy    string `json:"-"`
+	AppName         string            `json:"-"`
+	AppID           string            `json:"-"`
+	AppSecret       string            `json:"-"`
+	Domain          string            `json:"-"`
+	PermissionMode  string            `json:"-"`
+	GroupPolicy     string            `json:"-"`
+	AppSystemPrompt string            `json:"-"`
+	GroupPrompts    map[string]string `json:"-"`
+}
+
+// ExtraSystemPrompt returns the app-level prompt plus the per-chat prompt
+// configured for chatID.
+func (c *Config) ExtraSystemPrompt(chatID string) string {
+	var parts []string
+	if p := strings.TrimSpace(c.AppSystemPrompt); p != "" {
+		parts = append(parts, p)
+	}
+	if chatID != "" {
+		if p := strings.TrimSpace(c.GroupPrompts[chatID]); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 const (
@@ -103,6 +127,13 @@ func Load(path, selector string) (*Config, error) {
 	cfg.Domain = app.Domain
 	cfg.PermissionMode = app.PermissionMode
 	cfg.GroupPolicy = app.GroupPolicy
+	cfg.AppSystemPrompt = app.SystemPrompt
+	cfg.GroupPrompts = make(map[string]string, len(app.Groups))
+	for chatID, group := range app.Groups {
+		if prompt := strings.TrimSpace(group.SystemPrompt); prompt != "" {
+			cfg.GroupPrompts[chatID] = prompt
+		}
+	}
 
 	applyEnv(cfg)
 

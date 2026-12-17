@@ -69,7 +69,13 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
       "appSecret": "<从飞书开发者后台 凭证与基础信息 复制>",
       "domain": "feishu",
       "permissionMode": "auto",
-      "groupPolicy": "mention"
+      "groupPolicy": "mention",
+      "system_prompt": "该 app 的额外系统提示",
+      "groups": {
+        "oc_6f072508aa1c10f8e327664cb920c6e2": {
+          "system_prompt": "这是测试群，额外说明……"
+        }
+      }
     },
     "helper": {
       "appId": "cli_xxxxxxxx",
@@ -92,8 +98,10 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `apps` | - | 多应用配置，key 为应用名（默认使用 `default`），每项含 `appId` / `appSecret` / `domain` / `permissionMode` / `groupPolicy` |
+| `apps` | - | 多应用配置，key 为应用名（默认使用 `default`），每项含 `appId` / `appSecret` / `domain` / `permissionMode` / `groupPolicy` / `system_prompt` / `groups` |
 | `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
+| `system_prompt`（app 内） | - | 追加给该 app 所有会话的额外系统提示，与桥接内置提示拼接 |
+| `groups`（app 内） | - | 按 `chat_id` 指定额外提示：`{"oc_xxx": {"system_prompt": "..."}}`；与 app 级提示按顺序拼接 |
 | `workspace` | 启动时当前目录 | `fx acp` 的工作目录；可用 `/workspace` 按会话切换 |
 | `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto` / `ask` / `full-access` |
 | `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人；`open` 表示群里所有消息都处理（需后台开通“获取群组中所有消息”权限） |

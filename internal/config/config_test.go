@@ -96,6 +96,50 @@ func TestLoadNoAppsAndMissingSecret(t *testing.T) {
 	}
 }
 
+func TestLoadSystemPrompts(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `{
+	  "apps": {
+	    "default": {
+	      "appId": "cli_default",
+	      "appSecret": "sec_default",
+	      "system_prompt": "app prompt",
+	      "groups": {
+	        "oc_group1": {"system_prompt": "group prompt"},
+	        "oc_empty": {}
+	      }
+	    },
+	    "other": {
+	      "appId": "cli_other",
+	      "appSecret": "sec_other",
+	      "system_prompt": "other app prompt"
+	    }
+	  }
+	}`)
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.ExtraSystemPrompt("oc_group1"); got != "app prompt\n\ngroup prompt" {
+		t.Fatalf("group prompt = %q", got)
+	}
+	if got := cfg.ExtraSystemPrompt("oc_unknown"); got != "app prompt" {
+		t.Fatalf("unknown chat prompt = %q", got)
+	}
+	if got := cfg.ExtraSystemPrompt(""); got != "app prompt" {
+		t.Fatalf("empty chat prompt = %q", got)
+	}
+	other, err := Load(path, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := other.ExtraSystemPrompt("oc_group1"); got != "other app prompt" {
+		t.Fatalf("other app prompt leaked group prompt: %q", got)
+	}
+}
+
 func TestLoadEnvOverridesSelectedApp(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
