@@ -108,6 +108,7 @@ func TestLoadSystemPrompts(t *testing.T) {
 	      "system_prompt": "app prompt",
 	      "groups": {
 	        "oc_group1": {"system_prompt": "group prompt"},
+	        "oc_p2p_chat": {"system_prompt": "p2p prompt"},
 	        "oc_empty": {}
 	      }
 	    },
@@ -127,6 +128,9 @@ func TestLoadSystemPrompts(t *testing.T) {
 	}
 	if got := cfg.ExtraSystemPrompt("oc_unknown"); got != "app prompt" {
 		t.Fatalf("unknown chat prompt = %q", got)
+	}
+	if got := cfg.ExtraSystemPrompt("oc_p2p_chat"); got != "app prompt\n\np2p prompt" {
+		t.Fatalf("p2p chat prompt = %q", got)
 	}
 	if got := cfg.ExtraSystemPrompt(""); got != "app prompt" {
 		t.Fatalf("empty chat prompt = %q", got)

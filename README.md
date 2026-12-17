@@ -82,6 +82,9 @@ fx-lark init --config ~/.fx-lark/config.json
       "groups": {
         "oc_6f072508aa1c10f8e327664cb920c6e2": {
           "system_prompt": "这是测试群，额外说明……"
+        },
+        "oc_p2p_chat_id": {
+          "system_prompt": "这是与助手的单聊，额外说明……"
         }
       }
     },
@@ -109,7 +112,9 @@ fx-lark init --config ~/.fx-lark/config.json
 | `apps` | - | 多应用配置，key 为应用名（默认使用 `default`），每项含 `appId` / `appSecret` / `domain` / `permissionMode` / `groupPolicy` / `system_prompt` / `groups` |
 | `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
 | `system_prompt`（app 内） | - | 追加给该 app 所有会话的额外系统提示，与桥接内置提示拼接 |
-| `groups`（app 内） | - | 按 `chat_id` 指定额外提示：`{"oc_xxx": {"system_prompt": "..."}}`；与 app 级提示按顺序拼接 |
+| `groups`（app 内） | - | 按 `chat_id` 指定额外提示：`{"oc_xxx": {"system_prompt": "..."}}`。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头），都可以放这里**；与 app 级 `system_prompt` 按顺序拼接，不是覆盖 |
+
+说明：飞书的单聊同样有 `chat_id`。每条消息的 `[飞书消息上下文]` 里会显示 `chat_type=p2p` 和对应的 `chat_id=oc_...`；如果要给与某助手的单聊加专属提示，就把这个 `oc_...` 作为 key 放进 `groups`（例如 `groups["oc_p2p_chat_id"].system_prompt`），效果与群聊配置完全相同。
 | `workspace` | 启动时当前目录 | `fx acp` 的工作目录；可用 `/workspace` 按会话切换 |
 | `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto` / `ask` / `full-access` |
 | `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人；`open` 表示群里所有消息都处理（需后台开通“获取群组中所有消息”权限） |

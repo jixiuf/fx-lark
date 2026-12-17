@@ -10,20 +10,22 @@ import (
 	"strings"
 )
 
-// GroupConfig holds per-chat prompt overrides for one app.
+// GroupConfig holds per-chat prompt additions for one app. The map is keyed
+// by Feishu chat_id (oc_...) and works for both group chats and p2p chats.
 type GroupConfig struct {
 	SystemPrompt string `json:"system_prompt,omitempty"`
 }
 
 // AppConfig is one Feishu/Lark application entry under "apps" in config.json.
 type AppConfig struct {
-	AppID          string                 `json:"appId"`
-	AppSecret      string                 `json:"appSecret"`
-	Domain         string                 `json:"domain,omitempty"`
-	PermissionMode string                 `json:"permissionMode,omitempty"`
-	GroupPolicy    string                 `json:"groupPolicy,omitempty"`
-	SystemPrompt   string                 `json:"system_prompt,omitempty"`
-	Groups         map[string]GroupConfig `json:"groups,omitempty"`
+	AppID          string `json:"appId"`
+	AppSecret      string `json:"appSecret"`
+	Domain         string `json:"domain,omitempty"`
+	PermissionMode string `json:"permissionMode,omitempty"`
+	GroupPolicy    string `json:"groupPolicy,omitempty"`
+	SystemPrompt   string `json:"system_prompt,omitempty"`
+	// Groups is keyed by chat_id (oc_...): group chat or p2p chat with the bot.
+	Groups map[string]GroupConfig `json:"groups,omitempty"`
 }
 
 // Config is the fx-lark configuration. Values are read from

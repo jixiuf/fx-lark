@@ -75,6 +75,8 @@ MCP / Skills 过滤语法（大小写不敏感）:
               "helper":  {"appId": "cli_yyy", "appSecret": "...", "domain": "feishu",
                           "permissionMode": "ask", "groupPolicy": "open"}}}
   permissionMode / groupPolicy / domain / system_prompt / groups 跟随各自 app 配置。
+  groups 按 chat_id（oc_ 开头）配置额外提示；群聊和单聊（p2p）都有 chat_id，均放 groups 下。
+  app 级 system_prompt 与 groups.<chat_id>.system_prompt 会按顺序拼接，不是覆盖。
   --lark-appid 选择 apps 中的 key（默认 default），也可直接填 appId。
   mcp / skills 字段与 --mcp / --skills 等效；环境变量为 FX_LARK_MCP / FX_LARK_SKILLS。
   FX_LARK_APP_ID / FX_LARK_APP_SECRET 可覆盖所选 app 的凭证。flag 优先级最高。
