@@ -135,6 +135,27 @@ type FetchedMessage struct {
 	Children       []FetchedMessage
 }
 
+type rawMessageItem struct {
+	MessageID      string `json:"message_id"`
+	MsgType        string `json:"msg_type"`
+	Deleted        bool   `json:"deleted"`
+	UpperMessageID string `json:"upper_message_id"`
+	ThreadID       string `json:"thread_id"`
+	Body           struct {
+		Content string `json:"content"`
+	} `json:"body"`
+}
+
+func (item rawMessageItem) fetched() FetchedMessage {
+	return FetchedMessage{
+		MessageID:      item.MessageID,
+		MsgType:        item.MsgType,
+		Content:        item.Body.Content,
+		Deleted:        item.Deleted,
+		UpperMessageID: item.UpperMessageID,
+	}
+}
+
 // GetMessage fetches one message's type and content. It is used to resolve
 // the quoted message referenced by parent_id/root_id and to expand
 // merge_forward messages, since Feishu message receive events do not include
@@ -146,15 +167,7 @@ func (c *Client) GetMessage(ctx context.Context, messageID string) (*FetchedMess
 		return nil, err
 	}
 	var resp struct {
-		Items []struct {
-			MessageID      string `json:"message_id"`
-			MsgType        string `json:"msg_type"`
-			Deleted        bool   `json:"deleted"`
-			UpperMessageID string `json:"upper_message_id"`
-			Body           struct {
-				Content string `json:"content"`
-			} `json:"body"`
-		} `json:"items"`
+		Items []rawMessageItem `json:"items"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, fmt.Errorf("parse message %s: %w", messageID, err)
@@ -171,13 +184,7 @@ func (c *Client) GetMessage(ctx context.Context, messageID string) (*FetchedMess
 	byID := make(map[string]*node, len(resp.Items))
 	var requested *node
 	for _, item := range resp.Items {
-		n := &node{msg: FetchedMessage{
-			MessageID:      item.MessageID,
-			MsgType:        item.MsgType,
-			Content:        item.Body.Content,
-			Deleted:        item.Deleted,
-			UpperMessageID: item.UpperMessageID,
-		}}
+		n := &node{msg: item.fetched()}
 		nodes = append(nodes, n)
 		if item.MessageID != "" {
 			byID[item.MessageID] = n
@@ -223,6 +230,30 @@ func (c *Client) GetMessage(ctx context.Context, messageID string) (*FetchedMess
 	}
 	result := convert(root)
 	return &result, nil
+}
+
+// GetThreadRootMessage fetches the first (root) message of a Feishu thread.
+func (c *Client) GetThreadRootMessage(ctx context.Context, threadID string) (*FetchedMessage, error) {
+	query := url.Values{}
+	query.Set("container_id_type", "thread")
+	query.Set("container_id", threadID)
+	query.Set("sort_type", "ByCreateTimeAsc")
+	query.Set("page_size", "1")
+	raw, err := c.doAPI(ctx, http.MethodGet, "/open-apis/im/v1/messages?"+query.Encode(), nil, true)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Items []rawMessageItem `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("parse thread %s messages: %w", threadID, err)
+	}
+	if len(resp.Items) == 0 {
+		return nil, fmt.Errorf("thread %s has no messages", threadID)
+	}
+	info := resp.Items[0].fetched()
+	return &info, nil
 }
 
 const maxResourceBytes = 20 << 20

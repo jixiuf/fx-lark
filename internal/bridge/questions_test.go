@@ -70,6 +70,31 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 					"body":       map[string]any{"content": `{"text":"被引用的原文"}`},
 				}},
 			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages" && r.URL.Query().Get("container_id_type") == "thread":
+			threadID := r.URL.Query().Get("container_id")
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []any{map[string]any{
+					"message_id": "om_thread_root",
+					"msg_type":   "text",
+					"body":       map[string]any{"content": fmt.Sprintf(`{"text":"这是%s 的第1 条消息"}`, threadID)},
+				}},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_topic_root":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []any{map[string]any{
+					"message_id": "om_topic_root",
+					"msg_type":   "text",
+					"body":       map[string]any{"content": `{"text":"这是话题B 的第1 条消息"}`},
+				}},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_thread_root":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []any{map[string]any{
+					"message_id": "om_thread_root",
+					"msg_type":   "text",
+					"body":       map[string]any{"content": `{"text":"这是话题A 的第1 条消息"}`},
+				}},
+			}})
 		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_merge_quote":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
 				"items": []any{

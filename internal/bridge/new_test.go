@@ -160,6 +160,55 @@ func TestMergeForwardQuotedAndDirect(t *testing.T) {
 	}
 }
 
+func TestInjectTopicRootOnce(t *testing.T) {
+	b, _, _ := newTestBridge(t)
+	key := "group:oc_topic:thread:om_topic_root"
+	conv := &conversation{key: key}
+	msg := &feishu.Message{
+		MessageID: "om_reply",
+		ChatID:    "oc_topic",
+		ChatType:  "group",
+		RootID:    "om_topic_root",
+		MsgType:   "text",
+		Content:   `{"text":"本话题的主题是什么"}`,
+	}
+	original := "[引用消息]\n[interactive]\n...\n\n[当前消息]\n本话题的主题是什么"
+	got, images, rootID := b.injectTopicRoot(context.Background(), conv, msg, original, nil)
+	if rootID != "om_topic_root" || len(images) != 0 {
+		t.Fatalf("rootID=%q images=%d", rootID, len(images))
+	}
+	if !strings.HasPrefix(got, "[话题根消息]\n") || !strings.Contains(got, "这是话题B 的第1 条消息") || !strings.Contains(got, original) {
+		t.Fatalf("injected prompt = %q", got)
+	}
+	if err := b.store.MarkTopicRoot(key, rootID); err != nil {
+		t.Fatal(err)
+	}
+	again, _, rootID2 := b.injectTopicRoot(context.Background(), conv, msg, original, nil)
+	if rootID2 != "" || again != original {
+		t.Fatalf("second injection rootID=%q prompt=%q", rootID2, again)
+	}
+	if err := b.store.DeleteSession(key); err != nil {
+		t.Fatal(err)
+	}
+	_, _, rootID3 := b.injectTopicRoot(context.Background(), conv, msg, original, nil)
+	if rootID3 != "om_topic_root" {
+		t.Fatalf("after reset rootID=%q", rootID3)
+	}
+
+	threadMsg := &feishu.Message{
+		MessageID: "om_reply_thread",
+		ChatID:    "oc_topic",
+		ChatType:  "group",
+		ThreadID:  "omt_thread",
+		MsgType:   "text",
+		Content:   `{"text":"话题内回复"}`,
+	}
+	gotThread, _, threadRootID := b.injectTopicRoot(context.Background(), &conversation{key: "group:oc_topic:thread:omt_thread"}, threadMsg, "话题内回复", nil)
+	if threadRootID != "om_thread_root" || !strings.Contains(gotThread, "这是话题A 的第1 条消息") {
+		t.Fatalf("thread root injection rootID=%q prompt=%q", threadRootID, gotThread)
+	}
+}
+
 func TestGroupNewWithoutMention(t *testing.T) {
 	if _, err := exec.LookPath("fx"); err != nil {
 		t.Skip("fx binary not in PATH")

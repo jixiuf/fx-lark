@@ -522,7 +522,13 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	rep.Start(ctx)
 
 	promptText, images := b.buildPrompt(ctx, msg, text)
+	promptText, images, injectedRootID := b.injectTopicRoot(ctx, conv, msg, promptText, images)
 	result, err := conv.sess.Prompt(ctx, promptText, images, rep.Append)
+	if err == nil && injectedRootID != "" {
+		if err := b.store.MarkTopicRoot(conv.key, injectedRootID); err != nil {
+			b.logger.Printf("[%s] mark topic root %s failed: %v", conv.key, injectedRootID, err)
+		}
+	}
 	finishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -543,6 +549,66 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	default:
 		rep.Finish(finishCtx, "", card.StatusFailed, "停止原因: "+result.StopReason)
 	}
+}
+
+// injectTopicRoot adds the topic root message to the first prompt of a topic
+// session. In topic-form groups Feishu sends the root message event without
+// thread_id/root_id/parent_id (so it lands in the group session), and only
+// replies carry the root id; without this the topic session lacks its root.
+func (b *Bridge) injectTopicRoot(ctx context.Context, conv *conversation, msg *feishu.Message, promptText string, images []fxsession.Image) (string, []fxsession.Image, string) {
+	if !strings.Contains(conv.key, ":thread:") {
+		return promptText, images, ""
+	}
+	rootID := b.resolveTopicRootID(ctx, msg)
+	if rootID == "" {
+		return promptText, images, ""
+	}
+	saved := b.store.Get(conv.key)
+	if saved.TopicRootID == rootID {
+		b.debugf("topic root %s already injected key=%s", rootID, conv.key)
+		return promptText, images, ""
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	info, err := b.feishu.GetMessage(fetchCtx, rootID)
+	cancel()
+	if err != nil {
+		b.debugf("fetch topic root message %s failed: %v", rootID, err)
+		return promptText, images, ""
+	}
+	if info.MessageID == "" {
+		info.MessageID = rootID
+	}
+	rendered, rootImages := b.expandQuotedMessage(ctx, info)
+	if rendered == "" && len(rootImages) == 0 {
+		return promptText, images, ""
+	}
+	if rendered == "" {
+		rendered = "用户发送了一张图片"
+	}
+	b.logger.Printf("[%s] inject topic root message %s type=%s text_len=%d images=%d", conv.key, rootID, info.MsgType, len(rendered), len(rootImages))
+	b.debugf("injected topic root key=%s root=%s type=%s text=%q", conv.key, rootID, info.MsgType, rendered)
+	return "[话题根消息]\n" + rendered + "\n\n" + promptText, append(rootImages, images...), rootID
+}
+
+func (b *Bridge) resolveTopicRootID(ctx context.Context, msg *feishu.Message) string {
+	if msg.RootID != "" && msg.RootID != msg.MessageID {
+		return msg.RootID
+	}
+	if msg.ThreadID != "" {
+		fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		root, err := b.feishu.GetThreadRootMessage(fetchCtx, msg.ThreadID)
+		cancel()
+		if err == nil && root != nil && root.MessageID != "" && root.MessageID != msg.MessageID {
+			return root.MessageID
+		}
+		if err != nil {
+			b.debugf("fetch thread %s root message failed: %v", msg.ThreadID, err)
+		}
+	}
+	if msg.ParentID != "" && msg.ParentID != msg.MessageID {
+		return msg.ParentID
+	}
+	return ""
 }
 
 // buildPrompt resolves quoted/merge-forward messages and images into prompt

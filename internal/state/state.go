@@ -11,9 +11,10 @@ import (
 
 // Conversation is the persisted per-conversation binding.
 type Conversation struct {
-	SessionID string `json:"sessionId,omitempty"`
-	Workspace string `json:"workspace,omitempty"`
-	UpdatedAt int64  `json:"updatedAt,omitempty"`
+	SessionID   string `json:"sessionId,omitempty"`
+	Workspace   string `json:"workspace,omitempty"`
+	TopicRootID string `json:"topicRootId,omitempty"`
+	UpdatedAt   int64  `json:"updatedAt,omitempty"`
 }
 
 type fileState struct {
@@ -71,9 +72,23 @@ func (s *Store) DeleteSession(key string) error {
 	conv, ok := s.data.Conversations[key]
 	if ok {
 		conv.SessionID = ""
+		conv.TopicRootID = ""
 		conv.UpdatedAt = time.Now().UnixMilli()
 		s.data.Conversations[key] = conv
 	}
+	err := s.saveLocked()
+	s.mu.Unlock()
+	return err
+}
+
+// MarkTopicRoot records that the topic root message has been injected into
+// the conversation's current fx session.
+func (s *Store) MarkTopicRoot(key, rootID string) error {
+	s.mu.Lock()
+	conv := s.data.Conversations[key]
+	conv.TopicRootID = rootID
+	conv.UpdatedAt = time.Now().UnixMilli()
+	s.data.Conversations[key] = conv
 	err := s.saveLocked()
 	s.mu.Unlock()
 	return err
