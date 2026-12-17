@@ -17,11 +17,13 @@ import (
 // Empty fields inherit the app/global setting; system_prompt is appended after
 // the app-level system_prompt.
 type GroupConfig struct {
-	SystemPrompt   string `toml:"system_prompt,omitempty"`
-	MCP            string `toml:"mcp,omitempty"`
-	Skills         string `toml:"skills,omitempty"`
-	PermissionMode string `toml:"permissionMode,omitempty"`
-	GroupPolicy    string `toml:"groupPolicy,omitempty"`
+	SystemPrompt    string   `toml:"system_prompt,omitempty"`
+	MCP             string   `toml:"mcp,omitempty"`
+	Skills          string   `toml:"skills,omitempty"`
+	PermissionMode  string   `toml:"permissionMode,omitempty"`
+	GroupPolicy     string   `toml:"groupPolicy,omitempty"`
+	AllowedCommands []string `toml:"allowedCommands,omitempty"`
+	DeniedCommands  []string `toml:"deniedCommands,omitempty"`
 }
 
 // AppConfig is one Feishu/Lark application entry under "apps" in config.toml.
@@ -49,6 +51,8 @@ type Config struct {
 	QuestionTimeoutSec int                  `toml:"questionTimeoutSec,omitempty"`
 	MCP                string               `toml:"mcp,omitempty"`
 	Skills             string               `toml:"skills,omitempty"`
+	AllowedCommands    []string             `toml:"allowedCommands,omitempty"`
+	DeniedCommands     []string             `toml:"deniedCommands,omitempty"`
 	FXBin              string               `toml:"fxBin"`
 	StatePath          string               `toml:"statePath"`
 	Debug              bool                 `toml:"debug,omitempty"`
@@ -139,6 +143,24 @@ func (c *Config) GroupPolicyForChat(chatID string) string {
 	return firstNonEmpty(c.GroupConfigForChat(chatID).GroupPolicy, c.GroupPolicy)
 }
 
+// AllowedCommandsForChat returns the effective shell command allowlist.
+// A group-level empty list explicitly clears the global allowlist.
+func (c *Config) AllowedCommandsForChat(chatID string) []string {
+	if group := c.GroupConfigForChat(chatID); group.AllowedCommands != nil {
+		return group.AllowedCommands
+	}
+	return c.AllowedCommands
+}
+
+// DeniedCommandsForChat returns the effective shell command denylist.
+// A group-level empty list explicitly clears the global denylist.
+func (c *Config) DeniedCommandsForChat(chatID string) []string {
+	if group := c.GroupConfigForChat(chatID); group.DeniedCommands != nil {
+		return group.DeniedCommands
+	}
+	return c.DeniedCommands
+}
+
 const (
 	DomainFeishu = "feishu"
 	DomainLark   = "lark"
@@ -193,6 +215,10 @@ func WriteTemplate(path string, force bool) (string, error) {
 	b.WriteString("# skills 可取: all / none / a,b / all,-a\n")
 	b.WriteString("# skills 过滤通过 fx PreToolUse hook 拦截 skill / toolbox open 及对技能目录的直接读写/搜索/命令访问；需先执行 fx-lark hooks install，并在工作区执行 fx hook trust\n")
 	fmt.Fprintf(&b, "skills = %s\n", tomlQuote("all"))
+	b.WriteString("# allowedCommands: 可选；非空时 shell 命令的每个命令段都必须匹配任一模式（* 任意字符，? 单字符）\n")
+	b.WriteString("# deniedCommands: 可选；shell 命令匹配任一模式则拒绝，优先于 allowedCommands；禁止 $() / 反引号 / 进程替换\n")
+	b.WriteString("allowedCommands = []\n")
+	b.WriteString("deniedCommands = []\n")
 	fmt.Fprintf(&b, "fxBin = %s\n", tomlQuote("fx"))
 	fmt.Fprintf(&b, "statePath = %s\n", tomlQuote("~/.fx-lark/state.json"))
 	fmt.Fprintf(&b, "debug = false\n\n")
@@ -216,6 +242,8 @@ func WriteTemplate(path string, force bool) (string, error) {
 	b.WriteString("#   skills         覆盖全局 skills；可取: all / none / a,b / all,-a（通过 fx hook 拦截 skill 调用）\n")
 	b.WriteString("#   permissionMode 覆盖 app 级 permissionMode；可取: auto / ask / full-access\n")
 	b.WriteString("#   groupPolicy    覆盖 app 级 groupPolicy；可取: mention / open\n")
+	b.WriteString("#   allowedCommands 覆盖全局 allowedCommands；空数组 [] 表示清空全局允许列表（即不限制允许范围）\n")
+	b.WriteString("#   deniedCommands  覆盖全局 deniedCommands；空数组 [] 表示清空全局拒绝列表\n")
 	b.WriteString("#\n")
 	b.WriteString("# 示例:\n")
 	b.WriteString("# [apps.default.groups.oc_chat_id]\n")
@@ -226,6 +254,8 @@ func WriteTemplate(path string, force bool) (string, error) {
 	b.WriteString("# skills = \"all\"\n")
 	b.WriteString("# permissionMode = \"auto\"\n")
 	b.WriteString("# groupPolicy = \"mention\"\n")
+	b.WriteString("# allowedCommands = [\"git *\", \"go test *\"]\n")
+	b.WriteString("# deniedCommands = [\"rm -rf *\", \"git push *\"]\n")
 	raw := []byte(b.String())
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
@@ -286,12 +316,22 @@ func Load(path, selector string) (*Config, error) {
 	cfg.AppSystemPrompt = app.SystemPrompt
 	cfg.GroupOverrides = make(map[string]GroupConfig, len(app.Groups))
 	for chatID, group := range app.Groups {
+		groupAllowed, err := normalizeCommandPatterns("allowedCommands", group.AllowedCommands)
+		if err != nil {
+			return nil, fmt.Errorf("groups[%s]: %w", chatID, err)
+		}
+		groupDenied, err := normalizeCommandPatterns("deniedCommands", group.DeniedCommands)
+		if err != nil {
+			return nil, fmt.Errorf("groups[%s]: %w", chatID, err)
+		}
 		cfg.GroupOverrides[chatID] = GroupConfig{
-			SystemPrompt:   group.SystemPrompt,
-			MCP:            strings.TrimSpace(group.MCP),
-			Skills:         strings.TrimSpace(group.Skills),
-			PermissionMode: strings.TrimSpace(group.PermissionMode),
-			GroupPolicy:    strings.TrimSpace(group.GroupPolicy),
+			SystemPrompt:    group.SystemPrompt,
+			MCP:             strings.TrimSpace(group.MCP),
+			Skills:          strings.TrimSpace(group.Skills),
+			PermissionMode:  strings.TrimSpace(group.PermissionMode),
+			GroupPolicy:     strings.TrimSpace(group.GroupPolicy),
+			AllowedCommands: groupAllowed,
+			DeniedCommands:  groupDenied,
 		}
 		if mode := strings.TrimSpace(group.PermissionMode); mode != "" {
 			switch mode {
@@ -308,6 +348,14 @@ func Load(path, selector string) (*Config, error) {
 	}
 
 	applyEnv(cfg)
+
+	var errPattern error
+	if cfg.AllowedCommands, errPattern = normalizeCommandPatterns("allowedCommands", cfg.AllowedCommands); errPattern != nil {
+		return nil, errPattern
+	}
+	if cfg.DeniedCommands, errPattern = normalizeCommandPatterns("deniedCommands", cfg.DeniedCommands); errPattern != nil {
+		return nil, errPattern
+	}
 
 	if cfg.ReactEmoji == "" {
 		cfg.ReactEmoji = "Get"
@@ -382,6 +430,21 @@ func selectApp(apps map[string]AppConfig, selector string) (string, AppConfig, e
 	}
 	sort.Strings(names)
 	return "", AppConfig{}, fmt.Errorf("app %q not found (available: %s)", selector, strings.Join(names, ", "))
+}
+
+func normalizeCommandPatterns(field string, patterns []string) ([]string, error) {
+	if patterns == nil {
+		return nil, nil
+	}
+	out := make([]string, 0, len(patterns))
+	for _, pattern := range patterns {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			return nil, fmt.Errorf("invalid %s: empty command pattern", field)
+		}
+		out = append(out, pattern)
+	}
+	return out, nil
 }
 
 func applyEnv(cfg *Config) {

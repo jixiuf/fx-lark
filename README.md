@@ -84,6 +84,11 @@ reactEmoji = "Get"
 questionTimeoutSec = 600
 mcp = "all"
 skills = "all"
+# allowedCommands 非空时，shell 命令必须匹配其中任一模式（* 任意字符，? 单字符）
+# deniedCommands 命中任一模式即拒绝，优先于 allowedCommands
+# 模式示例：["git *", "go test *"] / ["rm -rf *", "git push *"]
+allowedCommands = []
+deniedCommands = []
 fxBin = "fx"
 statePath = "~/.fx-lark/state.json"
 debug = false
@@ -111,6 +116,8 @@ mcp = "all"               # all / none / a,b / all,-a；留空继承全局
 skills = "all"            # all / none / a,b / all,-a；留空继承全局
 permissionMode = "auto"   # auto / ask / full-access；留空继承 app
 groupPolicy = "mention"   # mention / open；留空继承 app
+allowedCommands = ["git *", "go test *"]       # 覆盖全局 allowedCommands；[] 清空
+deniedCommands = ["rm -rf *", "git push *"]    # 覆盖全局 deniedCommands；[] 清空
 
 [apps.default.groups.oc_p2p_chat_id]
 system_prompt = """
@@ -141,6 +148,8 @@ system_prompt = ""
 | `questionTimeoutSec` | `600` | 交互问题卡片等待回答的超时秒数 |
 | `mcp` | `all` | 可用 MCP 过滤：`all` / `none` / `a,b` / `all,-a`（见下文“能力过滤”） |
 | `skills` | `all` | 可用 skills 过滤：`all` / `none` / `a,b` / `all,-a`（通过 fx `PreToolUse` hook 拦截，见下文“能力过滤”） |
+| `allowedCommands` | `[]` | 可选 shell 命令允许列表；非空时 `shell` 命令必须匹配其中任一模式；模式支持 `*` / `?` |
+| `deniedCommands` | `[]` | 可选 shell 命令拒绝列表；命中任一模式即拒绝，优先于 `allowedCommands` |
 | `fxBin` | `fx` | fx 可执行文件路径 |
 | `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
@@ -148,7 +157,7 @@ system_prompt = ""
 | `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto`（自动）/ `ask`（询问）/ `full-access`（完全权限） |
 | `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人：`mention`（必须 @）/ `open`（处理群里所有消息，需后台开通“获取群组中所有消息”权限） |
 | `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示。多行内容使用 TOML `"""..."""` |
-| `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 覆盖/追加配置。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头）**。支持字段：`system_prompt`（追加）、`mcp`、`skills`、`permissionMode`、`groupPolicy`；未写或留空的字段继承 app / 全局配置 |
+| `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 覆盖/追加配置。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头）**。支持字段：`system_prompt`（追加）、`mcp`、`skills`、`permissionMode`、`groupPolicy`、`allowedCommands`、`deniedCommands`；未写或留空的字段继承 app / 全局配置 |
 
 群级 `groups.<chat_id>` 可用字段汇总：
 
@@ -159,6 +168,8 @@ system_prompt = ""
 | `skills` | `all` / `none` / `a,b` / `all,-a` | 覆盖全局 `skills`；留空继承 |
 | `permissionMode` | `auto` / `ask` / `full-access` | 覆盖 app 级 `permissionMode`；留空继承 |
 | `groupPolicy` | `mention` / `open` | 覆盖 app 级 `groupPolicy`；留空继承 |
+| `allowedCommands` | 字符串数组 / `[]` | 覆盖全局 `allowedCommands`；未写继承全局，显式 `[]` 清空全局允许列表 |
+| `deniedCommands` | 字符串数组 / `[]` | 覆盖全局 `deniedCommands`；未写继承全局，显式 `[]` 清空全局拒绝列表 |
 
 关于“两层”系统提示词：
 
@@ -259,6 +270,30 @@ fx 目前没有 ACP 级 skills 过滤参数，桥接改为使用 fx 的 `PreTool
 - 需要严格隔离时应给 fx 增加原生 skills filter；已有会话发送 `/new` 后旧的 skill 内容才会从上下文中清除
 - hook 只对已信任并启用的 fx hooks 生效；`fx hook list` 可确认状态
 - 切换 skills 过滤后需要重启桥接并对已有会话 `/new`（环境变量随新的 `fx acp` 进程生效）
+
+### Shell 命令限制（按群）
+
+在全局或 `[apps.<app>.groups.<chat_id>]` 下配置命令白名单/黑名单，桥接会把当前会话生效的规则通过环境变量传给 `fx acp`，由 `PreToolUse` hook 在 `shell` 命令执行前拦截：
+
+```toml
+# 全局默认
+allowedCommands = ["git *", "go test *"]
+deniedCommands = ["rm -rf *", "git push *"]
+
+[apps.default.groups.oc_chat_id]
+allowedCommands = ["go test *", "git status"]   # 覆盖全局；[] 清空全局允许列表
+deniedCommands = ["curl *"]                     # 覆盖全局；[] 清空全局拒绝列表
+```
+
+规则：
+
+- 模式使用 `*` 匹配任意字符、`?` 匹配单个字符，匹配完整命令段
+- `deniedCommands` 优先：命中任一模式直接拒绝
+- `allowedCommands` 非空时，命令的每一段都必须匹配至少一个允许模式
+- 策略模式下会拒绝 `$()`、反引号、进程替换等 shell 展开；`;`、`&&`、`||`、`|` 会拆成多个命令段分别校验（多段命令需每段都满足允许列表）
+- 策略通过现有 `fx-lark-skill-guard` hook 执行，需要已安装并信任 hook（`fx-lark hooks install` + `fx hook trust`），修改后需重启 `fx-lark serve` 并对已有会话 `/new`
+- 这不是完整沙箱：不匹配列表的绕过方式（如变量展开、脚本内部调用、子进程）无法绝对阻断；需要强隔离时应使用操作系统沙箱/容器
+- fx 原生的 `permission` 规则位于 `~/.fx/settings.json`（`"permission": {"bash": {"rm -rf *": "deny"}}`）或工作区 `.fx/settings.json`，作用于全局/工作区，不能按飞书群区分
 
 ## 交互式提问（点击/多选）
 

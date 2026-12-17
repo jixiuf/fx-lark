@@ -16,16 +16,20 @@ import (
 func TestPerChatCapabilityPlans(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg := &config.Config{
-		MCP:            "none",
-		Skills:         "all",
-		PermissionMode: "auto",
-		GroupPolicy:    "mention",
+		MCP:             "none",
+		Skills:          "all",
+		PermissionMode:  "auto",
+		GroupPolicy:     "mention",
+		AllowedCommands: []string{"git *"},
+		DeniedCommands:  []string{"rm -rf *"},
 		GroupOverrides: map[string]config.GroupConfig{
 			"oc_group": {
-				MCP:            "feishu",
-				Skills:         "none",
-				PermissionMode: "ask",
-				GroupPolicy:    "open",
+				MCP:             "feishu",
+				Skills:          "none",
+				PermissionMode:  "ask",
+				GroupPolicy:     "open",
+				AllowedCommands: []string{"go test *"},
+				DeniedCommands:  []string{"curl *"},
 			},
 		},
 	}
@@ -53,6 +57,18 @@ func TestPerChatCapabilityPlans(t *testing.T) {
 	}
 	if got := cfg.GroupPolicyForChat("oc_group"); got != "open" {
 		t.Fatalf("groupPolicy = %q", got)
+	}
+	if got := b.planForChat("oc_group").allowedCommands; len(got) != 1 || got[0] != "go test *" {
+		t.Fatalf("group allowedCommands = %v", got)
+	}
+	if got := b.planForChat("oc_group").deniedCommands; len(got) != 1 || got[0] != "curl *" {
+		t.Fatalf("group deniedCommands = %v", got)
+	}
+	if got := b.planForChat("oc_other").allowedCommands; len(got) != 1 || got[0] != "git *" {
+		t.Fatalf("default allowedCommands = %v", got)
+	}
+	if got := b.planForChat("oc_other").deniedCommands; len(got) != 1 || got[0] != "rm -rf *" {
+		t.Fatalf("default deniedCommands = %v", got)
 	}
 }
 

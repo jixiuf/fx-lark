@@ -67,12 +67,19 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     2. 在运行 fx-lark 的工作区执行 fx hook trust 信任 hook
     3. 重启 fx-lark serve；已有会话建议发送 /new
   hook 会拦截 skill / toolbox open 以及 read_file/grep_files/glob_files/shell 对技能目录的直接访问，但不会隐藏 skill 目录/描述，也不是完整沙箱。
+  allowedCommands / deniedCommands 可按全局或群配置限制 shell 命令（* 任意字符，? 单字符）：
+    allowedCommands 非空时命令的每个命令段都必须匹配任一模式；deniedCommands 命中任一模式即拒绝（优先）。
+    策略模式禁止 $()、反引号、进程替换；; && || | 会拆成多个命令段分别校验。
+    命令策略同样通过 PreToolUse hook 执行，需要 fx-lark hooks install 和 fx hook trust。
   list-mcp / list-skills 会按 config.toml 中的 mcp / skills 显示启用状态。
   工作区 .mcp.json 不受 mcp 过滤；skills 过滤由 hook 对全局和工作区 skill 调用生效。
   修改过滤后请重启 serve 并对已有会话发送 /new。
 
 配置与环境变量:
   ~/.fx-lark/config.toml（TOML；多行 system_prompt 用 """..."""）例如:
+    allowedCommands = ["git *", "go test *"]   # 可选；空数组表示不限制
+    deniedCommands = ["rm -rf *", "git push *"] # 可选；命中即拒绝
+
     [apps.default]
     appId = "cli_xxx"
     appSecret = "..."
@@ -87,8 +94,10 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     skills = "all"                    # all | none | a,b | all,-a；留空继承全局
     permissionMode = "auto"           # auto | ask | full-access；留空继承 app
     groupPolicy = "mention"           # mention | open；留空继承 app
+    allowedCommands = ["go test *"]   # 覆盖全局 allowedCommands；[] 清空全局允许列表
+    deniedCommands = ["curl *"]       # 覆盖全局 deniedCommands；[] 清空全局拒绝列表
   permissionMode / groupPolicy / domain / system_prompt / groups 跟随各自 app 配置。
-  groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy，并追加 system_prompt。
+  groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
   groups 中留空的字段继承 app / 全局配置；其他未写字段同样继承。
   mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a；只能通过 config.toml 配置。
@@ -158,8 +167,10 @@ uninstall:
   只移除 fx-lark skill guard hook，不删除其他 hooks。
 
 skill guard:
-  桥接为每个 fx acp 会话设置环境变量 FX_LARK_SKILLS_FILTER，hook 命令
-  fx-lark hook-skill-guard 在 PreToolUse 阶段拦截 skill / toolbox open 以及对被禁技能目录的文件访问。
+  桥接为每个 fx acp 会话设置环境变量 FX_LARK_SKILLS_FILTER，以及可选的
+  FX_LARK_ALLOWED_COMMANDS / FX_LARK_DENIED_COMMANDS（JSON 字符串数组）。
+  hook 命令 fx-lark hook-skill-guard 在 PreToolUse 阶段拦截 skill / toolbox open、
+  对被禁技能目录的文件访问，以及 shell 命令策略。
 
 Flags:
   -h, --help            显示帮助

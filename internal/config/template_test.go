@@ -35,7 +35,7 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 	}
 	for _, key := range []string{
 		"apps", "workspace", "streaming", "reactEmoji", "questionTimeoutSec",
-		"mcp", "skills", "fxBin", "statePath", "debug",
+		"mcp", "skills", "allowedCommands", "deniedCommands", "fxBin", "statePath", "debug",
 	} {
 		if _, ok := parsed[key]; !ok {
 			t.Fatalf("template missing top-level field %q:\n%s", key, raw)
@@ -64,16 +64,22 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 	for _, want := range []string{
 		"permissionMode 可取: auto（自动）/ ask（询问）/ full-access（完全权限）",
 		"groupPolicy 可取: mention（群聊必须 @机器人）/ open（处理群内所有消息）",
+		"allowedCommands: 可选；非空时 shell 命令的每个命令段都必须匹配任一模式",
+		"deniedCommands: 可选；shell 命令匹配任一模式则拒绝，优先于 allowedCommands",
 		"# [apps.default.groups.oc_chat_id]",
 		"system_prompt  追加到 app 级 system_prompt 后面（不是覆盖）",
 		"mcp            覆盖全局 mcp；可取: all / none / a,b / all,-a",
 		"skills         覆盖全局 skills；可取: all / none / a,b / all,-a",
 		"permissionMode 覆盖 app 级 permissionMode；可取: auto / ask / full-access",
 		"groupPolicy    覆盖 app 级 groupPolicy；可取: mention / open",
+		"allowedCommands 覆盖全局 allowedCommands",
+		"deniedCommands  覆盖全局 deniedCommands",
 		"# mcp = \"all\"",
 		"# skills = \"all\"",
 		"# permissionMode = \"auto\"",
 		"# groupPolicy = \"mention\"",
+		"# allowedCommands = [\"git *\", \"go test *\"]",
+		"# deniedCommands = [\"rm -rf *\", \"git push *\"]",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("template missing %q:\n%s", want, text)

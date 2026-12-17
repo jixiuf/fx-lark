@@ -155,6 +155,54 @@ func TestDecideDeniesDirectSkillFileAccess(t *testing.T) {
 	}
 }
 
+func shellHookInput(command string) []byte {
+	return fileHookInput("shell", map[string]any{"command": command}, tTempWorkspace())
+}
+
+func tTempWorkspace() string { return "/tmp/fx-lark-test-workspace" }
+
+func TestCommandPolicy(t *testing.T) {
+	allowed := `["git *","go test *"]`
+	if ok, reason, err := DecideWithCommandPolicy("all", allowed, "", shellHookInput("git status")); err != nil || !ok {
+		t.Fatalf("allowed git: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, reason, err := DecideWithCommandPolicy("all", allowed, "", shellHookInput("go test ./...")); err != nil || !ok {
+		t.Fatalf("allowed go test: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	for _, cmd := range []string{
+		"rm -rf /tmp/x",
+		"git status && rm -rf /tmp/x",
+		"git status; echo hi",
+		"echo $(date)",
+		"echo `date`",
+	} {
+		if ok, reason, err := DecideWithCommandPolicy("all", allowed, "", shellHookInput(cmd)); err != nil || ok {
+			t.Fatalf("allowlist should deny %q: ok=%v reason=%q err=%v", cmd, ok, reason, err)
+		}
+	}
+
+	denied := `["rm -rf *","git push *"]`
+	for _, cmd := range []string{
+		"rm -rf /tmp/x",
+		"ls && rm -rf /tmp/x",
+		"git push origin main",
+		"echo $(rm -rf /tmp/x)",
+	} {
+		if ok, reason, err := DecideWithCommandPolicy("all", "", denied, shellHookInput(cmd)); err != nil || ok {
+			t.Fatalf("denylist should deny %q: ok=%v reason=%q err=%v", cmd, ok, reason, err)
+		}
+	}
+	if ok, reason, err := DecideWithCommandPolicy("all", "", denied, shellHookInput("ls -la")); err != nil || !ok {
+		t.Fatalf("denylist should allow ls: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, reason, err := DecideWithCommandPolicy("all", `["git *"]`, `["git push *"]`, shellHookInput("git push origin main")); err != nil || ok {
+		t.Fatalf("deny should override allow: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, _, err := DecideWithCommandPolicy("all", `["git *"]`, "", fileHookInput("read_file", map[string]any{"path": "/tmp/x"}, tTempWorkspace())); err != nil || !ok {
+		t.Fatalf("command policy should not block read_file: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestRunWritesDenyJSON(t *testing.T) {
 	var out bytes.Buffer
 	code := Run(bytes.NewReader(makeHookInput("cms", "")), &out, func(key string) string {
@@ -184,5 +232,21 @@ func TestRunWritesDenyJSON(t *testing.T) {
 	code = Run(bytes.NewReader(makeHookInput("cms", "")), &out, func(string) string { return "all" })
 	if code != 0 || out.Len() != 0 {
 		t.Fatalf("all output = %q code=%d", out.String(), code)
+	}
+
+	// Command policy must still run when the skills filter is all.
+	out.Reset()
+	code = Run(bytes.NewReader(shellHookInput("rm -rf /tmp/x")), &out, func(key string) string {
+		switch key {
+		case EnvFilter:
+			return "all"
+		case EnvDeniedCommands:
+			return `["rm -rf *"]`
+		default:
+			return ""
+		}
+	})
+	if code != 0 || !strings.Contains(out.String(), `"permissionDecision":"deny"`) {
+		t.Fatalf("command policy with skills all: code=%d output=%q", code, out.String())
 	}
 }

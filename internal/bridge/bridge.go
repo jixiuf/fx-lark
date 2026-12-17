@@ -57,9 +57,11 @@ type conversation struct {
 }
 
 type capabilityPlan struct {
-	mcpFilter    caps.Filter
-	skillsFilter caps.Filter
-	profileMCP   caps.ProfileMCP
+	mcpFilter       caps.Filter
+	skillsFilter    caps.Filter
+	profileMCP      caps.ProfileMCP
+	allowedCommands []string
+	deniedCommands  []string
 }
 
 type promptAttachments struct {
@@ -139,10 +141,12 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 
 	b.chatPlans = make(map[string]capabilityPlan)
 	home := config.HomeDir()
-	buildPlan := func(mcpSpec, skillsSpec string) (capabilityPlan, error) {
+	buildPlan := func(mcpSpec, skillsSpec string, allowedCommands, deniedCommands []string) (capabilityPlan, error) {
 		p := capabilityPlan{
-			mcpFilter:    caps.Parse(mcpSpec),
-			skillsFilter: caps.Parse(skillsSpec),
+			mcpFilter:       caps.Parse(mcpSpec),
+			skillsFilter:    caps.Parse(skillsSpec),
+			allowedCommands: allowedCommands,
+			deniedCommands:  deniedCommands,
 		}
 		if p.mcpFilter.IsAll() {
 			p.profileMCP = caps.ProfileMCP{UseProfileAll: true}
@@ -156,14 +160,14 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 		return p, nil
 	}
 
-	defaultPlan, err := buildPlan(cfg.MCP, cfg.Skills)
+	defaultPlan, err := buildPlan(cfg.MCP, cfg.Skills, cfg.AllowedCommands, cfg.DeniedCommands)
 	if err != nil {
 		b.initErr = err
 		return b
 	}
 	b.defaultPlan = defaultPlan
 	for chatID := range cfg.GroupOverrides {
-		plan, err := buildPlan(cfg.MCPForChat(chatID), cfg.SkillsForChat(chatID))
+		plan, err := buildPlan(cfg.MCPForChat(chatID), cfg.SkillsForChat(chatID), cfg.AllowedCommandsForChat(chatID), cfg.DeniedCommandsForChat(chatID))
 		if err != nil {
 			b.initErr = fmt.Errorf("chat %s: %w", chatID, err)
 			return b
@@ -196,9 +200,9 @@ func (b *Bridge) logCapabilities() {
 	logPlan := func(scope string, plan capabilityPlan) {
 		feishuMCP := plan.mcpFilter.Allows("feishu")
 		profileCount := len(plan.profileMCP.Servers)
-		b.logger.Printf("capabilities[%s]: mcp=%s (feishu=%v profileAll=%v profileSelected=%d) skills=%s (hook enforced)",
+		b.logger.Printf("capabilities[%s]: mcp=%s (feishu=%v profileAll=%v profileSelected=%d) skills=%s (hook enforced) allowedCommands=%v deniedCommands=%v",
 			scope, plan.mcpFilter.String(), feishuMCP, plan.profileMCP.UseProfileAll, profileCount,
-			plan.skillsFilter.String())
+			plan.skillsFilter.String(), plan.allowedCommands, plan.deniedCommands)
 		for _, note := range plan.profileMCP.Notes {
 			b.logger.Printf("capabilities[%s]: %s", scope, note)
 		}
@@ -535,6 +539,16 @@ func (b *Bridge) getConversation(key, chatID string) *conversation {
 	sess.SystemPrompt = b.cfg.SystemPromptForChat(chatID)
 	if !plan.skillsFilter.IsAll() {
 		sess.ExtraEnv = append(sess.ExtraEnv, skillhook.EnvFilter+"="+plan.skillsFilter.String())
+	}
+	if len(plan.allowedCommands) > 0 {
+		if raw, err := json.Marshal(plan.allowedCommands); err == nil {
+			sess.ExtraEnv = append(sess.ExtraEnv, skillhook.EnvAllowedCommands+"="+string(raw))
+		}
+	}
+	if len(plan.deniedCommands) > 0 {
+		if raw, err := json.Marshal(plan.deniedCommands); err == nil {
+			sess.ExtraEnv = append(sess.ExtraEnv, skillhook.EnvDeniedCommands+"="+string(raw))
+		}
 	}
 	if plan.mcpFilter.Allows("feishu") {
 		if qSrv, err := b.ensureQuestionServer(); err == nil {
@@ -1048,10 +1062,11 @@ func (b *Bridge) statusText(key, chatID string) string {
 	if busy {
 		stateText = "处理中"
 	}
-	return fmt.Sprintf("应用: %s（%s）\n会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）\n权限模式: %s\n群策略: %s\nMCP: %s\nSkills: %s",
+	return fmt.Sprintf("应用: %s（%s）\n会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）\n权限模式: %s\n群策略: %s\nMCP: %s\nSkills: %s\nAllowedCommands: %s\nDeniedCommands: %s",
 		b.cfg.AppName, b.cfg.AppID, key, workspace, sessionID, model, stateText, queued,
 		b.cfg.PermissionModeForChat(chatID), b.cfg.GroupPolicyForChat(chatID),
-		plan.mcpFilter.String(), plan.skillsFilter.String())
+		plan.mcpFilter.String(), plan.skillsFilter.String(),
+		strings.Join(plan.allowedCommands, ", "), strings.Join(plan.deniedCommands, ", "))
 }
 
 const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建新会话）

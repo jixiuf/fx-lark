@@ -117,6 +117,9 @@ func TestLoadGroupOverrides(t *testing.T) {
 	t.Setenv("HOME", home)
 	clearEnv(t)
 	path := writeConfig(t, home, `
+allowedCommands = ["git *"]
+deniedCommands = ["rm -rf *"]
+
 [apps.default]
 appId = "cli_default"
 appSecret = "sec_default"
@@ -129,9 +132,15 @@ skills = "lark-im"
 permissionMode = "ask"
 groupPolicy = "open"
 system_prompt = "group prompt"
+allowedCommands = ["go test *"]
+deniedCommands = ["curl *"]
 
 [apps.default.groups.oc_inherit]
 system_prompt = "inherit capabilities"
+
+[apps.default.groups.oc_clear]
+allowedCommands = []
+deniedCommands = []
 `)
 	cfg, err := Load(path, "")
 	if err != nil {
@@ -160,6 +169,24 @@ system_prompt = "inherit capabilities"
 	}
 	if got := cfg.GroupPolicyForChat("oc_inherit"); got != "mention" {
 		t.Fatalf("inherited groupPolicy = %q", got)
+	}
+	if got := cfg.AllowedCommandsForChat("oc_group"); strings.Join(got, ",") != "go test *" {
+		t.Fatalf("group allowedCommands = %v", got)
+	}
+	if got := cfg.DeniedCommandsForChat("oc_group"); strings.Join(got, ",") != "curl *" {
+		t.Fatalf("group deniedCommands = %v", got)
+	}
+	if got := cfg.AllowedCommandsForChat("oc_inherit"); strings.Join(got, ",") != "git *" {
+		t.Fatalf("inherited allowedCommands = %v", got)
+	}
+	if got := cfg.DeniedCommandsForChat("oc_inherit"); strings.Join(got, ",") != "rm -rf *" {
+		t.Fatalf("inherited deniedCommands = %v", got)
+	}
+	if got := cfg.AllowedCommandsForChat("oc_clear"); len(got) != 0 {
+		t.Fatalf("cleared allowedCommands = %v", got)
+	}
+	if got := cfg.DeniedCommandsForChat("oc_clear"); len(got) != 0 {
+		t.Fatalf("cleared deniedCommands = %v", got)
 	}
 	if got := cfg.MCPForChat("oc_unknown"); got != cfg.MCP {
 		t.Fatalf("unknown chat mcp = %q", got)

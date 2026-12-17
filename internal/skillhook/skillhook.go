@@ -19,6 +19,13 @@ import (
 // skills filter (all / none / a,b / all,-a).
 const EnvFilter = "FX_LARK_SKILLS_FILTER"
 
+// Command policy environment variables hold JSON string arrays of shell
+// command patterns for the current chat. Empty/absent means no restriction.
+const (
+	EnvAllowedCommands = "FX_LARK_ALLOWED_COMMANDS"
+	EnvDeniedCommands  = "FX_LARK_DENIED_COMMANDS"
+)
+
 type hookInput struct {
 	HookEventName string          `json:"hook_event_name"`
 	ToolName      string          `json:"tool_name"`
@@ -42,8 +49,15 @@ type toolInput struct {
 // Decide returns whether a PreToolUse call is allowed by the skills filter on
 // the hook input JSON. It returns the denial reason when the call is blocked.
 func Decide(filterSpec string, inputJSON []byte) (bool, string, error) {
+	return DecideWithCommandPolicy(filterSpec, "", "", inputJSON)
+}
+
+// DecideWithCommandPolicy applies both the skills filter and the optional
+// per-chat shell command policy (JSON string arrays of wildcard patterns).
+func DecideWithCommandPolicy(filterSpec, allowedJSON, deniedJSON string, inputJSON []byte) (bool, string, error) {
 	filter := caps.Parse(filterSpec)
-	if filter.IsAll() {
+	allowed, denied, policyErr := parseCommandPolicy(allowedJSON, deniedJSON)
+	if filter.IsAll() && len(allowed) == 0 && len(denied) == 0 && policyErr == nil {
 		return true, "", nil
 	}
 	var in hookInput
@@ -51,12 +65,29 @@ func Decide(filterSpec string, inputJSON []byte) (bool, string, error) {
 		return false, "无法解析 skill hook 输入", err
 	}
 	tool := strings.ToLower(strings.TrimSpace(in.ToolName))
+	if tool == "shell" {
+		if policyErr != nil {
+			return false, "命令策略配置无效", policyErr
+		}
+		var args toolInput
+		if len(in.ToolInput) > 0 {
+			if err := json.Unmarshal(in.ToolInput, &args); err != nil {
+				return false, "无法解析 shell 参数", err
+			}
+		}
+		if ok, reason := checkShellCommand(args.Command, allowed, denied); !ok {
+			return false, reason, nil
+		}
+	}
+	if filter.IsAll() {
+		return true, "", nil
+	}
 	workspace := strings.TrimSpace(in.ProjectDir)
 	if workspace == "" {
 		workspace = strings.TrimSpace(in.Cwd)
 	}
 	home := config.HomeDir()
-	denied := deniedSkills(filter, home, workspace)
+	deniedSkillList := deniedSkills(filter, home, workspace)
 
 	var args toolInput
 	if len(in.ToolInput) > 0 {
@@ -105,25 +136,213 @@ func Decide(filterSpec string, inputJSON []byte) (bool, string, error) {
 		}
 		return false, denyReason(filter, candidates...), nil
 	case "read_file", "write_file", "edit_file":
-		if deniedPathFor(args.Path, workspace, denied) {
-			return false, denyPathReason(filter, args.Path, denied), nil
+		if deniedPathFor(args.Path, workspace, deniedSkillList) {
+			return false, denyPathReason(filter, args.Path, deniedSkillList), nil
 		}
 	case "grep_files", "glob_files":
-		if deniedPathFor(args.Path, workspace, denied) {
-			return false, denyPathReason(filter, args.Path, denied), nil
+		if deniedPathFor(args.Path, workspace, deniedSkillList) {
+			return false, denyPathReason(filter, args.Path, deniedSkillList), nil
 		}
-		if referencesDeniedSkill(args.Pattern, denied) {
-			return false, denyReason(filter, deniedNamesFor(args.Pattern, denied)...), nil
+		if referencesDeniedSkill(args.Pattern, deniedSkillList) {
+			return false, denyReason(filter, deniedNamesFor(args.Pattern, deniedSkillList)...), nil
 		}
 	case "shell":
-		if args.Cwd != "" && deniedPathFor(args.Cwd, workspace, denied) {
-			return false, denyPathReason(filter, args.Cwd, denied), nil
+		if args.Cwd != "" && deniedPathFor(args.Cwd, workspace, deniedSkillList) {
+			return false, denyPathReason(filter, args.Cwd, deniedSkillList), nil
 		}
-		if denied := matchDeniedInCommand(args.Command, denied); denied != nil {
+		if denied := matchDeniedInCommand(args.Command, deniedSkillList); denied != nil {
 			return false, denyReason(filter, denied.Name, denied.DirName), nil
 		}
 	}
 	return true, "", nil
+}
+
+func parseCommandPolicy(allowedJSON, deniedJSON string) ([]string, []string, error) {
+	parse := func(raw string) ([]string, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil, nil
+		}
+		var patterns []string
+		if err := json.Unmarshal([]byte(raw), &patterns); err != nil {
+			return nil, err
+		}
+		out := make([]string, 0, len(patterns))
+		for _, pattern := range patterns {
+			pattern = strings.TrimSpace(pattern)
+			if pattern != "" {
+				out = append(out, pattern)
+			}
+		}
+		return out, nil
+	}
+	allowed, err := parse(allowedJSON)
+	if err != nil {
+		return nil, nil, err
+	}
+	denied, err := parse(deniedJSON)
+	if err != nil {
+		return nil, nil, err
+	}
+	return allowed, denied, nil
+}
+
+func checkShellCommand(command string, allowed, denied []string) (bool, string) {
+	command = strings.TrimSpace(command)
+	if command == "" || (len(allowed) == 0 && len(denied) == 0) {
+		return true, ""
+	}
+	if hasShellExpansion(command) {
+		return false, "命令策略禁止 shell 命令替换/展开（$()、反引号、进程替换）"
+	}
+	segments := splitShellSegments(command)
+	for _, pattern := range denied {
+		if wildcardMatch(pattern, command) {
+			return false, fmt.Sprintf("shell 命令被禁止（匹配: %s）", pattern)
+		}
+		for _, segment := range segments {
+			if wildcardMatch(pattern, segment) {
+				return false, fmt.Sprintf("shell 命令被禁止（匹配: %s）", pattern)
+			}
+		}
+	}
+	if len(allowed) > 0 {
+		if len(segments) == 0 {
+			return false, "shell 命令不在允许列表"
+		}
+		for _, segment := range segments {
+			matched := false
+			for _, pattern := range allowed {
+				if wildcardMatch(pattern, segment) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false, fmt.Sprintf("shell 命令不在允许列表（不支持: %s）", segment)
+			}
+		}
+	}
+	return true, ""
+}
+
+// hasShellExpansion reports command substitution or process substitution. The
+// hook is a policy gate, not a shell parser, so policy mode rejects these
+// rather than trying to evaluate them.
+func hasShellExpansion(command string) bool {
+	inSingle := false
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if c == '\\' && !inSingle && i+1 < len(command) {
+			i++
+			continue
+		}
+		if c == '\'' {
+			inSingle = !inSingle
+			continue
+		}
+		if inSingle {
+			continue
+		}
+		if c == '`' {
+			return true
+		}
+		if c == '$' && i+1 < len(command) && command[i+1] == '(' {
+			return true
+		}
+		if (c == '<' || c == '>') && i+1 < len(command) && command[i+1] == '(' {
+			return true
+		}
+	}
+	return false
+}
+
+// splitShellSegments splits a command on unquoted shell command separators so
+// allow/deny patterns are checked against each part, not only the whole line.
+func splitShellSegments(command string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+	flush := func() {
+		segment := strings.TrimSpace(cur.String())
+		if segment != "" {
+			out = append(out, segment)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if c == '\\' && !inSingle && i+1 < len(command) {
+			cur.WriteByte(c)
+			i++
+			cur.WriteByte(command[i])
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			cur.WriteByte(c)
+			continue
+		}
+		if !inSingle && !inDouble && (c == ';' || c == '\n' || c == '\r' || c == '|' || c == '&') {
+			// Keep redirections such as 2>&1 and &>file inside one segment.
+			if c == '&' {
+				prev := byte(0)
+				if i > 0 {
+					prev = command[i-1]
+				}
+				next := byte(0)
+				if i+1 < len(command) {
+					next = command[i+1]
+				}
+				if prev == '>' || prev == '<' || next == '>' {
+					cur.WriteByte(c)
+					continue
+				}
+			}
+			flush()
+			if (c == '|' || c == '&') && i+1 < len(command) && command[i+1] == c {
+				i++
+			}
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	return out
+}
+
+// wildcardMatch matches a whole string with * (any sequence) and ? (one rune).
+func wildcardMatch(pattern, text string) bool {
+	p := []rune(pattern)
+	t := []rune(text)
+	pi, ti := 0, 0
+	star, mark := -1, 0
+	for ti < len(t) {
+		switch {
+		case pi < len(p) && (p[pi] == '?' || p[pi] == t[ti]):
+			pi++
+			ti++
+		case pi < len(p) && p[pi] == '*':
+			star = pi
+			mark = ti
+			pi++
+		case star >= 0:
+			pi = star + 1
+			mark++
+			ti = mark
+		default:
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
 }
 
 func skillCandidates(name, location string) []string {
@@ -384,15 +603,12 @@ func matchDeniedInCommand(command string, denied []caps.SkillInfo) *caps.SkillIn
 // PreToolUse JSON answer so fx reports the reason and rejects the call.
 func Run(r io.Reader, w io.Writer, getenv func(string) string) int {
 	filterSpec := getenv(EnvFilter)
-	if caps.Parse(filterSpec).IsAll() {
-		return 0
-	}
 	input, err := io.ReadAll(io.LimitReader(r, 2<<20))
 	if err != nil {
 		writeDeny(w, "读取 skill hook 输入失败")
 		return 0
 	}
-	allowed, reason, err := Decide(filterSpec, input)
+	allowed, reason, err := DecideWithCommandPolicy(filterSpec, getenv(EnvAllowedCommands), getenv(EnvDeniedCommands), input)
 	if err != nil {
 		writeDeny(w, reason)
 		return 0
