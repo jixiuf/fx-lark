@@ -14,6 +14,7 @@ import (
 )
 
 func TestPerChatCapabilityPlans(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	cfg := &config.Config{
 		MCP:            "none",
 		Skills:         "all",
