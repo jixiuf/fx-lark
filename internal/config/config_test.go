@@ -112,6 +112,81 @@ appId = "cli_default"
 	}
 }
 
+func TestLoadGroupOverrides(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+permissionMode = "auto"
+groupPolicy = "mention"
+
+[apps.default.groups.oc_group]
+mcp = "feishu"
+skills = "lark-im"
+permissionMode = "ask"
+groupPolicy = "open"
+system_prompt = "group prompt"
+
+[apps.default.groups.oc_inherit]
+system_prompt = "inherit capabilities"
+`)
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.MCPForChat("oc_group"); got != "feishu" {
+		t.Fatalf("group mcp = %q", got)
+	}
+	if got := cfg.SkillsForChat("oc_group"); got != "lark-im" {
+		t.Fatalf("group skills = %q", got)
+	}
+	if got := cfg.PermissionModeForChat("oc_group"); got != "ask" {
+		t.Fatalf("group permissionMode = %q", got)
+	}
+	if got := cfg.GroupPolicyForChat("oc_group"); got != "open" {
+		t.Fatalf("group groupPolicy = %q", got)
+	}
+	if got := cfg.MCPForChat("oc_inherit"); got != cfg.MCP {
+		t.Fatalf("inherited mcp = %q", got)
+	}
+	if got := cfg.SkillsForChat("oc_inherit"); got != cfg.Skills {
+		t.Fatalf("inherited skills = %q", got)
+	}
+	if got := cfg.PermissionModeForChat("oc_inherit"); got != "auto" {
+		t.Fatalf("inherited permissionMode = %q", got)
+	}
+	if got := cfg.GroupPolicyForChat("oc_inherit"); got != "mention" {
+		t.Fatalf("inherited groupPolicy = %q", got)
+	}
+	if got := cfg.MCPForChat("oc_unknown"); got != cfg.MCP {
+		t.Fatalf("unknown chat mcp = %q", got)
+	}
+}
+
+func TestLoadRejectsInvalidGroupPolicy(t *testing.T) {
+	for _, body := range []string{
+		"permissionMode = \"yolo\"",
+		"groupPolicy = \"all\"",
+	} {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		clearEnv(t)
+		path := writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+
+[apps.default.groups.oc_group]
+`+body+"\n")
+		if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "groups[oc_group]") {
+			t.Fatalf("%s err = %v", body, err)
+		}
+	}
+}
+
 func TestLoadRejectsUnknownPermissionMode(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

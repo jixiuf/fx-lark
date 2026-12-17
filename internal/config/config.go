@@ -12,10 +12,16 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// GroupConfig holds per-chat prompt additions for one app. The map is keyed
+// GroupConfig holds per-chat overrides/additions for one app. The map is keyed
 // by Feishu chat_id (oc_...) and works for both group chats and p2p chats.
+// Empty fields inherit the app/global setting; system_prompt is appended after
+// the app-level system_prompt.
 type GroupConfig struct {
-	SystemPrompt string `toml:"system_prompt,omitempty"`
+	SystemPrompt   string `toml:"system_prompt,omitempty"`
+	MCP            string `toml:"mcp,omitempty"`
+	Skills         string `toml:"skills,omitempty"`
+	PermissionMode string `toml:"permissionMode,omitempty"`
+	GroupPolicy    string `toml:"groupPolicy,omitempty"`
 }
 
 // AppConfig is one Feishu/Lark application entry under "apps" in config.toml.
@@ -48,14 +54,14 @@ type Config struct {
 	Debug              bool                 `toml:"debug,omitempty"`
 
 	// Resolved from Apps + selector/env; never read from TOML directly.
-	AppName         string            `toml:"-"`
-	AppID           string            `toml:"-"`
-	AppSecret       string            `toml:"-"`
-	Domain          string            `toml:"-"`
-	PermissionMode  string            `toml:"-"`
-	GroupPolicy     string            `toml:"-"`
-	AppSystemPrompt string            `toml:"-"`
-	GroupPrompts    map[string]string `toml:"-"`
+	AppName         string                 `toml:"-"`
+	AppID           string                 `toml:"-"`
+	AppSecret       string                 `toml:"-"`
+	Domain          string                 `toml:"-"`
+	PermissionMode  string                 `toml:"-"`
+	GroupPolicy     string                 `toml:"-"`
+	AppSystemPrompt string                 `toml:"-"`
+	GroupOverrides  map[string]GroupConfig `toml:"-"`
 }
 
 // DefaultSystemPrompt is the bridge's default client system prompt written
@@ -82,6 +88,21 @@ const DefaultSystemPrompt = `你在飞书聊天中与用户对话。需要用户
 - 用 thread_id 或 root_id 查询话题/回复链上下文
 当引用卡片只有占位内容、上下文不足、需要历史消息或无法判断群/话题时，应先根据上述 ID 主动查询飞书上下文，不要凭空猜测；如果缺少必要 ID 或查询失败，明确告诉用户缺少什么线索。`
 
+// GroupConfigForChat returns the configured per-chat overrides for chatID.
+func (c *Config) GroupConfigForChat(chatID string) GroupConfig {
+	if c == nil || chatID == "" {
+		return GroupConfig{}
+	}
+	return c.GroupOverrides[chatID]
+}
+
+func firstNonEmpty(value, fallback string) string {
+	if trimmed := strings.TrimSpace(value); trimmed != "" {
+		return trimmed
+	}
+	return fallback
+}
+
 // SystemPromptForChat returns the configured client system prompt for chatID:
 // app-level system_prompt followed by the per-chat system_prompt, if any.
 // The bridge appends no hidden default when these are empty.
@@ -90,12 +111,32 @@ func (c *Config) SystemPromptForChat(chatID string) string {
 	if p := strings.TrimSpace(c.AppSystemPrompt); p != "" {
 		parts = append(parts, p)
 	}
-	if chatID != "" {
-		if p := strings.TrimSpace(c.GroupPrompts[chatID]); p != "" {
+	if g := c.GroupConfigForChat(chatID); g.SystemPrompt != "" {
+		if p := strings.TrimSpace(g.SystemPrompt); p != "" {
 			parts = append(parts, p)
 		}
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+// MCPForChat returns the effective MCP filter for chatID.
+func (c *Config) MCPForChat(chatID string) string {
+	return firstNonEmpty(c.GroupConfigForChat(chatID).MCP, c.MCP)
+}
+
+// SkillsForChat returns the effective skills filter for chatID.
+func (c *Config) SkillsForChat(chatID string) string {
+	return firstNonEmpty(c.GroupConfigForChat(chatID).Skills, c.Skills)
+}
+
+// PermissionModeForChat returns the effective permission mode for chatID.
+func (c *Config) PermissionModeForChat(chatID string) string {
+	return firstNonEmpty(c.GroupConfigForChat(chatID).PermissionMode, c.PermissionMode)
+}
+
+// GroupPolicyForChat returns the effective group policy for chatID.
+func (c *Config) GroupPolicyForChat(chatID string) string {
+	return firstNonEmpty(c.GroupConfigForChat(chatID).GroupPolicy, c.GroupPolicy)
 }
 
 const (
@@ -141,12 +182,15 @@ func WriteTemplate(path string, force bool) (string, error) {
 	}
 	var b strings.Builder
 	b.WriteString("# fx-lark configuration\n")
-	b.WriteString("# 多行 system_prompt 可使用 TOML 多行字符串 \"\"\"...\"\"\"\n\n")
+	b.WriteString("# 多行 system_prompt 可使用 TOML 多行字符串 \"\"\"...\"\"\"\n")
+	b.WriteString("# mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a\n\n")
 	fmt.Fprintf(&b, "workspace = %s\n", tomlQuote(""))
 	fmt.Fprintf(&b, "streaming = true\n")
 	fmt.Fprintf(&b, "reactEmoji = %s\n", tomlQuote("Get"))
 	fmt.Fprintf(&b, "questionTimeoutSec = 600\n")
+	b.WriteString("# mcp 可取: all / none / a,b / all,-a\n")
 	fmt.Fprintf(&b, "mcp = %s\n", tomlQuote("all"))
+	b.WriteString("# skills 可取: all / none / a,b / all,-a\n")
 	fmt.Fprintf(&b, "skills = %s\n", tomlQuote("all"))
 	fmt.Fprintf(&b, "fxBin = %s\n", tomlQuote("fx"))
 	fmt.Fprintf(&b, "statePath = %s\n", tomlQuote("~/.fx-lark/state.json"))
@@ -154,18 +198,33 @@ func WriteTemplate(path string, force bool) (string, error) {
 	b.WriteString("[apps.default]\n")
 	fmt.Fprintf(&b, "appId = %s\n", tomlQuote(""))
 	fmt.Fprintf(&b, "appSecret = %s\n", tomlQuote(""))
+	b.WriteString("# domain 可取: feishu / lark\n")
 	fmt.Fprintf(&b, "domain = %s\n", tomlQuote(DomainFeishu))
+	b.WriteString("# permissionMode 可取: auto（自动）/ ask（询问）/ full-access（完全权限）\n")
 	fmt.Fprintf(&b, "permissionMode = %s\n", tomlQuote("auto"))
+	b.WriteString("# groupPolicy 可取: mention（群聊必须 @机器人）/ open（处理群内所有消息）\n")
 	fmt.Fprintf(&b, "groupPolicy = %s\n", tomlQuote("mention"))
 	b.WriteString("system_prompt = \"\"\"\n")
 	b.WriteString(DefaultSystemPrompt)
 	b.WriteString("\n\"\"\"\n\n")
 	b.WriteString("[apps.default.groups]\n")
-	b.WriteString("# 按 chat_id（群聊或单聊的 oc_...）追加系统提示，例如：\n")
+	b.WriteString("# 按 chat_id（群聊或单聊的 oc_...）覆盖/追加配置；不写或留空则继承 app / 全局配置。\n")
+	b.WriteString("# 可用字段:\n")
+	b.WriteString("#   system_prompt  追加到 app 级 system_prompt 后面（不是覆盖）\n")
+	b.WriteString("#   mcp            覆盖全局 mcp；可取: all / none / a,b / all,-a\n")
+	b.WriteString("#   skills         覆盖全局 skills；可取: all / none / a,b / all,-a\n")
+	b.WriteString("#   permissionMode 覆盖 app 级 permissionMode；可取: auto / ask / full-access\n")
+	b.WriteString("#   groupPolicy    覆盖 app 级 groupPolicy；可取: mention / open\n")
+	b.WriteString("#\n")
+	b.WriteString("# 示例:\n")
 	b.WriteString("# [apps.default.groups.oc_chat_id]\n")
 	b.WriteString("# system_prompt = \"\"\"\n")
 	b.WriteString("# 该群/单聊的追加提示\n")
 	b.WriteString("# \"\"\"\n")
+	b.WriteString("# mcp = \"all\"\n")
+	b.WriteString("# skills = \"all\"\n")
+	b.WriteString("# permissionMode = \"auto\"\n")
+	b.WriteString("# groupPolicy = \"mention\"\n")
 	raw := []byte(b.String())
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
@@ -224,10 +283,26 @@ func Load(path, selector string) (*Config, error) {
 	cfg.PermissionMode = app.PermissionMode
 	cfg.GroupPolicy = app.GroupPolicy
 	cfg.AppSystemPrompt = app.SystemPrompt
-	cfg.GroupPrompts = make(map[string]string, len(app.Groups))
+	cfg.GroupOverrides = make(map[string]GroupConfig, len(app.Groups))
 	for chatID, group := range app.Groups {
-		if prompt := strings.TrimSpace(group.SystemPrompt); prompt != "" {
-			cfg.GroupPrompts[chatID] = prompt
+		cfg.GroupOverrides[chatID] = GroupConfig{
+			SystemPrompt:   group.SystemPrompt,
+			MCP:            strings.TrimSpace(group.MCP),
+			Skills:         strings.TrimSpace(group.Skills),
+			PermissionMode: strings.TrimSpace(group.PermissionMode),
+			GroupPolicy:    strings.TrimSpace(group.GroupPolicy),
+		}
+		if mode := strings.TrimSpace(group.PermissionMode); mode != "" {
+			switch mode {
+			case "auto", "ask", "full-access":
+			default:
+				return nil, fmt.Errorf("groups[%s]: invalid permissionMode %q (want auto, ask, or full-access)", chatID, mode)
+			}
+		}
+		if policy := strings.TrimSpace(group.GroupPolicy); policy != "" {
+			if policy != "mention" && policy != "open" {
+				return nil, fmt.Errorf("groups[%s]: invalid groupPolicy %q (want mention or open)", chatID, policy)
+			}
 		}
 	}
 

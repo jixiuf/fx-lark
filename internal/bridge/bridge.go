@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -44,12 +45,21 @@ type job struct {
 }
 
 type conversation struct {
-	key  string
-	sess *fxsession.Session
-	jobs chan job
+	key    string
+	chatID string
+	plan   capabilityPlan
+	sess   *fxsession.Session
+	jobs   chan job
 
 	replyMu sync.RWMutex
 	replyTo string
+}
+
+type capabilityPlan struct {
+	mcpFilter    caps.Filter
+	skillsFilter caps.Filter
+	profileMCP   caps.ProfileMCP
+	shadowHome   caps.ShadowHome
 }
 
 func (c *conversation) setReplyTarget(messageID string) {
@@ -84,11 +94,9 @@ type Bridge struct {
 	pendingByID  map[string]*pendingQuestion
 	pendingByKey map[string]*pendingQuestion
 
-	mcpFilter    caps.Filter
-	skillsFilter caps.Filter
-	profileMCP   caps.ProfileMCP
-	shadowHome   caps.ShadowHome
-	initErr      error
+	defaultPlan capabilityPlan
+	chatPlans   map[string]capabilityPlan
+	initErr     error
 
 	chatMu    sync.Mutex
 	chatCache map[string]feishu.ChatInfo
@@ -117,40 +125,110 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 		b.debugf = func(string, ...any) {}
 	}
 
-	b.mcpFilter = caps.Parse(cfg.MCP)
-	b.skillsFilter = caps.Parse(cfg.Skills)
-	if b.mcpFilter.IsAll() {
-		b.profileMCP = caps.ProfileMCP{UseProfileAll: true}
-	} else {
-		plan, err := caps.BuildProfileMCP(config.HomeDir(), b.mcpFilter)
-		if err != nil {
-			b.initErr = fmt.Errorf("mcp filter: %w", err)
-		} else {
-			b.profileMCP = plan
+	b.chatPlans = make(map[string]capabilityPlan)
+	home := config.HomeDir()
+	shadowCache := make(map[string]caps.ShadowHome)
+	shadowDirs := make(map[string]string)
+	shadowDirFor := func(filter caps.Filter, isDefault bool) string {
+		key := filter.String()
+		if dir, ok := shadowDirs[key]; ok {
+			return dir
 		}
+		dir := caps.ShadowHomeDir(home, filter)
+		if isDefault {
+			dir = caps.DefaultShadowHomeDir(home)
+		}
+		shadowDirs[key] = dir
+		return dir
 	}
-	if b.initErr == nil && !b.skillsFilter.IsAll() {
-		shadow, err := caps.BuildShadowHome(config.HomeDir(), caps.DefaultShadowHomeDir(config.HomeDir()), b.skillsFilter)
-		if err != nil {
-			b.initErr = fmt.Errorf("skills filter: %w", err)
-		} else {
-			b.shadowHome = shadow
+	buildPlan := func(mcpSpec, skillsSpec string, isDefault bool) (capabilityPlan, error) {
+		p := capabilityPlan{
+			mcpFilter:    caps.Parse(mcpSpec),
+			skillsFilter: caps.Parse(skillsSpec),
 		}
+		if p.mcpFilter.IsAll() {
+			p.profileMCP = caps.ProfileMCP{UseProfileAll: true}
+		} else {
+			plan, err := caps.BuildProfileMCP(home, p.mcpFilter)
+			if err != nil {
+				return capabilityPlan{}, fmt.Errorf("mcp filter: %w", err)
+			}
+			p.profileMCP = plan
+		}
+		if !p.skillsFilter.IsAll() {
+			key := p.skillsFilter.String()
+			if shadow, ok := shadowCache[key]; ok {
+				p.shadowHome = shadow
+			} else {
+				shadow, err := caps.BuildShadowHome(home, shadowDirFor(p.skillsFilter, isDefault), p.skillsFilter)
+				if err != nil {
+					return capabilityPlan{}, fmt.Errorf("skills filter: %w", err)
+				}
+				p.shadowHome = shadow
+				shadowCache[key] = shadow
+			}
+		}
+		return p, nil
+	}
+
+	defaultPlan, err := buildPlan(cfg.MCP, cfg.Skills, true)
+	if err != nil {
+		b.initErr = err
+		return b
+	}
+	b.defaultPlan = defaultPlan
+	for chatID := range cfg.GroupOverrides {
+		plan, err := buildPlan(cfg.MCPForChat(chatID), cfg.SkillsForChat(chatID), false)
+		if err != nil {
+			b.initErr = fmt.Errorf("chat %s: %w", chatID, err)
+			return b
+		}
+		b.chatPlans[chatID] = plan
 	}
 	return b
 }
 
-func (b *Bridge) logCapabilities() {
-	feishuMCP := b.mcpFilter.Allows("feishu")
-	profileCount := len(b.profileMCP.Servers)
-	b.logger.Printf("capabilities: mcp filter=%s (feishu=%v profileAll=%v profileSelected=%d) skills filter=%s (included=%d omitted=%d)",
-		b.mcpFilter.String(), feishuMCP, b.profileMCP.UseProfileAll, profileCount,
-		b.skillsFilter.String(), len(b.shadowHome.IncludedSkills), len(b.shadowHome.OmittedSkills))
-	for _, note := range b.profileMCP.Notes {
-		b.logger.Printf("capabilities: %s", note)
+func (b *Bridge) planForChat(chatID string) capabilityPlan {
+	if plan, ok := b.chatPlans[chatID]; ok {
+		return plan
 	}
-	if len(b.shadowHome.ExtraEnv) > 0 {
-		b.logger.Printf("capabilities: skills shadow home=%s included=%v", b.shadowHome.Dir, b.shadowHome.IncludedSkills)
+	return b.defaultPlan
+}
+
+func (b *Bridge) anyFeishuMCPEnabled() bool {
+	if b.defaultPlan.mcpFilter.Allows("feishu") {
+		return true
+	}
+	for _, plan := range b.chatPlans {
+		if plan.mcpFilter.Allows("feishu") {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Bridge) logCapabilities() {
+	logPlan := func(scope string, plan capabilityPlan) {
+		feishuMCP := plan.mcpFilter.Allows("feishu")
+		profileCount := len(plan.profileMCP.Servers)
+		b.logger.Printf("capabilities[%s]: mcp=%s (feishu=%v profileAll=%v profileSelected=%d) skills=%s (included=%d omitted=%d)",
+			scope, plan.mcpFilter.String(), feishuMCP, plan.profileMCP.UseProfileAll, profileCount,
+			plan.skillsFilter.String(), len(plan.shadowHome.IncludedSkills), len(plan.shadowHome.OmittedSkills))
+		for _, note := range plan.profileMCP.Notes {
+			b.logger.Printf("capabilities[%s]: %s", scope, note)
+		}
+		if len(plan.shadowHome.ExtraEnv) > 0 {
+			b.logger.Printf("capabilities[%s]: skills shadow home=%s included=%v", scope, plan.shadowHome.Dir, plan.shadowHome.IncludedSkills)
+		}
+	}
+	logPlan("default", b.defaultPlan)
+	chatIDs := make([]string, 0, len(b.chatPlans))
+	for chatID := range b.chatPlans {
+		chatIDs = append(chatIDs, chatID)
+	}
+	sort.Strings(chatIDs)
+	for _, chatID := range chatIDs {
+		logPlan("chat "+chatID, b.chatPlans[chatID])
 	}
 }
 
@@ -162,7 +240,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 	b.rootCtx, b.cancelRoot = context.WithCancel(ctx)
 	defer b.cancelRoot()
 
-	if b.mcpFilter.Allows("feishu") {
+	if b.anyFeishuMCPEnabled() {
 		if _, err := b.ensureQuestionServer(); err != nil {
 			return fmt.Errorf("start loopback MCP server: %w", err)
 		}
@@ -300,11 +378,12 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		b.debugf("duplicate message ignored: %s", msg.MessageID)
 		return
 	}
+	groupPolicy := b.cfg.GroupPolicyForChat(msg.ChatID)
 	text, err := feishu.ParseContent(msg, b.botOpenID)
 	if err != nil {
 		if msg.ChatType == "group" {
 			mentioned := msg.IsMentioned(b.botOpenID)
-			if b.cfg.GroupPolicy != "open" && !mentioned {
+			if groupPolicy != "open" && !mentioned {
 				b.debugf("group message ignored (not mentioned): %s", msg.MessageID)
 				return
 			}
@@ -317,7 +396,7 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	cmd := strings.ToLower(text)
 	if msg.ChatType == "group" {
 		mentioned := msg.IsMentioned(b.botOpenID)
-		if b.cfg.GroupPolicy != "open" && !mentioned && !isSlashCommand(text) {
+		if groupPolicy != "open" && !mentioned && !isSlashCommand(text) {
 			b.debugf("group message ignored (not mentioned): %s", msg.MessageID)
 			return
 		}
@@ -351,7 +430,7 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		return
 	}
 	if cmd == "/status" {
-		b.replyText(msg.MessageID, b.statusText(key))
+		b.replyText(msg.MessageID, b.statusText(key, msg.ChatID))
 		return
 	}
 	if cmd == "/help" || cmd == "/commands" {
@@ -455,12 +534,13 @@ func (b *Bridge) getConversation(key, chatID string) *conversation {
 			b.logger.Printf("debug [%s] "+format, append([]any{keyForLog}, args...)...)
 		}
 	}
-	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionMode, b.store, logf, debugf)
-	sess.ProfileMCPServers = b.profileMCP.UseProfileAll
-	sess.ExtraMCPServers = b.profileMCP.Servers
+	plan := b.planForChat(chatID)
+	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionModeForChat(chatID), b.store, logf, debugf)
+	sess.ProfileMCPServers = plan.profileMCP.UseProfileAll
+	sess.ExtraMCPServers = plan.profileMCP.Servers
 	sess.SystemPrompt = b.cfg.SystemPromptForChat(chatID)
-	sess.ExtraEnv = append(sess.ExtraEnv, b.shadowHome.ExtraEnv...)
-	if b.mcpFilter.Allows("feishu") {
+	sess.ExtraEnv = append(sess.ExtraEnv, plan.shadowHome.ExtraEnv...)
+	if plan.mcpFilter.Allows("feishu") {
 		if qSrv, err := b.ensureQuestionServer(); err == nil {
 			token := mcphttp.RandomToken()
 			qSrv.Register(token, func(ctx context.Context, name string, args json.RawMessage) (string, error) {
@@ -472,9 +552,11 @@ func (b *Bridge) getConversation(key, chatID string) *conversation {
 		}
 	}
 	conv := &conversation{
-		key:  key,
-		sess: sess,
-		jobs: make(chan job, 16),
+		key:    key,
+		chatID: chatID,
+		plan:   plan,
+		sess:   sess,
+		jobs:   make(chan job, 16),
 	}
 	b.convs[key] = conv
 	b.wg.Add(1)
@@ -904,14 +986,19 @@ func (b *Bridge) replyText(messageID, text string) {
 	}
 }
 
-func (b *Bridge) statusText(key string) string {
+func (b *Bridge) statusText(key, chatID string) string {
 	conv := b.lookupConversation(key)
 	workspace := b.cfg.Workspace
 	sessionID := "-"
 	model := "-"
 	busy := false
 	queued := 0
+	plan := b.planForChat(chatID)
 	if conv != nil {
+		plan = conv.plan
+		if conv.chatID != "" {
+			chatID = conv.chatID
+		}
 		st := conv.sess.Status()
 		workspace = st.Workspace
 		if st.SessionID != "" {
@@ -933,8 +1020,10 @@ func (b *Bridge) statusText(key string) string {
 	if busy {
 		stateText = "处理中"
 	}
-	return fmt.Sprintf("应用: %s（%s）\n会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）\nMCP: %s\nSkills: %s",
-		b.cfg.AppName, b.cfg.AppID, key, workspace, sessionID, model, stateText, queued, b.mcpFilter.String(), b.skillsFilter.String())
+	return fmt.Sprintf("应用: %s（%s）\n会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）\n权限模式: %s\n群策略: %s\nMCP: %s\nSkills: %s",
+		b.cfg.AppName, b.cfg.AppID, key, workspace, sessionID, model, stateText, queued,
+		b.cfg.PermissionModeForChat(chatID), b.cfg.GroupPolicyForChat(chatID),
+		plan.mcpFilter.String(), plan.skillsFilter.String())
 }
 
 const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建新会话）

@@ -3,7 +3,10 @@
 // skill directories hold only the allowed skills.
 package caps
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // Filter is a case-insensitive allowlist/denylist parsed from a flag value.
 // Empty or "all" allows everything; "none" allows nothing; otherwise the value
@@ -115,5 +118,6 @@ func (f Filter) String() string {
 	for name := range f.deny {
 		parts = append(parts, "-"+name)
 	}
+	sort.Strings(parts)
 	return strings.Join(parts, ",")
 }

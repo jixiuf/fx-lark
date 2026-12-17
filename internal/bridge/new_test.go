@@ -8,8 +8,51 @@ import (
 	"testing"
 	"time"
 
+	"fx-lark/internal/config"
 	"fx-lark/internal/feishu"
 )
+
+func TestPerChatCapabilityPlans(t *testing.T) {
+	cfg := &config.Config{
+		MCP:            "none",
+		Skills:         "all",
+		PermissionMode: "auto",
+		GroupPolicy:    "mention",
+		GroupOverrides: map[string]config.GroupConfig{
+			"oc_group": {
+				MCP:            "feishu",
+				Skills:         "none",
+				PermissionMode: "ask",
+				GroupPolicy:    "open",
+			},
+		},
+	}
+	b := New(cfg, nil, nil, nil)
+	if b.initErr != nil {
+		t.Fatal(b.initErr)
+	}
+	if b.planForChat("oc_group").mcpFilter.Allows("feishu") == false {
+		t.Fatal("group mcp override should allow feishu")
+	}
+	if b.planForChat("oc_other").mcpFilter.Allows("feishu") {
+		t.Fatal("default mcp filter should deny feishu")
+	}
+	if !b.planForChat("oc_group").skillsFilter.IsNone() {
+		t.Fatalf("group skills override = %s", b.planForChat("oc_group").skillsFilter.String())
+	}
+	if !b.planForChat("oc_other").skillsFilter.IsAll() {
+		t.Fatalf("default skills = %s", b.planForChat("oc_other").skillsFilter.String())
+	}
+	if !b.anyFeishuMCPEnabled() {
+		t.Fatal("anyFeishuMCPEnabled should see group override")
+	}
+	if got := cfg.PermissionModeForChat("oc_group"); got != "ask" {
+		t.Fatalf("permissionMode = %q", got)
+	}
+	if got := cfg.GroupPolicyForChat("oc_group"); got != "open" {
+		t.Fatalf("groupPolicy = %q", got)
+	}
+}
 
 func TestNewCommandStartsNewSession(t *testing.T) {
 	if _, err := exec.LookPath("fx"); err != nil {

@@ -2,6 +2,8 @@ package caps
 
 import (
 	"bufio"
+	"crypto/sha1"
+	"encoding/hex"
 	"io"
 	"os"
 	"path/filepath"
@@ -30,9 +32,18 @@ type ShadowHome struct {
 	ExtraEnv           []string
 }
 
-// DefaultShadowHomeDir is where the mirrored HOME is built.
+// DefaultShadowHomeDir is where the mirrored HOME is built for the default
+// skills filter.
 func DefaultShadowHomeDir(realHome string) string {
 	return filepath.Join(realHome, ".fx-lark", "home")
+}
+
+// ShadowHomeDir returns a deterministic mirrored HOME directory for a
+// non-default skills filter, so different per-chat filters do not overwrite
+// each other's shadow homes.
+func ShadowHomeDir(realHome string, filter Filter) string {
+	sum := sha1.Sum([]byte(filter.String()))
+	return filepath.Join(realHome, ".fx-lark", "home-"+hex.EncodeToString(sum[:])[:10])
 }
 
 // BuildShadowHome creates shadowDir for the given skill filter. When the

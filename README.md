@@ -85,19 +85,26 @@ debug = false
 [apps.default]
 appId = "cli_xxxxxxxx"
 appSecret = "<从飞书开发者后台 凭证与基础信息 复制>"
+# domain 可取: feishu / lark
 domain = "feishu"
+# permissionMode 可取: auto（自动）/ ask（询问）/ full-access（完全权限）
 permissionMode = "auto"
+# groupPolicy 可取: mention（群聊必须 @机器人）/ open（处理群内所有消息）
 groupPolicy = "mention"
 system_prompt = """
 你在飞书聊天中与用户对话……
 （模板会写入完整的默认飞书提示，可自由修改或清空）
 """
 
-# 按 chat_id 追加提示；群聊和单聊（p2p）都有 oc_ 开头的 chat_id，都可以放这里
+# 按 chat_id 覆盖/追加；群聊和单聊（p2p）都有 oc_ 开头的 chat_id，都可以放这里
 [apps.default.groups.oc_group_chat_id]
 system_prompt = """
 这是测试群，额外说明……
 """
+mcp = "all"               # all / none / a,b / all,-a；留空继承全局
+skills = "all"            # all / none / a,b / all,-a；留空继承全局
+permissionMode = "auto"   # auto / ask / full-access；留空继承 app
+groupPolicy = "mention"   # mention / open；留空继承 app
 
 [apps.default.groups.oc_p2p_chat_id]
 system_prompt = """
@@ -132,10 +139,20 @@ system_prompt = ""
 | `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
 | `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
-| `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto` / `ask` / `full-access` |
-| `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人；`open` 表示群里所有消息都处理（需后台开通“获取群组中所有消息”权限） |
+| `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto`（自动）/ `ask`（询问）/ `full-access`（完全权限） |
+| `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人：`mention`（必须 @）/ `open`（处理群里所有消息，需后台开通“获取群组中所有消息”权限） |
 | `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示。多行内容使用 TOML `"""..."""` |
-| `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 指定追加提示。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头），都可以放这里**；在 app 级 `system_prompt` 之后按顺序拼接，不是覆盖 |
+| `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 覆盖/追加配置。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头）**。支持字段：`system_prompt`（追加）、`mcp`、`skills`、`permissionMode`、`groupPolicy`；未写或留空的字段继承 app / 全局配置 |
+
+群级 `groups.<chat_id>` 可用字段汇总：
+
+| 字段 | 取值 | 行为 |
+| --- | --- | --- |
+| `system_prompt` | 字符串 / 多行 `"""..."""` | 追加在 app 级 `system_prompt` 之后，不是覆盖 |
+| `mcp` | `all` / `none` / `a,b` / `all,-a` | 覆盖全局 `mcp`；留空继承 |
+| `skills` | `all` / `none` / `a,b` / `all,-a` | 覆盖全局 `skills`；留空继承 |
+| `permissionMode` | `auto` / `ask` / `full-access` | 覆盖 app 级 `permissionMode`；留空继承 |
+| `groupPolicy` | `mention` / `open` | 覆盖 app 级 `groupPolicy`；留空继承 |
 
 关于“两层”系统提示词：
 

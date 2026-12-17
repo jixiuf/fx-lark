@@ -71,16 +71,22 @@ MCP / Skills 过滤语法（大小写不敏感）:
     [apps.default]
     appId = "cli_xxx"
     appSecret = "..."
-    domain = "feishu"
-    permissionMode = "auto"
-    groupPolicy = "mention"
+    domain = "feishu"                 # feishu | lark
+    permissionMode = "auto"           # auto | ask | full-access
+    groupPolicy = "mention"           # mention | open
     system_prompt = """桥接注入的完整系统提示（默认模板已写入飞书提示，可自由修改或清空）"""
 
-    [apps.default.groups.oc_xxx]
-    system_prompt = """该群的追加系统提示"""
+    [apps.default.groups.oc_xxx]      # 按 chat_id 覆盖/追加，群聊和单聊都有 oc_ 开头 chat_id
+    system_prompt = """该群的追加系统提示"""   # 追加到 app 级提示后
+    mcp = "all"                       # all | none | a,b | all,-a；留空继承全局
+    skills = "all"                    # all | none | a,b | all,-a；留空继承全局
+    permissionMode = "auto"           # auto | ask | full-access；留空继承 app
+    groupPolicy = "mention"           # mention | open；留空继承 app
   permissionMode / groupPolicy / domain / system_prompt / groups 跟随各自 app 配置。
-  groups 按 chat_id（oc_ 开头）配置追加提示；群聊和单聊（p2p）都有 chat_id，均放 groups 下。
+  groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
+  groups 中留空的字段继承 app / 全局配置；其他未写字段同样继承。
+  mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a。
   桥接不再自动附加隐藏的飞书默认提示；system_prompt 为空则不向 fx 追加 client 提示。
   fx 自身内置的系统提示无法通过 config 移除（ACP 仅支持 append）。
   --lark-appid 选择 apps 中的 key（默认 default），也可直接填 appId。

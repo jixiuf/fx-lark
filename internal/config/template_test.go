@@ -60,6 +60,25 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 	if parsed["streaming"] != true || parsed["fxBin"] != "fx" || parsed["mcp"] != "all" || parsed["skills"] != "all" {
 		t.Fatalf("default values = %#v", parsed)
 	}
+	text := string(raw)
+	for _, want := range []string{
+		"permissionMode 可取: auto（自动）/ ask（询问）/ full-access（完全权限）",
+		"groupPolicy 可取: mention（群聊必须 @机器人）/ open（处理群内所有消息）",
+		"# [apps.default.groups.oc_chat_id]",
+		"system_prompt  追加到 app 级 system_prompt 后面（不是覆盖）",
+		"mcp            覆盖全局 mcp；可取: all / none / a,b / all,-a",
+		"skills         覆盖全局 skills；可取: all / none / a,b / all,-a",
+		"permissionMode 覆盖 app 级 permissionMode；可取: auto / ask / full-access",
+		"groupPolicy    覆盖 app 级 groupPolicy；可取: mention / open",
+		"# mcp = \"all\"",
+		"# skills = \"all\"",
+		"# permissionMode = \"auto\"",
+		"# groupPolicy = \"mention\"",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("template missing %q:\n%s", want, text)
+		}
+	}
 
 	if _, err := WriteTemplate(path, false); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("expected exists error, got %v", err)
