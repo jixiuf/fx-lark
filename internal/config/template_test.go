@@ -53,6 +53,9 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 	if defaultApp["domain"] != "feishu" || defaultApp["permissionMode"] != "auto" || defaultApp["groupPolicy"] != "mention" {
 		t.Fatalf("default app values = %#v", defaultApp)
 	}
+	if defaultApp["system_prompt"] != DefaultSystemPrompt {
+		t.Fatalf("template system_prompt should contain the editable default prompt")
+	}
 	if parsed["streaming"] != true || parsed["fxBin"] != "fx" || parsed["mcp"] != "all" || parsed["skills"] != "all" {
 		t.Fatalf("default values = %#v", parsed)
 	}

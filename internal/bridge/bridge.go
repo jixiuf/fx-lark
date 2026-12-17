@@ -458,7 +458,7 @@ func (b *Bridge) getConversation(key, chatID string) *conversation {
 	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionMode, b.store, logf, debugf)
 	sess.ProfileMCPServers = b.profileMCP.UseProfileAll
 	sess.ExtraMCPServers = b.profileMCP.Servers
-	sess.ExtraSystemPrompt = b.cfg.ExtraSystemPrompt(chatID)
+	sess.SystemPrompt = b.cfg.SystemPromptForChat(chatID)
 	sess.ExtraEnv = append(sess.ExtraEnv, b.shadowHome.ExtraEnv...)
 	if b.mcpFilter.Allows("feishu") {
 		if qSrv, err := b.ensureQuestionServer(); err == nil {

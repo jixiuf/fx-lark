@@ -70,13 +70,15 @@ MCP / Skills 过滤语法（大小写不敏感）:
   ~/.fx-lark/config.json 通过 "apps" 配置多个飞书应用，例如:
     {"apps": {"default": {"appId": "cli_xxx", "appSecret": "...", "domain": "feishu",
                           "permissionMode": "auto", "groupPolicy": "mention",
-                          "system_prompt": "该 app 的额外系统提示",
-                          "groups": {"oc_xxx": {"system_prompt": "该群的额外系统提示"}}},
+                          "system_prompt": "桥接注入的完整系统提示（默认模板已写入飞书提示，可自由修改或清空）",
+                          "groups": {"oc_xxx": {"system_prompt": "该群的追加系统提示"}}},
               "helper":  {"appId": "cli_yyy", "appSecret": "...", "domain": "feishu",
                           "permissionMode": "ask", "groupPolicy": "open"}}}
   permissionMode / groupPolicy / domain / system_prompt / groups 跟随各自 app 配置。
-  groups 按 chat_id（oc_ 开头）配置额外提示；群聊和单聊（p2p）都有 chat_id，均放 groups 下。
-  app 级 system_prompt 与 groups.<chat_id>.system_prompt 会按顺序拼接，不是覆盖。
+  groups 按 chat_id（oc_ 开头）配置追加提示；群聊和单聊（p2p）都有 chat_id，均放 groups 下。
+  app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
+  桥接不再自动附加隐藏的飞书默认提示；system_prompt 为空则不向 fx 追加 client 提示。
+  fx 自身内置的系统提示无法通过 config 移除（ACP 仅支持 append）。
   --lark-appid 选择 apps 中的 key（默认 default），也可直接填 appId。
   mcp / skills 字段与 --mcp / --skills 等效；环境变量为 FX_LARK_MCP / FX_LARK_SKILLS。
   FX_LARK_APP_ID / FX_LARK_APP_SECRET 可覆盖所选 app 的凭证。flag 优先级最高。

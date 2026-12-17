@@ -123,23 +123,23 @@ func TestLoadSystemPrompts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.ExtraSystemPrompt("oc_group1"); got != "app prompt\n\ngroup prompt" {
+	if got := cfg.SystemPromptForChat("oc_group1"); got != "app prompt\n\ngroup prompt" {
 		t.Fatalf("group prompt = %q", got)
 	}
-	if got := cfg.ExtraSystemPrompt("oc_unknown"); got != "app prompt" {
+	if got := cfg.SystemPromptForChat("oc_unknown"); got != "app prompt" {
 		t.Fatalf("unknown chat prompt = %q", got)
 	}
-	if got := cfg.ExtraSystemPrompt("oc_p2p_chat"); got != "app prompt\n\np2p prompt" {
+	if got := cfg.SystemPromptForChat("oc_p2p_chat"); got != "app prompt\n\np2p prompt" {
 		t.Fatalf("p2p chat prompt = %q", got)
 	}
-	if got := cfg.ExtraSystemPrompt(""); got != "app prompt" {
+	if got := cfg.SystemPromptForChat(""); got != "app prompt" {
 		t.Fatalf("empty chat prompt = %q", got)
 	}
 	other, err := Load(path, "other")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := other.ExtraSystemPrompt("oc_group1"); got != "other app prompt" {
+	if got := other.SystemPromptForChat("oc_group1"); got != "other app prompt" {
 		t.Fatalf("other app prompt leaked group prompt: %q", got)
 	}
 }

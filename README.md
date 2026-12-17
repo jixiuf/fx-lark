@@ -78,7 +78,7 @@ fx-lark init --config ~/.fx-lark/config.json
       "domain": "feishu",
       "permissionMode": "auto",
       "groupPolicy": "mention",
-      "system_prompt": "该 app 的额外系统提示",
+      "system_prompt": "桥接注入的系统提示（默认模板已写入飞书提示，可自由修改或清空）",
       "groups": {
         "oc_6f072508aa1c10f8e327664cb920c6e2": {
           "system_prompt": "这是测试群，额外说明……"
@@ -111,8 +111,13 @@ fx-lark init --config ~/.fx-lark/config.json
 | --- | --- | --- |
 | `apps` | - | 多应用配置，key 为应用名（默认使用 `default`），每项含 `appId` / `appSecret` / `domain` / `permissionMode` / `groupPolicy` / `system_prompt` / `groups` |
 | `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
-| `system_prompt`（app 内） | - | 追加给该 app 所有会话的额外系统提示，与桥接内置提示拼接 |
-| `groups`（app 内） | - | 按 `chat_id` 指定额外提示：`{"oc_xxx": {"system_prompt": "..."}}`。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头），都可以放这里**；与 app 级 `system_prompt` 按顺序拼接，不是覆盖 |
+| `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示 |
+| `groups`（app 内） | - | 按 `chat_id` 指定追加提示：`{"oc_xxx": {"system_prompt": "..."}}`。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头），都可以放这里**；在 app 级 `system_prompt` 之后按顺序拼接，不是覆盖 |
+
+关于“两层”系统提示词：
+
+1. **fx 自身内置提示词**：由 fx 本体提供（编码助手身份、工具规则、安全规则等），ACP 的 `systemPromptMode` 目前只支持 `append`，桥接无法覆盖或删除它。
+2. **桥接注入的 client prompt**：即本配置里的 `system_prompt`（加上当前 chat 的 `groups.<chat_id>.system_prompt`）。这部分现在完全由配置决定，桥接不再自动追加任何默认内容；你修改或清空配置即可完全控制这一层。新的 client prompt 在创建新 fx session 时生效，已有会话需 `/new`。
 
 说明：飞书的单聊同样有 `chat_id`。每条消息的 `[飞书消息上下文]` 里会显示 `chat_type=p2p` 和对应的 `chat_id=oc_...`；如果要给与某助手的单聊加专属提示，就把这个 `oc_...` 作为 key 放进 `groups`（例如 `groups["oc_p2p_chat_id"].system_prompt`），效果与群聊配置完全相同。
 | `workspace` | 启动时当前目录 | `fx acp` 的工作目录；可用 `/workspace` 按会话切换 |

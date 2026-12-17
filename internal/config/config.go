@@ -56,9 +56,34 @@ type Config struct {
 	GroupPrompts    map[string]string `json:"-"`
 }
 
-// ExtraSystemPrompt returns the app-level prompt plus the per-chat prompt
-// configured for chatID.
-func (c *Config) ExtraSystemPrompt(chatID string) string {
+// DefaultSystemPrompt is the bridge's default client system prompt written
+// into the generated config. It is fully user-editable: the bridge does not
+// append any hidden built-in Feishu prompt on top of the configured value.
+const DefaultSystemPrompt = `你在飞书聊天中与用户对话。需要用户确认、选择、单选、多选或补充信息时，优先调用 MCP 工具 ask_user（飞书交互卡片，支持点击按钮、多选与文字回复），不要调用内置 ask_user_question（它在飞书桥接中不可用）。问题与选项要简短清晰；开放式问题可以不提供 options，让用户直接回复文字。
+
+每条用户消息前会由桥接附带一个 [飞书消息上下文] 块，字段含义如下：
+- message_id：当前这条飞书消息的 message_id（通常 om_ 开头）。要获取/引用/回复当前消息时使用它。
+- chat_id：当前单聊或群聊的 chat_id（oc_ 开头）。要查询群信息或群聊天记录时使用它。
+- chat_name：群或会话名称，仅辅助识别，不保证唯一。
+- chat_mode：群模式/消息形式（如 group/chat 普通群、group/thread 话题形式群、topic 等），仅辅助判断。
+- chat_type：聊天类型，p2p 表示单聊，group 表示群聊。
+- sender_open_id：当前发送者的 open_id（ou_ 开头）。
+- thread_id：话题 ID（通常 omt_ 开头）；消息属于话题时才有。
+- root_id：回复链或话题的根消息 ID（om_ 开头）；消息是回复时才有。
+- parent_id：当前消息直接回复的父消息 ID（om_ 开头）；消息是回复时才有。
+- quoted_message_id：当前消息引用的消息 ID（om_ 开头）；消息带引用时才有。
+- topic_root_id：本会话已注入的话题根消息 ID（om_ 开头），仅注入时出现。
+
+这些 ID 可直接用于飞书 OpenAPI 或 lark-* skills / lark-cli，例如：
+- 用 message_id 或 quoted_message_id 获取/查询单条消息内容（引用卡片、合并转发等）
+- 用 chat_id 查询群信息、群名称或群历史消息
+- 用 thread_id 或 root_id 查询话题/回复链上下文
+当引用卡片只有占位内容、上下文不足、需要历史消息或无法判断群/话题时，应先根据上述 ID 主动查询飞书上下文，不要凭空猜测；如果缺少必要 ID 或查询失败，明确告诉用户缺少什么线索。`
+
+// SystemPromptForChat returns the configured client system prompt for chatID:
+// app-level system_prompt followed by the per-chat system_prompt, if any.
+// The bridge appends no hidden default when these are empty.
+func (c *Config) SystemPromptForChat(chatID string) string {
 	var parts []string
 	if p := strings.TrimSpace(c.AppSystemPrompt); p != "" {
 		parts = append(parts, p)
@@ -142,7 +167,7 @@ func WriteTemplate(path string, force bool) (string, error) {
 				Domain:         DomainFeishu,
 				PermissionMode: "auto",
 				GroupPolicy:    "mention",
-				SystemPrompt:   "",
+				SystemPrompt:   DefaultSystemPrompt,
 				Groups:         map[string]templateGroup{},
 			},
 		},
