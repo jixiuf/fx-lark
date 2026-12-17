@@ -52,33 +52,47 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 
 ```json
 {
-  "appId": "cli_xxxxxxxx",
-  "appSecret": "<从飞书开发者后台 凭证与基础信息 复制>",
-  "domain": "feishu",
-  "permissionMode": "auto",
-  "groupPolicy": "mention",
+  "apps": {
+    "default": {
+      "appId": "cli_xxxxxxxx",
+      "appSecret": "<从飞书开发者后台 凭证与基础信息 复制>",
+      "domain": "feishu",
+      "permissionMode": "auto",
+      "groupPolicy": "mention"
+    },
+    "helper": {
+      "appId": "cli_xxxxxxxx",
+      "appSecret": "<另一个应用的 secret>",
+      "domain": "feishu",
+      "permissionMode": "ask",
+      "groupPolicy": "open"
+    }
+  },
   "streaming": true,
   "fxBin": "fx"
 }
 ```
 
-也可用环境变量覆盖：`FX_LARK_APP_ID`、`FX_LARK_APP_SECRET`、`FX_LARK_DOMAIN`、`FX_LARK_WORKSPACE`、`FX_LARK_PERMISSION_MODE`、`FX_LARK_GROUP_POLICY`、`FX_LARK_FX_BIN`、`FX_LARK_STATE_PATH`、`FX_LARK_DEBUG=1`。
+默认使用 `apps.default`；可用 `--lark-appid helper` 指定 `apps` 中的 key，也可直接填 `appId`（如 `--lark-appid cli_xxxxxxxx`）。`domain`、`permissionMode`、`groupPolicy` 都在各自 app 配置内。
 
-配置里没有 App Secret 时会回退读取 `~/.pi/agent/feishu/config.pi.json`（当前该文件里的 secret 已失效，建议以 `~/.fx-lark/config.json` 为准）。
+也可用环境变量覆盖：`FX_LARK_APP_ID`、`FX_LARK_APP_SECRET`、`FX_LARK_DOMAIN`、`FX_LARK_WORKSPACE`、`FX_LARK_PERMISSION_MODE`、`FX_LARK_GROUP_POLICY`、`FX_LARK_FX_BIN`、`FX_LARK_STATE_PATH`、`FX_LARK_REACT_EMOJI`、`FX_LARK_QUESTION_TIMEOUT_SEC`、`FX_LARK_MCP`、`FX_LARK_SKILLS`、`FX_LARK_DEBUG=1`（凭证/domain 环境变量覆盖当前选中 app 的值）。
 
 配置项：
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `appId` / `appSecret` | - | 飞书应用凭证 |
-| `domain` | `feishu` | `feishu` 或 `lark` |
+| `apps` | - | 多应用配置，key 为应用名（默认使用 `default`），每项含 `appId` / `appSecret` / `domain` / `permissionMode` / `groupPolicy` |
+| `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
 | `workspace` | 启动时当前目录 | `fx acp` 的工作目录；可用 `/workspace` 按会话切换 |
-| `permissionMode` | `auto` | 传给 `fx acp`：`auto` / `ask` / `full-access` |
-| `groupPolicy` | `mention` | 群聊是否必须 @机器人；`open` 表示群里所有消息都处理（需后台开通“获取群组中所有消息”权限） |
+| `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto` / `ask` / `full-access` |
+| `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人；`open` 表示群里所有消息都处理（需后台开通“获取群组中所有消息”权限） |
 | `streaming` | `true` | CardKit 流式卡片；关闭后完成时一次性回复卡片 |
 | `reactEmoji` | `Get` | 收到消息后先点的表情回执（`none`/`off` 关闭） |
+| `questionTimeoutSec` | `600` | 交互问题卡片等待回答的超时秒数 |
+| `mcp` | `all` | 可用 MCP 过滤：`all` / `none` / `a,b` / `all,-a`（见下文“能力过滤”） |
+| `skills` | `all` | 可用 skills 过滤：`all` / `none` / `a,b` / `all,-a`（见下文“能力过滤”） |
 | `fxBin` | `fx` | fx 可执行文件路径 |
-| `statePath` | `~/.fx-lark/state.json` | 会话绑定持久化文件 |
+| `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
 
 ### 3. 构建与运行
@@ -86,7 +100,9 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 ```bash
 go build -o fx-lark .
 cd <你希望 fx 默认工作的目录>
-/path/to/fx-lark/fx-lark
+/path/to/fx-lark/fx-lark serve
+# 或选择配置中的其他应用
+/path/to/fx-lark/fx-lark serve --lark-appid helper
 ```
 
 看到以下日志即已连上飞书：
@@ -98,13 +114,74 @@ feishu long connection ready (app=cli_xxxxxxxx domain=feishu)
 
 然后直接在飞书单聊给机器人发消息；群聊里 @它。回复先显示「正在回复…」流式卡片，生成结束后卡片变为正式回复。
 
+也可以启动时用 subcommand / flag 覆盖配置：
+
+```bash
+./fx-lark serve --lark-appid helper --mcp chrome-devtools,feishu --skills lark-im,lark-doc
+./fx-lark serve --mcp all,-cms --skills none
+./fx-lark list-mcp     # 列出 MCP servers 和当前启用状态
+./fx-lark list-skills  # 列出 skills 和当前启用状态
+./fx-lark help         # 完整用法、过滤语法和示例
+```
+
+```text
+fx-lark <command> [flags]
+
+  serve          启动桥接
+  list-mcp       列出 MCP servers 及启用状态
+  list-skills    列出 skills 及启用状态
+  version        打印版本
+  help [command] 显示帮助
+```
+
+## 能力过滤（MCP / Skills）
+
+`--mcp`、`--skills`（或配置 `mcp`/`skills`、环境变量 `FX_LARK_MCP`/`FX_LARK_SKILLS`）使用同一套过滤语法，大小写不敏感：
+
+| 写法 | 含义 |
+| --- | --- |
+| `all` 或留空 | 全部可用（默认） |
+| `none` | 全部禁用 |
+| `a,b` | 仅启用 `a`、`b` |
+| `all,-a` 或 `-a` | 启用除 `a` 外的全部 |
+
+### MCP
+
+- 内置 `feishu` 指桥接自己的 loopback MCP（`ask_user` 交互卡片）；`--mcp none` 会一并禁用，此时 Agent 只能用纯文本提问
+- 对 `~/.fx/mcp.json` 做过滤：未限制时继续让 fx 原生加载；限制时桥接读取并转换选中的 profile server，作为 ACP `mcpServers` 传入（`profileMcpServers=false`）
+- 支持 `stdio`（`command`/`args`/`env`）与 `http`/`sse`（`url`/`headers`），`${VAR}` 会展开
+- 注意：fx 的 ACP 始终会额外加载工作区 `.mcp.json` 的项目级 MCP，不受 `--mcp` 过滤
+- 被跳过的无效 profile server 会在启动日志 `capabilities:` 中说明
+
+### Skills
+
+- 按 skill 的 frontmatter `name` 或目录名匹配
+- fx 没有 ACP 级 skill 过滤参数，因此用**影子 HOME** 实现：过滤生效时在 `~/.fx-lark/home` 生成一个镜像 HOME
+  - `.fx` 是真实目录：复制 `settings.json`、`mcp.json` 等配置文件，会话目录 `~/.fx-lark/home/.fx/sessions` 持久保留
+  - 其他主目录条目符号链接到真实 `$HOME`
+  - `.agents/skills`、`.claude/skills`、`.codex/skills`、`.claw/skills`、`.fx/skills`、`.config/opencode/skills` 只链接允许的 skill，并通过 `FX_SKILL_SYMLINK_AUTHORITIES` 放行
+- 副作用：影子 HOME 下，Agent 执行 shell 时 `$HOME` 指向 `~/.fx-lark/home`；常用隐藏目录已符号链接，但依赖 `$HOME` 的脚本需要留意
+- 未传 `--skills`（`all`）时不创建影子 HOME，行为与原版一致
+- 切换过滤后建议重启桥接并 `/new`（MCP/skills 列表在建会话或加载进程时生效；旧的 fx 会话可能保留旧系统提示，且开启影子 HOME 前的旧会话无法恢复）
+
+## 交互式提问（点击/多选）
+
+fx 内置的 `ask_user_question` 在 ACP 模式下不可用，因此桥接在进程内启动了一个仅监听 `127.0.0.1` 的 loopback MCP server（每个飞书会话独立随机路径），通过 `session/new` 的 `mcpServers` 提供给 `fx acp`，并追加系统提示让 Agent 优先调用 `ask_user` 工具：
+
+- **单选**：问题以飞书卡片发出，选项是按钮，点一下即提交
+- **多选**：选项按钮显示 `☐/☑`，点击切换后点“提交”
+- **自由回答**：等待回答期间，直接回复文字消息即作为答案（不再新起一轮对话）
+- **多题**：一次多个问题按顺序逐题发卡片
+- **取消/超时**：点“取消”、发 `/stop`、点回复卡“停止”或超时后返回 `(user cancelled the question)`
+- 回答后卡片更新为“已回答”并显示所选内容
+
 ## 聊天内命令
 
 | 命令 | 说明 |
 | --- | --- |
 | 直接发文字 | 发送给当前会话的 fx，队列串行处理 |
 | `/stop` | 停止当前正在运行的一轮（卡片上的「停止」按钮等效） |
-| `/new` | 结束当前 fx 会话并清除绑定，下一条消息开启新会话 |
+| `/new` | 结束当前 fx 会话并立即创建新会话，回复新会话 ID 和工作区 |
 | `/status` | 查看会话 key、工作区、fx 会话 ID、模型、是否处理中/排队数 |
 | `/workspace <目录>` | 切换该飞书会话的工作区并重置会话 |
 | `/help` | 命令列表 |
@@ -127,10 +204,12 @@ main.go                       入口、信号处理
 internal/config/              配置加载（config.json / 环境变量 / pi 回退）
 internal/state/               conversation → fx session 绑定持久化
 internal/feishu/              飞书事件模型、消息解析、开放平台 HTTP 客户端
-internal/card/                飞书 2.0 卡片 JSON（运行中/完成/停止/失败）
+internal/card/                飞书 2.0 卡片 JSON（回复卡、问题选择卡）
 internal/reply/               CardKit 流式卡片与回退回复
+internal/ask/                 ask_user 工具参数校验与答案编码
+internal/mcphttp/             loopback MCP Streamable HTTP server
 internal/fxsession/           `fx acp` 子进程与 JSON-RPC / 会话管理
-internal/bridge/              消息路由、去重、命令、按会话队列、worker
+internal/bridge/              消息路由、去重、命令、待回答问题、按会话队列
 ```
 
 ## 已知限制 / 后续可扩展

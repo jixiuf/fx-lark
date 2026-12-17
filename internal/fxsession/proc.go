@@ -74,8 +74,9 @@ type Proc struct {
 	debugf func(format string, args ...any)
 }
 
-// StartProc launches `fx acp` in workspace with the given permission mode.
-func StartProc(fxBin, workspace, mode string, debugf func(string, ...any)) (*Proc, error) {
+// StartProc launches `fx acp` in workspace with the given permission mode and
+// optional environment overrides (KEY=VALUE).
+func StartProc(fxBin, workspace, mode string, extraEnv []string, debugf func(string, ...any)) (*Proc, error) {
 	if debugf == nil {
 		debugf = func(string, ...any) {}
 	}
@@ -90,7 +91,7 @@ func StartProc(fxBin, workspace, mode string, debugf func(string, ...any)) (*Pro
 	}
 	cmd := exec.Command(fxBin, args...)
 	cmd.Dir = workspace
-	cmd.Env = append(os.Environ(), "NO_COLOR=1")
+	cmd.Env = mergeEnv(os.Environ(), append([]string{"NO_COLOR=1"}, extraEnv...))
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -122,6 +123,27 @@ func StartProc(fxBin, workspace, mode string, debugf func(string, ...any)) (*Pro
 	go p.readStderr()
 	go p.wait()
 	return p, nil
+}
+
+func mergeEnv(base, overrides []string) []string {
+	overrideKeys := make(map[string]struct{}, len(overrides))
+	for _, entry := range overrides {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			overrideKeys[key] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, overridden := overrideKeys[key]; overridden {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	out = append(out, overrides...)
+	return out
 }
 
 func (p *Proc) SetOnUpdate(fn func(SessionUpdate)) {

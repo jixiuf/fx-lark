@@ -1,0 +1,112 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeConfig(t *testing.T, home, content string) string {
+	t.Helper()
+	path := filepath.Join(home, ".fx-lark", "config.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func clearEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"FX_LARK_CONFIG", "FX_LARK_APP_ID", "FX_LARK_APP_SECRET", "FX_LARK_DOMAIN",
+		"FX_LARK_WORKSPACE", "FX_LARK_PERMISSION_MODE", "FX_LARK_GROUP_POLICY",
+		"FX_LARK_FX_BIN", "FX_LARK_REACT_EMOJI", "FX_LARK_QUESTION_TIMEOUT_SEC",
+		"FX_LARK_MCP", "FX_LARK_SKILLS", "FX_LARK_STATE_PATH", "FX_LARK_DEBUG",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
+func TestLoadMultiApps(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `{
+	  "apps": {
+	    "default": {"appId": "cli_default", "appSecret": "sec_default"},
+	    "helper": {"appId": "cli_helper", "appSecret": "sec_helper", "domain": "lark", "permissionMode": "ask", "groupPolicy": "open"}
+	  },
+	  "workspace": "~/proj"
+	}`)
+
+	def, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.AppName != "default" || def.AppID != "cli_default" || def.AppSecret != "sec_default" || def.Domain != "feishu" || def.PermissionMode != "auto" || def.GroupPolicy != "mention" {
+		t.Fatalf("default app = %+v", def)
+	}
+
+	helper, err := Load(path, "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if helper.AppName != "helper" || helper.AppID != "cli_helper" || helper.AppSecret != "sec_helper" || helper.Domain != "lark" || helper.BaseURL() != "https://open.larksuite.com" {
+		t.Fatalf("helper app = %+v", helper)
+	}
+	if helper.PermissionMode != "ask" || helper.GroupPolicy != "open" {
+		t.Fatalf("helper app permissions = %+v", helper)
+	}
+	if !strings.HasSuffix(def.StatePath, "/.fx-lark/state.json") || !strings.HasSuffix(helper.StatePath, "/.fx-lark/state-helper.json") {
+		t.Fatalf("state paths: default=%q helper=%q", def.StatePath, helper.StatePath)
+	}
+
+	byID, err := Load(path, "cli_helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byID.AppName != "helper" || byID.AppID != "cli_helper" {
+		t.Fatalf("byID app = %+v", byID)
+	}
+
+	if _, err := Load(path, "missing"); err == nil || !strings.Contains(err.Error(), "available: default, helper") {
+		t.Fatalf("unknown app err = %v", err)
+	}
+}
+
+func TestLoadNoAppsAndMissingSecret(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `{"apps": {}}`)
+	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "no apps configured") {
+		t.Fatalf("empty apps err = %v", err)
+	}
+	path = writeConfig(t, home, `{"apps": {"other": {"appId": "cli_other", "appSecret": "s"}}}`)
+	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), `app "default" not found`) {
+		t.Fatalf("missing default err = %v", err)
+	}
+	path = writeConfig(t, home, `{"apps": {"default": {"appId": "cli_default"}}}`)
+	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "appId/appSecret not configured") {
+		t.Fatalf("missing secret err = %v", err)
+	}
+}
+
+func TestLoadEnvOverridesSelectedApp(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `{"apps": {"default": {"appId": "cli_default", "appSecret": "sec_default"}}}`)
+	t.Setenv("FX_LARK_APP_SECRET", "env_secret")
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AppID != "cli_default" || cfg.AppSecret != "env_secret" {
+		t.Fatalf("env override = %+v", cfg)
+	}
+}

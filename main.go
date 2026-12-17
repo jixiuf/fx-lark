@@ -2,35 +2,271 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"fx-lark/internal/bridge"
+	"fx-lark/internal/caps"
 	"fx-lark/internal/config"
 	"fx-lark/internal/feishu"
 	"fx-lark/internal/state"
 )
 
+const version = "0.1.0"
+
+const rootUsage = `fx-lark — 把飞书机器人接到本机 fx 的桥接程序
+
+用法:
+  fx-lark <command> [flags]
+
+Commands:
+  serve          启动飞书 ↔ fx 桥接
+  list-mcp       列出 MCP servers 及当前启用状态
+  list-skills    列出 skills 及当前启用状态
+  version        打印版本
+  help [command] 显示帮助
+
+通用 flags（serve / list-mcp / list-skills）:
+  --config <path>       配置文件路径（默认 ~/.fx-lark/config.json 或 FX_LARK_CONFIG）
+  --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
+  --mcp <spec>          启用的 MCP：all（默认）/ none / a,b / all,-a
+  --skills <spec>       启用的 skills：all（默认）/ none / a,b / all,-a
+  -h, --help            显示帮助
+
+MCP / Skills 过滤语法（大小写不敏感）:
+  all 或留空          全部启用（默认）
+  none                全部禁用
+  a,b                 只启用 a、b
+  all,-a 或 -a        启用除 a 外的全部
+
+示例:
+  fx-lark serve
+  fx-lark serve --lark-appid default
+  fx-lark serve --lark-appid helper --mcp chrome-devtools,feishu --skills lark-im,lark-doc
+  fx-lark serve --mcp all,-cms --skills none
+  fx-lark list-mcp
+  fx-lark list-mcp --mcp chrome-devtools
+  fx-lark list-skills
+  fx-lark list-skills --skills all,-dcp
+  fx-lark help list-mcp
+  fx-lark version
+
+说明:
+  MCP 的 "feishu" 是桥接内置的 ask_user 交互卡片 MCP；--mcp none 会一并禁用。
+  list-mcp / list-skills 会按当前 --mcp / --skills（或配置/环境变量）显示启用状态。
+  工作区 .mcp.json 和项目级 skills 不受 --mcp / --skills 过滤。
+  修改过滤后请重启 serve 并对已有会话发送 /new。
+
+配置与环境变量:
+  ~/.fx-lark/config.json 通过 "apps" 配置多个飞书应用，例如:
+    {"apps": {"default": {"appId": "cli_xxx", "appSecret": "...", "domain": "feishu",
+                          "permissionMode": "auto", "groupPolicy": "mention"},
+              "helper":  {"appId": "cli_yyy", "appSecret": "...", "domain": "feishu",
+                          "permissionMode": "ask", "groupPolicy": "open"}}}
+  permissionMode / groupPolicy / domain 跟随各自 app 配置。
+  --lark-appid 选择 apps 中的 key（默认 default），也可直接填 appId。
+  mcp / skills 字段与 --mcp / --skills 等效；环境变量为 FX_LARK_MCP / FX_LARK_SKILLS。
+  FX_LARK_APP_ID / FX_LARK_APP_SECRET 可覆盖所选 app 的凭证。flag 优先级最高。
+`
+
+const serveUsage = `用法:
+  fx-lark serve [flags]
+
+启动飞书长连接，并把消息交给本机 fx acp 处理。
+
+Flags:
+  --config <path>       配置文件路径（默认 ~/.fx-lark/config.json 或 FX_LARK_CONFIG）
+  --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
+  --mcp <spec>          MCP 过滤：all（默认）/ none / a,b / all,-a，如 chrome-devtools,feishu
+  --skills <spec>       skills 过滤：all（默认）/ none / a,b / all,-a，如 lark-im,lark-doc
+  -h, --help            显示帮助
+`
+
+const listMCPUsage = `用法:
+  fx-lark list-mcp [flags]
+
+列出内置 feishu MCP、~/.fx/mcp.json 的 profile servers 和当前工作区 .mcp.json
+的项目 servers，并按当前过滤显示 [x]/[ ] 启用状态。
+
+Flags:
+  --config <path>       配置文件路径
+  --lark-appid <name>   选择 apps 中的应用（默认 default）
+  --mcp <spec>          MCP 过滤，用于计算启用状态（all / none / a,b / all,-a）
+  -h, --help            显示帮助
+`
+
+const listSkillsUsage = `用法:
+  fx-lark list-skills [flags]
+
+列出全局 skill 根及工作区项目 skills，并按当前过滤显示 [x]/[ ] 启用状态。
+
+Flags:
+  --config <path>       配置文件路径
+  --lark-appid <name>   选择 apps 中的应用（默认 default）
+  --skills <spec>       skills 过滤，用于计算启用状态（all / none / a,b / all,-a）
+  -h, --help            显示帮助
+`
+
 func main() {
-	configPath := flag.String("config", "", "path to config json (default ~/.fx-lark/config.json or FX_LARK_CONFIG)")
-	showVersion := flag.Bool("version", false, "print version")
-	flag.Parse()
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
 
-	if *showVersion {
-		fmt.Println("fx-lark 0.1.0")
-		return
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stdout, rootUsage)
+		return 0
 	}
+	cmd := args[0]
+	rest := args[1:]
+	switch cmd {
+	case "serve":
+		return runServe(rest, stdout, stderr)
+	case "list-mcp":
+		return runListMCP(rest, stdout, stderr)
+	case "list-skills":
+		return runListSkills(rest, stdout, stderr)
+	case "version":
+		if code := parseSimpleHelp("version", rest, stdout, stderr, "用法:\n  fx-lark version\n"); code >= 0 {
+			return code
+		}
+		fmt.Fprintln(stdout, "fx-lark "+version)
+		return 0
+	case "help", "-h", "--help":
+		return runHelp(rest, stdout, stderr)
+	}
+	fmt.Fprintf(stderr, "未知命令: %s\n\n%s", cmd, rootUsage)
+	return 2
+}
 
-	logger := log.New(os.Stderr, "fx-lark ", log.LstdFlags)
+// parseSimpleHelp handles -h/--help for flag-less commands; returns -1 when
+// help was not requested.
+func parseSimpleHelp(name string, args []string, stdout, stderr io.Writer, usage string) int {
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" {
+			fmt.Fprint(stdout, usage)
+			return 0
+		}
+	}
+	if len(args) > 0 {
+		fmt.Fprintf(stderr, "%s 不接受参数: %s\n\n%s", name, strings.Join(args, " "), usage)
+		return 2
+	}
+	return -1
+}
 
-	cfg, err := config.Load(*configPath)
+func runHelp(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stdout, rootUsage)
+		return 0
+	}
+	switch args[0] {
+	case "serve":
+		fmt.Fprint(stdout, serveUsage)
+	case "list-mcp":
+		fmt.Fprint(stdout, listMCPUsage)
+	case "list-skills":
+		fmt.Fprint(stdout, listSkillsUsage)
+	case "version":
+		fmt.Fprint(stdout, "用法:\n  fx-lark version\n")
+	case "help":
+		fmt.Fprint(stdout, rootUsage)
+	default:
+		fmt.Fprintf(stderr, "未知命令: %s\n\n%s", args[0], rootUsage)
+		return 2
+	}
+	return 0
+}
+
+type commonFlags struct {
+	config    string
+	larkAppID string
+	mcp       string
+	skills    string
+	set       map[string]bool
+}
+
+func (o *commonFlags) register(fs *flag.FlagSet, withMCP, withSkills bool) {
+	fs.StringVar(&o.config, "config", "", "配置文件路径")
+	fs.StringVar(&o.larkAppID, "lark-appid", "", "选择 apps 中的应用")
+	if withMCP {
+		fs.StringVar(&o.mcp, "mcp", "", "MCP 过滤")
+	}
+	if withSkills {
+		fs.StringVar(&o.skills, "skills", "", "skills 过滤")
+	}
+	o.set = map[string]bool{}
+}
+
+func (o *commonFlags) parse(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	fs.Visit(func(f *flag.Flag) { o.set[f.Name] = true })
+	if fs.NArg() > 0 {
+		return fmt.Errorf("多余参数: %s", strings.Join(fs.Args(), " "))
+	}
+	return nil
+}
+
+func (o *commonFlags) loadConfig() (*config.Config, error) {
+	cfg, err := config.Load(o.config, o.larkAppID)
 	if err != nil {
-		logger.Fatalf("config: %v", err)
+		return nil, err
 	}
+	if o.set["mcp"] {
+		cfg.MCP = o.mcp
+	}
+	if o.set["skills"] {
+		cfg.Skills = o.skills
+	}
+	return cfg, nil
+}
+
+func newFlagSet(name, usage string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	return fs
+}
+
+func wantsHelp(args []string) bool {
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+func runServe(args []string, stdout, stderr io.Writer) int {
+	if wantsHelp(args) {
+		fmt.Fprint(stdout, serveUsage)
+		return 0
+	}
+	var opts commonFlags
+	fs := newFlagSet("serve", serveUsage, stderr)
+	opts.register(fs, true, true)
+	if err := opts.parse(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "参数错误: %v\n", err)
+		return 2
+	}
+	cfg, err := opts.loadConfig()
+	if err != nil {
+		fmt.Fprintf(stderr, "config: %v\n", err)
+		return 1
+	}
+
+	logger := log.New(stderr, "fx-lark ", log.LstdFlags)
 	store, err := state.Open(cfg.StatePath)
 	if err != nil {
 		logger.Fatalf("state: %v", err)
@@ -41,11 +277,115 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger.Printf("starting fx-lark: app=%s domain=%s workspace=%s permission=%s group=%s streaming=%v",
-		cfg.AppID, cfg.Domain, cfg.Workspace, cfg.PermissionMode, cfg.GroupPolicy, cfg.StreamingEnabled())
+	logger.Printf("starting fx-lark: app=%s (%s) domain=%s workspace=%s permission=%s group=%s streaming=%v mcp=%s skills=%s",
+		cfg.AppID, cfg.AppName, cfg.Domain, cfg.Workspace, cfg.PermissionMode, cfg.GroupPolicy, cfg.StreamingEnabled(), cfg.MCP, cfg.Skills)
 
 	if err := b.Run(ctx); err != nil && ctx.Err() == nil {
-		logger.Fatalf("run: %v", err)
+		logger.Printf("run: %v", err)
+		return 1
 	}
 	logger.Printf("stopped")
+	return 0
+}
+
+func runListMCP(args []string, stdout, stderr io.Writer) int {
+	if wantsHelp(args) {
+		fmt.Fprint(stdout, listMCPUsage)
+		return 0
+	}
+	var opts commonFlags
+	fs := newFlagSet("list-mcp", listMCPUsage, stderr)
+	opts.register(fs, true, false)
+	if err := opts.parse(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "参数错误: %v\n", err)
+		return 2
+	}
+	cfg, err := opts.loadConfig()
+	if err != nil {
+		fmt.Fprintf(stderr, "config: %v\n", err)
+		return 1
+	}
+	printMCP(stdout, cfg)
+	return 0
+}
+
+func runListSkills(args []string, stdout, stderr io.Writer) int {
+	if wantsHelp(args) {
+		fmt.Fprint(stdout, listSkillsUsage)
+		return 0
+	}
+	var opts commonFlags
+	fs := newFlagSet("list-skills", listSkillsUsage, stderr)
+	opts.register(fs, false, true)
+	if err := opts.parse(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "参数错误: %v\n", err)
+		return 2
+	}
+	cfg, err := opts.loadConfig()
+	if err != nil {
+		fmt.Fprintf(stderr, "config: %v\n", err)
+		return 1
+	}
+	printSkills(stdout, cfg)
+	return 0
+}
+
+func printMCP(w io.Writer, cfg *config.Config) {
+	filter := caps.Parse(cfg.MCP)
+	servers, notes := caps.ListMCP(config.HomeDir(), cfg.Workspace)
+	fmt.Fprintf(w, "MCP servers (filter: %s):\n", filter.String())
+	for _, server := range servers {
+		enabled := server.Source == "workspace" || filter.Allows(server.Name)
+		mark := "[ ]"
+		if enabled {
+			mark = "[x]"
+		}
+		scope := server.Source
+		if server.Source == "workspace" {
+			scope += ", unfiltered"
+		}
+		target := server.Target
+		if server.Transport != "" {
+			target = server.Transport + ": " + target
+		}
+		if target == "" {
+			target = "-"
+		}
+		fmt.Fprintf(w, "  %s %-24s %-22s %s\n", mark, server.Name, scope, strings.TrimSpace(target))
+	}
+	for _, note := range notes {
+		fmt.Fprintf(w, "  ! %s\n", note)
+	}
+}
+
+func printSkills(w io.Writer, cfg *config.Config) {
+	filter := caps.Parse(cfg.Skills)
+	skills := caps.DiscoverSkills(config.HomeDir(), cfg.Workspace)
+	fmt.Fprintf(w, "Skills (filter: %s):\n", filter.String())
+	if len(skills) == 0 {
+		fmt.Fprintln(w, "  (none found)")
+		return
+	}
+	for _, skill := range skills {
+		enabled := skill.Workspace || filter.AllowsAny(skill.Name, skill.DirName)
+		mark := "[ ]"
+		if enabled {
+			mark = "[x]"
+		}
+		name := skill.Name
+		if skill.DirName != "" && !strings.EqualFold(skill.Name, skill.DirName) {
+			name += " (" + skill.DirName + ")"
+		}
+		scope := "global"
+		if skill.Workspace {
+			scope = "workspace, unfiltered"
+		}
+		fmt.Fprintf(w, "  %s %-30s %-22s %s\n", mark, name, scope, skill.Path)
+	}
 }

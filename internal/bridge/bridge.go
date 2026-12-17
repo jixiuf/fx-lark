@@ -17,10 +17,12 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
+	"fx-lark/internal/caps"
 	"fx-lark/internal/card"
 	"fx-lark/internal/config"
 	"fx-lark/internal/feishu"
 	"fx-lark/internal/fxsession"
+	"fx-lark/internal/mcphttp"
 	"fx-lark/internal/reply"
 	"fx-lark/internal/state"
 )
@@ -44,6 +46,21 @@ type conversation struct {
 	key  string
 	sess *fxsession.Session
 	jobs chan job
+
+	replyMu sync.RWMutex
+	replyTo string
+}
+
+func (c *conversation) setReplyTarget(messageID string) {
+	c.replyMu.Lock()
+	c.replyTo = messageID
+	c.replyMu.Unlock()
+}
+
+func (c *conversation) replyTarget() string {
+	c.replyMu.RLock()
+	defer c.replyMu.RUnlock()
+	return c.replyTo
 }
 
 // Bridge wires Feishu long-connection events to per-conversation fx ACP sessions.
@@ -60,6 +77,17 @@ type Bridge struct {
 	wg         sync.WaitGroup
 	rootCtx    context.Context
 	cancelRoot context.CancelFunc
+
+	qMu          sync.Mutex
+	qServer      *mcphttp.Server
+	pendingByID  map[string]*pendingQuestion
+	pendingByKey map[string]*pendingQuestion
+
+	mcpFilter    caps.Filter
+	skillsFilter caps.Filter
+	profileMCP   caps.ProfileMCP
+	shadowHome   caps.ShadowHome
+	initErr      error
 }
 
 func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.Logger) *Bridge {
@@ -67,12 +95,14 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 		logger = log.Default()
 	}
 	b := &Bridge{
-		cfg:    cfg,
-		feishu: fc,
-		store:  store,
-		logger: logger,
-		convs:  make(map[string]*conversation),
-		seen:   make(map[string]int64),
+		cfg:          cfg,
+		feishu:       fc,
+		store:        store,
+		logger:       logger,
+		convs:        make(map[string]*conversation),
+		seen:         make(map[string]int64),
+		pendingByID:  make(map[string]*pendingQuestion),
+		pendingByKey: make(map[string]*pendingQuestion),
 	}
 	if cfg.Debug {
 		b.debugf = func(format string, args ...any) {
@@ -81,12 +111,57 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 	} else {
 		b.debugf = func(string, ...any) {}
 	}
+
+	b.mcpFilter = caps.Parse(cfg.MCP)
+	b.skillsFilter = caps.Parse(cfg.Skills)
+	if b.mcpFilter.IsAll() {
+		b.profileMCP = caps.ProfileMCP{UseProfileAll: true}
+	} else {
+		plan, err := caps.BuildProfileMCP(config.HomeDir(), b.mcpFilter)
+		if err != nil {
+			b.initErr = fmt.Errorf("mcp filter: %w", err)
+		} else {
+			b.profileMCP = plan
+		}
+	}
+	if b.initErr == nil && !b.skillsFilter.IsAll() {
+		shadow, err := caps.BuildShadowHome(config.HomeDir(), caps.DefaultShadowHomeDir(config.HomeDir()), b.skillsFilter)
+		if err != nil {
+			b.initErr = fmt.Errorf("skills filter: %w", err)
+		} else {
+			b.shadowHome = shadow
+		}
+	}
 	return b
 }
 
+func (b *Bridge) logCapabilities() {
+	feishuMCP := b.mcpFilter.Allows("feishu")
+	profileCount := len(b.profileMCP.Servers)
+	b.logger.Printf("capabilities: mcp filter=%s (feishu=%v profileAll=%v profileSelected=%d) skills filter=%s (included=%d omitted=%d)",
+		b.mcpFilter.String(), feishuMCP, b.profileMCP.UseProfileAll, profileCount,
+		b.skillsFilter.String(), len(b.shadowHome.IncludedSkills), len(b.shadowHome.OmittedSkills))
+	for _, note := range b.profileMCP.Notes {
+		b.logger.Printf("capabilities: %s", note)
+	}
+	if len(b.shadowHome.ExtraEnv) > 0 {
+		b.logger.Printf("capabilities: skills shadow home=%s included=%v", b.shadowHome.Dir, b.shadowHome.IncludedSkills)
+	}
+}
+
 func (b *Bridge) Run(ctx context.Context) error {
+	if b.initErr != nil {
+		return b.initErr
+	}
+	b.logCapabilities()
 	b.rootCtx, b.cancelRoot = context.WithCancel(ctx)
 	defer b.cancelRoot()
+
+	if b.mcpFilter.Allows("feishu") {
+		if _, err := b.ensureQuestionServer(); err != nil {
+			return fmt.Errorf("start loopback MCP server: %w", err)
+		}
+	}
 
 	botCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	if id, err := b.feishu.BotOpenID(botCtx); err != nil {
@@ -97,9 +172,22 @@ func (b *Bridge) Run(ctx context.Context) error {
 	}
 	cancel()
 
+	// Subscribe explicit no-op handlers for events the app receives (reaction
+	// and read receipts) but does not need; otherwise the SDK logs
+	// "not found handler" errors for every such event.
+	ignoreEvent := func(ctx context.Context, event any) error { return nil }
 	dispatcher := larkdispatcher.NewEventDispatcher("", "").
 		OnP2MessageReceiveV1(b.onMessageEvent).
-		OnP2CardActionTrigger(b.onCardAction)
+		OnP2CardActionTrigger(b.onCardAction).
+		OnP2MessageReactionCreatedV1(func(ctx context.Context, e *larkim.P2MessageReactionCreatedV1) error {
+			return ignoreEvent(ctx, e)
+		}).
+		OnP2MessageReactionDeletedV1(func(ctx context.Context, e *larkim.P2MessageReactionDeletedV1) error {
+			return ignoreEvent(ctx, e)
+		}).
+		OnP2MessageReadV1(func(ctx context.Context, e *larkim.P2MessageReadV1) error {
+			return ignoreEvent(ctx, e)
+		})
 
 	wsClient := larkws.NewClient(
 		b.cfg.AppID,
@@ -108,7 +196,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 		larkws.WithDomain(b.cfg.BaseURL()),
 		larkws.WithLogLevel(larkcore.LogLevelWarn),
 		larkws.WithOnReady(func() {
-			b.logger.Printf("feishu long connection ready (app=%s domain=%s)", b.cfg.AppID, b.cfg.Domain)
+			b.logger.Printf("feishu long connection ready (app=%s [%s] domain=%s)", b.cfg.AppID, b.cfg.AppName, b.cfg.Domain)
 		}),
 		larkws.WithOnReconnecting(func() { b.logger.Printf("feishu long connection reconnecting") }),
 		larkws.WithOnReconnected(func() { b.logger.Printf("feishu long connection reconnected") }),
@@ -117,6 +205,13 @@ func (b *Bridge) Run(ctx context.Context) error {
 	)
 	err := wsClient.Start(b.rootCtx)
 	b.shutdown()
+	b.qMu.Lock()
+	qSrv := b.qServer
+	b.qServer = nil
+	b.qMu.Unlock()
+	if qSrv != nil {
+		_ = qSrv.Close()
+	}
 	return err
 }
 
@@ -149,21 +244,25 @@ func (b *Bridge) onCardAction(ctx context.Context, e *larkcallback.CardActionTri
 	}
 	value := e.Event.Action.Value
 	action, _ := value["action"].(string)
-	if action != card.StopAction {
+	switch action {
+	case card.StopAction:
+		key, _ := value["key"].(string)
+		stopped := b.cancelPendingForConversation(key, "已停止")
+		if conv := b.lookupConversation(key); conv != nil && conv.sess.Cancel() {
+			stopped = true
+		}
+		content := "当前没有进行中的处理。"
+		if stopped {
+			content = "已停止。"
+		}
+		return &larkcallback.CardActionTriggerResponse{
+			Toast: &larkcallback.Toast{Type: "info", Content: content},
+		}, nil
+	case card.ActionAnswer, card.ActionToggle, card.ActionSubmit, card.ActionCancel:
+		return b.handleQuestionCardAction(value), nil
+	default:
 		return &larkcallback.CardActionTriggerResponse{}, nil
 	}
-	key, _ := value["key"].(string)
-	stopped := false
-	if conv := b.lookupConversation(key); conv != nil {
-		stopped = conv.sess.Cancel()
-	}
-	content := "当前没有进行中的处理。"
-	if stopped {
-		content = "已停止。"
-	}
-	return &larkcallback.CardActionTriggerResponse{
-		Toast: &larkcallback.Toast{Type: "info", Content: content},
-	}, nil
 }
 
 func (b *Bridge) claim(messageID string) bool {
@@ -196,9 +295,24 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		b.debugf("duplicate message ignored: %s", msg.MessageID)
 		return
 	}
+	text, err := feishu.ParseContent(msg, b.botOpenID)
+	if err != nil {
+		if msg.ChatType == "group" {
+			mentioned := msg.IsMentioned(b.botOpenID)
+			if b.cfg.GroupPolicy != "open" && !mentioned {
+				b.debugf("group message ignored (not mentioned): %s", msg.MessageID)
+				return
+			}
+		}
+		b.reactReceived(msg.MessageID)
+		b.replyText(msg.MessageID, err.Error())
+		return
+	}
+	text = strings.TrimSpace(text)
+	cmd := strings.ToLower(text)
 	if msg.ChatType == "group" {
 		mentioned := msg.IsMentioned(b.botOpenID)
-		if b.cfg.GroupPolicy != "open" && !mentioned {
+		if b.cfg.GroupPolicy != "open" && !mentioned && !isSlashCommand(text) {
 			b.debugf("group message ignored (not mentioned): %s", msg.MessageID)
 			return
 		}
@@ -207,47 +321,42 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	// Acknowledge receipt with one emoji reaction before processing.
 	b.reactReceived(msg.MessageID)
 
-	text, err := feishu.ParseContent(msg, b.botOpenID)
-	if err != nil {
-		b.replyText(msg.MessageID, err.Error())
-		return
-	}
-	text = strings.TrimSpace(text)
-	if text == "" {
-		// A bare @mention in a group with no text: prompt the agent with a
-		// short acknowledgment request rather than dropping the message.
-		text = "你好"
-	}
 	b.debugf("message %s key=%s chat=%s type=%s len=%d", msg.MessageID, feishu.ConversationKey(msg), msg.ChatType, msg.MsgType, len(text))
 
 	key := feishu.ConversationKey(msg)
 
 	// Immediate commands, handled even while a turn runs.
-	if strings.TrimSpace(text) == "/stop" {
+	if cmd == "/stop" {
+		pendingCancelled := b.cancelPendingForConversation(key, "已停止")
+		cancelled := pendingCancelled
 		if conv := b.lookupConversation(key); conv != nil && conv.sess.Cancel() {
+			cancelled = true
+		}
+		if cancelled {
 			b.replyText(msg.MessageID, "已发送停止请求。")
 		} else {
 			b.replyText(msg.MessageID, "当前没有进行中的处理。")
 		}
 		return
 	}
-	if strings.TrimSpace(text) == "/status" {
+	if cmd == "/status" {
 		b.replyText(msg.MessageID, b.statusText(key))
 		return
 	}
-	if text == "/help" || text == "/commands" {
+	if cmd == "/help" || cmd == "/commands" {
 		b.replyText(msg.MessageID, helpText)
 		return
 	}
 
 	conv := b.getConversation(key)
-	if strings.TrimSpace(text) == "/new" {
+	if cmd == "/new" {
+		b.cancelPendingForConversation(key, "已开始新会话")
 		conv.sess.Cancel()
 		b.enqueue(conv, job{kind: jobReset, msg: msg})
 		return
 	}
-	if strings.HasPrefix(text, "/workspace") {
-		rest := strings.TrimSpace(strings.TrimPrefix(text, "/workspace"))
+	if strings.HasPrefix(cmd, "/workspace") {
+		rest := strings.TrimSpace(text[len("/workspace"):])
 		if rest == "" {
 			b.replyText(msg.MessageID, "当前工作区："+conv.sess.Status().Workspace+"\n用法：/workspace <目录路径>")
 			return
@@ -261,12 +370,38 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 			b.replyText(msg.MessageID, "目录不存在："+abs)
 			return
 		}
+		b.cancelPendingForConversation(key, "已切换工作区")
 		conv.sess.Cancel()
 		b.enqueue(conv, job{kind: jobWorkspace, msg: msg, workspace: abs})
 		return
 	}
 
+	// A text reply while a question card is pending answers that question
+	// instead of starting a new agent turn.
+	if pending := b.pendingForKey(key); pending != nil {
+		if text == "" {
+			return
+		}
+		b.resolvePending(pending, text, false, "")
+		return
+	}
+
+	if text == "" {
+		// A bare @mention in a group with no text: prompt the agent with a
+		// short acknowledgment request rather than dropping the message.
+		text = "你好"
+	}
+
 	b.enqueue(conv, job{kind: jobPrompt, msg: msg, text: text})
+}
+
+func isSlashCommand(text string) bool {
+	cmd := strings.ToLower(strings.TrimSpace(text))
+	switch cmd {
+	case "/new", "/stop", "/status", "/help", "/commands":
+		return true
+	}
+	return strings.HasPrefix(cmd, "/workspace")
 }
 
 func (b *Bridge) enqueue(conv *conversation, j job) {
@@ -303,6 +438,20 @@ func (b *Bridge) getConversation(key string) *conversation {
 		}
 	}
 	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionMode, b.store, logf, debugf)
+	sess.ProfileMCPServers = b.profileMCP.UseProfileAll
+	sess.ExtraMCPServers = b.profileMCP.Servers
+	sess.ExtraEnv = append(sess.ExtraEnv, b.shadowHome.ExtraEnv...)
+	if b.mcpFilter.Allows("feishu") {
+		if qSrv, err := b.ensureQuestionServer(); err == nil {
+			token := mcphttp.RandomToken()
+			qSrv.Register(token, func(ctx context.Context, name string, args json.RawMessage) (string, error) {
+				return b.handleAskTool(ctx, key, args)
+			})
+			sess.MCPURL = qSrv.URL(token)
+		} else {
+			b.logger.Printf("[%s] question MCP server unavailable: %v", key, err)
+		}
+	}
 	conv := &conversation{
 		key:  key,
 		sess: sess,
@@ -327,7 +476,19 @@ func (b *Bridge) runWorker(conv *conversation) {
 				b.processPrompt(b.rootCtx, conv, j.msg, j.text)
 			case jobReset:
 				conv.sess.Reset(b.rootCtx)
-				b.replyText(j.msg.MessageID, "已开始新会话。")
+				ctx, cancel := context.WithTimeout(b.rootCtx, 30*time.Second)
+				err := conv.sess.Connect(ctx)
+				cancel()
+				if err != nil {
+					b.replyText(j.msg.MessageID, "已结束旧会话，但新建 fx 会话失败："+err.Error())
+					break
+				}
+				st := conv.sess.Status()
+				if st.SessionID != "" {
+					b.replyText(j.msg.MessageID, fmt.Sprintf("已开始新会话。\n会话 ID: %s\n工作区: %s", st.SessionID, st.Workspace))
+				} else {
+					b.replyText(j.msg.MessageID, "已开始新会话。")
+				}
 			case jobWorkspace:
 				conv.sess.Reset(b.rootCtx)
 				conv.sess.SetWorkspace(j.workspace)
@@ -338,6 +499,10 @@ func (b *Bridge) runWorker(conv *conversation) {
 }
 
 func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *feishu.Message, text string) {
+	conv.setReplyTarget(msg.MessageID)
+	defer conv.setReplyTarget("")
+	defer b.cancelPendingForConversation(conv.key, "已结束")
+
 	runID := fmt.Sprintf("%d", time.Now().UnixNano())
 	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.logger.Printf)
 	rep.Start(ctx)
@@ -417,10 +582,11 @@ func (b *Bridge) statusText(key string) string {
 	if busy {
 		stateText = "处理中"
 	}
-	return fmt.Sprintf("会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）", key, workspace, sessionID, model, stateText, queued)
+	return fmt.Sprintf("应用: %s（%s）\n会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）\nMCP: %s\nSkills: %s",
+		b.cfg.AppName, b.cfg.AppID, key, workspace, sessionID, model, stateText, queued, b.mcpFilter.String(), b.skillsFilter.String())
 }
 
-const helpText = `/new — 新建会话（清除当前 fx 会话绑定）
+const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建新会话）
 /stop — 停止当前回复
 /status — 查看会话、工作区和模型
 /workspace <目录> — 切换工作区（会重置当前会话）

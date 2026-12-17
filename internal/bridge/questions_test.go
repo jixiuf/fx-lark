@@ -1,0 +1,265 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"fx-lark/internal/card"
+	"fx-lark/internal/config"
+	"fx-lark/internal/feishu"
+	"fx-lark/internal/state"
+)
+
+type fakeFeishu struct {
+	mu          sync.Mutex
+	cardCreates int
+	cardUpdates int
+	replies     int
+	lastCard    map[string]any
+}
+
+func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
+	t.Helper()
+	f := &fakeFeishu{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cardkit/v1/cards"):
+			f.cardCreates++
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"card_id": fmt.Sprintf("card_%d", f.cardCreates)}})
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/im/v1/messages/"):
+			f.cardUpdates++
+			var body struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.Unmarshal([]byte(body.Content), &f.lastCard)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/cardkit/v1/cards/"):
+			f.cardUpdates++
+			var body struct {
+				Card struct {
+					Data string `json:"data"`
+				} `json:"card"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.Unmarshal([]byte(body.Card.Data), &f.lastCard)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
+		case strings.HasSuffix(r.URL.Path, "/reply"):
+			f.replies++
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": fmt.Sprintf("om_out_%d", f.replies)}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, f
+}
+
+func newTestBridge(t *testing.T) (*Bridge, *conversation, *fakeFeishu) {
+	t.Helper()
+	apiSrv, fake := startFakeFeishu(t)
+	store, err := state.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Workspace:          t.TempDir(),
+		QuestionTimeoutSec: 60,
+		ReactEmoji:         "none",
+		FXBin:              "fx",
+	}
+	fc := feishu.NewClient("app", "secret", apiSrv.URL)
+	b := New(cfg, fc, store, log.New(io.Discard, "", 0))
+	if _, err := b.ensureQuestionServer(); err != nil {
+		t.Fatal(err)
+	}
+	conv := &conversation{key: "p2p:ou_1"}
+	conv.setReplyTarget("om_in")
+	b.convs[conv.key] = conv
+	return b, conv, fake
+}
+
+func waitPending(t *testing.T, b *Bridge, key string) *pendingQuestion {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p := b.pendingForKey(key); p != nil {
+			return p
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("question did not become pending")
+	return nil
+}
+
+func TestAskToolSingleSelectButton(t *testing.T) {
+	b, conv, fake := newTestBridge(t)
+	raw := json.RawMessage(`{"questions":[{"header":"部署","question":"选择方案？","options":[{"label":"蓝绿","description":"先切新环境"},{"label":"滚动"}]}]}`)
+	resultCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		out, err := b.handleAskTool(context.Background(), conv.key, raw)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		resultCh <- out
+	}()
+
+	p := waitPending(t, b, conv.key)
+	resp := b.handleQuestionCardAction(map[string]any{
+		"action": card.ActionAnswer,
+		"qid":    p.qid,
+		"qi":     float64(0),
+		"oi":     float64(1),
+	})
+	if resp.Toast == nil || !strings.Contains(resp.Toast.Content, "滚动") {
+		t.Fatalf("unexpected toast: %+v", resp.Toast)
+	}
+	if resp.Card == nil {
+		t.Fatal("answer callback must return the updated card")
+	}
+	if body := cardJSONString(resp.Card.Data); !strings.Contains(body, "滚动") || strings.Contains(body, `"action":"fx_lark_answer"`) {
+		t.Fatalf("updated card = %s", body)
+	}
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	case out := <-resultCh:
+		if !strings.Contains(out, `"answer":"滚动"`) {
+			t.Fatalf("result = %s", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ask tool did not finish")
+	}
+	if b.pendingForKey(conv.key) != nil {
+		t.Fatal("pending question not cleared")
+	}
+	if fake.cardCreates != 0 || fake.replies != 1 {
+		t.Fatalf("card calls: creates=%d replies=%d", fake.cardCreates, fake.replies)
+	}
+}
+
+func TestAskToolMultiSelectToggleAndSubmit(t *testing.T) {
+	b, conv, _ := newTestBridge(t)
+	raw := json.RawMessage(`{"questions":[{"question":"选多项？","multiSelect":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]}]}`)
+	resultCh := make(chan string, 1)
+	go func() {
+		out, _ := b.handleAskTool(context.Background(), conv.key, raw)
+		resultCh <- out
+	}()
+
+	p := waitPending(t, b, conv.key)
+	first := b.handleQuestionCardAction(map[string]any{
+		"action": card.ActionToggle,
+		"qid":    p.qid,
+		"oi":     float64(0),
+	})
+	if first.Card == nil {
+		t.Fatal("toggle callback must return the updated card")
+	}
+	firstBody := cardJSONString(first.Card.Data)
+	if !strings.Contains(firstBody, "✅ A") || !strings.Contains(firstBody, "⬜ B") {
+		t.Fatalf("toggle card did not mark A selected: %s", firstBody)
+	}
+	second := b.handleQuestionCardAction(map[string]any{
+		"action": card.ActionToggle,
+		"qid":    p.qid,
+		"oi":     float64(2),
+	})
+	if second.Card == nil {
+		t.Fatal("second toggle must return the updated card")
+	}
+	secondBody := cardJSONString(second.Card.Data)
+	if !strings.Contains(secondBody, "✅ A") || !strings.Contains(secondBody, "✅ C") || !strings.Contains(secondBody, "⬜ B") {
+		t.Fatalf("second toggle card wrong: %s", secondBody)
+	}
+	submit := b.handleQuestionCardAction(map[string]any{
+		"action": card.ActionSubmit,
+		"qid":    p.qid,
+	})
+	if submit.Toast == nil || !strings.Contains(submit.Toast.Content, "A、C") {
+		t.Fatalf("submit toast = %+v", submit.Toast)
+	}
+	if submit.Card == nil {
+		t.Fatal("submit must return final card")
+	}
+	if body := cardJSONString(submit.Card.Data); !strings.Contains(body, "A、C") {
+		t.Fatalf("final card = %s", body)
+	}
+	select {
+	case out := <-resultCh:
+		if !strings.Contains(out, `"answer":"A、C"`) {
+			t.Fatalf("result = %s", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ask tool did not finish")
+	}
+}
+
+func cardJSONString(v any) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}
+
+func TestAskToolTextReplyAndCancel(t *testing.T) {
+	b, conv, fake := newTestBridge(t)
+	raw := json.RawMessage(`{"questions":[{"question":"说说你的想法"}]}`)
+	resultCh := make(chan string, 1)
+	go func() {
+		out, _ := b.handleAskTool(context.Background(), conv.key, raw)
+		resultCh <- out
+	}()
+	p := waitPending(t, b, conv.key)
+	if !b.resolvePending(p, "就用方案 B", false, "") {
+		t.Fatal("resolvePending returned false")
+	}
+	select {
+	case out := <-resultCh:
+		if !strings.Contains(out, `"answer":"就用方案 B"`) {
+			t.Fatalf("result = %s", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ask tool did not finish")
+	}
+
+	// Cancel path returns the sentinel.
+	go func() {
+		out, _ := b.handleAskTool(context.Background(), conv.key, raw)
+		resultCh <- out
+	}()
+	p = waitPending(t, b, conv.key)
+	cancelResp := b.handleQuestionCardAction(map[string]any{
+		"action": card.ActionCancel,
+		"qid":    p.qid,
+	})
+	if cancelResp.Card == nil {
+		t.Fatal("cancel callback must return the updated card")
+	}
+	select {
+	case out := <-resultCh:
+		if out != "(user cancelled the question)" {
+			t.Fatalf("cancel result = %q", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not finish")
+	}
+	if fake.cardUpdates < 1 {
+		t.Fatalf("text answer should patch the question card; updates=%d", fake.cardUpdates)
+	}
+}

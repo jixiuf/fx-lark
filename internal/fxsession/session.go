@@ -36,6 +36,8 @@ type activeTurn struct {
 
 func (t *activeTurn) markCancelled() { t.cancelled.Store(true) }
 
+const feishuSystemPrompt = `你在飞书聊天中与用户对话。需要用户确认、选择、单选、多选或补充信息时，优先调用 MCP 工具 ask_user（飞书交互卡片，支持点击按钮、多选与文字回复），不要调用内置 ask_user_question（它在飞书桥接中不可用）。问题与选项要简短清晰；开放式问题可以不提供 options，让用户直接回复文字。`
+
 // Session binds one Feishu conversation to one long-lived `fx acp` process and
 // its persisted fx session id.
 type Session struct {
@@ -43,9 +45,15 @@ type Session struct {
 	Workspace string
 	FXBin     string
 	Mode      string
-	store     *state.Store
-	logf      func(format string, args ...any)
-	debugf    func(format string, args ...any)
+	MCPURL    string
+	// ExtraMCPServers are explicit ACP mcpServers entries (filtered profile
+	// servers) passed alongside the bridge's own feishu server.
+	ExtraMCPServers   []map[string]any
+	ProfileMCPServers bool
+	ExtraEnv          []string
+	store             *state.Store
+	logf              func(format string, args ...any)
+	debugf            func(format string, args ...any)
 
 	promptMu sync.Mutex
 
@@ -96,7 +104,7 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 		return s.proc, nil
 	}
 
-	p, err := StartProc(s.FXBin, s.Workspace, s.Mode, s.debugf)
+	p, err := StartProc(s.FXBin, s.Workspace, s.Mode, s.ExtraEnv, s.debugf)
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +144,26 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 		s.Workspace = conv.Workspace
 	}
 
+	mcpServers := []any{}
+	if s.MCPURL != "" {
+		mcpServers = append(mcpServers, map[string]any{
+			"type":    "http",
+			"name":    "feishu",
+			"url":     s.MCPURL,
+			"headers": []any{},
+		})
+	}
+	for _, server := range s.ExtraMCPServers {
+		mcpServers = append(mcpServers, server)
+	}
+
+	// ACP treats a request's mcpServers list as authoritative: without this
+	// flag fx would ignore the user's profile MCP servers (~/.fx/mcp.json)
+	// and only expose the bridge's own server (plus project .mcp.json).
+	meta := map[string]any{
+		"fx": map[string]any{"profileMcpServers": s.ProfileMCPServers},
+	}
+
 	// Try to restore the saved fx session first.
 	if s.sessionID != "" {
 		savedID := s.sessionID
@@ -143,7 +171,8 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 		raw, err := p.Request(loadCtx, "session/load", map[string]any{
 			"sessionId":  savedID,
 			"cwd":        s.Workspace,
-			"mcpServers": []any{},
+			"mcpServers": mcpServers,
+			"_meta":      meta,
 		})
 		cancel()
 		if err == nil {
@@ -156,11 +185,19 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 		s.sessionID = ""
 	}
 
-	newCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	raw, err := p.Request(newCtx, "session/new", map[string]any{
+	newParams := map[string]any{
 		"cwd":        s.Workspace,
-		"mcpServers": []any{},
-	})
+		"mcpServers": mcpServers,
+		"_meta":      meta,
+	}
+	if s.MCPURL != "" {
+		newParams["systemPrompt"] = []any{
+			map[string]any{"type": "text", "text": feishuSystemPrompt},
+		}
+		newParams["systemPromptMode"] = "append"
+	}
+	newCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	raw, err := p.Request(newCtx, "session/new", newParams)
 	cancel()
 	if err != nil {
 		p.Close()
