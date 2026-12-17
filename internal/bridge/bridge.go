@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -393,9 +394,13 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	}
 
 	if text == "" {
-		// A bare @mention in a group with no text: prompt the agent with a
-		// short acknowledgment request rather than dropping the message.
-		text = "你好"
+		if len(feishu.ExtractImageKeys(msg)) > 0 {
+			text = "用户发送了一张图片"
+		} else {
+			// A bare @mention in a group with no text: prompt the agent with a
+			// short acknowledgment request rather than dropping the message.
+			text = "你好"
+		}
 	}
 
 	b.enqueue(conv, job{kind: jobPrompt, msg: msg, text: text})
@@ -513,8 +518,8 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.logger.Printf)
 	rep.Start(ctx)
 
-	promptText := b.withQuotedContext(ctx, msg, text)
-	result, err := conv.sess.Prompt(ctx, promptText, rep.Append)
+	promptText, images := b.buildPrompt(ctx, msg, text)
+	result, err := conv.sess.Prompt(ctx, promptText, images, rep.Append)
 	finishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -537,30 +542,65 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	}
 }
 
-// withQuotedContext resolves the referenced message using parent_id/root_id
-// and prepends its text to the prompt. Feishu message receive events carry
-// only those ids, not the quoted message content.
-func (b *Bridge) withQuotedContext(ctx context.Context, msg *feishu.Message, text string) string {
+// buildPrompt resolves quoted messages/images and image attachments into a
+// prompt text plus ACP image blocks. Feishu message receive events carry only
+// parent_id/root_id and image_key, not the content itself.
+func (b *Bridge) buildPrompt(ctx context.Context, msg *feishu.Message, text string) (string, []fxsession.Image) {
+	currentImages := b.fetchMessageImages(ctx, msg.MessageID, feishu.ExtractImageKeys(msg))
+	promptText := text
+	images := currentImages
+
 	quoteID := msg.ParentID
 	if quoteID == "" {
 		quoteID = msg.RootID
 	}
-	if quoteID == "" || quoteID == msg.MessageID {
-		return text
+	if quoteID != "" && quoteID != msg.MessageID {
+		fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		info, err := b.feishu.GetMessage(fetchCtx, quoteID)
+		cancel()
+		if err != nil {
+			b.debugf("fetch quoted message %s failed: %v", quoteID, err)
+		} else {
+			quoted := quotedMessageText(info)
+			quotedKeys := feishu.ExtractImageKeys(&feishu.Message{MsgType: info.MsgType, Content: info.Content})
+			quoteImages := b.fetchMessageImages(ctx, quoteID, quotedKeys)
+			if quoted != "" || len(quoteImages) > 0 {
+				if quoted == "" {
+					quoted = "用户引用了图片"
+				}
+				promptText = "[引用消息]\n" + quoted + "\n\n[当前消息]\n" + text
+				images = append(quoteImages, currentImages...)
+				b.debugf("quoted message %s type=%s len=%d images=%d", quoteID, info.MsgType, len(quoted), len(quoteImages))
+			}
+		}
 	}
-	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	info, err := b.feishu.GetMessage(fetchCtx, quoteID)
-	if err != nil {
-		b.debugf("fetch quoted message %s failed: %v", quoteID, err)
-		return text
+	return promptText, images
+}
+
+func (b *Bridge) fetchMessageImages(ctx context.Context, messageID string, keys []string) []fxsession.Image {
+	var images []fxsession.Image
+	for _, key := range keys {
+		fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		data, mimeType, err := b.feishu.GetMessageResource(fetchCtx, messageID, key, "image")
+		cancel()
+		if err != nil {
+			b.debugf("fetch image %s from %s failed: %v", key, messageID, err)
+			continue
+		}
+		if len(data) == 0 {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+			b.debugf("fetched resource %s from %s is not an image: %s", key, messageID, mimeType)
+			continue
+		}
+		images = append(images, fxsession.Image{
+			MimeType: mimeType,
+			Data:     base64.StdEncoding.EncodeToString(data),
+		})
+		b.debugf("attached image %s from %s mime=%s bytes=%d", key, messageID, mimeType, len(data))
 	}
-	quoted := quotedMessageText(info)
-	if quoted == "" {
-		return text
-	}
-	b.debugf("quoted message %s type=%s len=%d", quoteID, info.MsgType, len(quoted))
-	return "[引用消息]\n" + quoted + "\n\n[当前消息]\n" + text
+	return images
 }
 
 func quotedMessageText(info *feishu.FetchedMessage) string {
@@ -570,13 +610,14 @@ func quotedMessageText(info *feishu.FetchedMessage) string {
 	if info.Deleted {
 		return "[引用的消息已撤回]"
 	}
+	if info.MsgType == "image" {
+		return "[图片]"
+	}
 	parsed, err := feishu.ParseContent(&feishu.Message{MsgType: info.MsgType, Content: info.Content}, "")
 	if err == nil {
 		return strings.TrimSpace(parsed)
 	}
 	switch info.MsgType {
-	case "image":
-		return "[图片]"
 	case "file":
 		return "[文件]"
 	case "audio":

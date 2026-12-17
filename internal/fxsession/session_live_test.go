@@ -35,7 +35,7 @@ func TestLivePrompt(t *testing.T) {
 	defer cancel()
 
 	var chunks []string
-	res, err := sess.Prompt(ctx, "只回复两个字：好的", func(delta string) {
+	res, err := sess.Prompt(ctx, "只回复两个字：好的", nil, func(delta string) {
 		chunks = append(chunks, delta)
 	})
 	if err != nil {
@@ -91,7 +91,7 @@ func TestLiveAskUserMCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	var chunks []string
-	res, err := sess.Prompt(ctx, "请调用 ask_user 工具问我一个问题，题目是「继续吗？」，选项是 A 和 B；拿到工具返回值后只回复这个返回值。", func(delta string) {
+	res, err := sess.Prompt(ctx, "请调用 ask_user 工具问我一个问题，题目是「继续吗？」，选项是 A 和 B；拿到工具返回值后只回复这个返回值。", nil, func(delta string) {
 		chunks = append(chunks, delta)
 	})
 	if err != nil {

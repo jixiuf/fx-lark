@@ -70,6 +70,17 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 					"body":       map[string]any{"content": `{"text":"被引用的原文"}`},
 				}},
 			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_quote_img":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []any{map[string]any{
+					"message_id": "om_quote_img",
+					"msg_type":   "image",
+					"body":       map[string]any{"content": `{"image_key":"img_quote"}`},
+				}},
+			}})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resources/"):
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("PNGDATA"))
 		case strings.HasSuffix(r.URL.Path, "/reply"):
 			f.replies++
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": fmt.Sprintf("om_out_%d", f.replies)}})

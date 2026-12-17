@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/base64"
 	"os/exec"
 	"strings"
 	"testing"
@@ -83,14 +84,50 @@ func TestQuotedContextFetch(t *testing.T) {
 		MsgType:   "text",
 		Content:   `{"text":"你能看到我 quote 的消息吗"}`,
 	}
-	got := b.withQuotedContext(context.Background(), msg, "你能看到我 quote 的消息吗")
+	got, images := b.buildPrompt(context.Background(), msg, "你能看到我 quote 的消息吗")
+	if len(images) != 0 {
+		t.Fatalf("unexpected images: %d", len(images))
+	}
 	if !strings.Contains(got, "[引用消息]") || !strings.Contains(got, "被引用的原文") || !strings.Contains(got, "你能看到我 quote 的消息吗") {
 		t.Fatalf("quoted prompt = %q", got)
 	}
 	// Missing quoted message falls back to the original text.
 	missing := &feishu.Message{MessageID: "om_child2", ParentID: "om_missing", ChatType: "p2p", MsgType: "text"}
-	if got := b.withQuotedContext(context.Background(), missing, "原消息"); got != "原消息" {
-		t.Fatalf("missing quote fallback = %q", got)
+	if got, images := b.buildPrompt(context.Background(), missing, "原消息"); got != "原消息" || len(images) != 0 {
+		t.Fatalf("missing quote fallback = %q images=%d", got, len(images))
+	}
+}
+
+func TestImagePromptAttachments(t *testing.T) {
+	b, _, _ := newTestBridge(t)
+	msg := &feishu.Message{
+		MessageID: "om_img",
+		ChatType:  "p2p",
+		MsgType:   "image",
+		Content:   `{"image_key":"img_key"}`,
+	}
+	_, images := b.buildPrompt(context.Background(), msg, "用户发送了一张图片")
+	if len(images) != 1 || images[0].MimeType != "image/png" {
+		t.Fatalf("images = %+v", images)
+	}
+	data, err := base64.StdEncoding.DecodeString(images[0].Data)
+	if err != nil || string(data) != "PNGDATA" {
+		t.Fatalf("decoded image = %q, %v", data, err)
+	}
+
+	quoted := &feishu.Message{
+		MessageID: "om_child_img",
+		ParentID:  "om_quote_img",
+		ChatType:  "p2p",
+		MsgType:   "text",
+		Content:   `{"text":"这是什么？"}`,
+	}
+	text, quotedImages := b.buildPrompt(context.Background(), quoted, "这是什么？")
+	if !strings.Contains(text, "[引用消息]") || !strings.Contains(text, "[图片]") || !strings.Contains(text, "这是什么？") {
+		t.Fatalf("quoted image prompt = %q", text)
+	}
+	if len(quotedImages) != 1 || quotedImages[0].MimeType != "image/png" {
+		t.Fatalf("quoted images = %+v", quotedImages)
 	}
 }
 

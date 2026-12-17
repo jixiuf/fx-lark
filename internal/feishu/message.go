@@ -89,11 +89,68 @@ func ParseContent(m *Message, botOpenID string) (string, error) {
 		return cleanMentionText(body.Text, botOpenID), nil
 	case "post":
 		return parsePost(m.Content, botOpenID)
+	case "image":
+		// Image content is attached to the prompt as an image block.
+		return "", nil
 	case "interactive":
 		return "[interactive]\n" + truncate(m.Content, 1500), nil
 	default:
 		return "", fmt.Errorf("暂不支持 %s 消息，请发送文本", m.MsgType)
 	}
+}
+
+// ExtractImageKeys returns image_key values from an image message or a post
+// message containing images.
+func ExtractImageKeys(m *Message) []string {
+	if m == nil {
+		return nil
+	}
+	switch m.MsgType {
+	case "image":
+		var body struct {
+			ImageKey string `json:"image_key"`
+		}
+		if json.Unmarshal([]byte(m.Content), &body) == nil && body.ImageKey != "" {
+			return []string{body.ImageKey}
+		}
+	case "post":
+		var raw any
+		if json.Unmarshal([]byte(m.Content), &raw) == nil {
+			var keys []string
+			collectImageKeys(raw, &keys)
+			return uniqueKeys(keys)
+		}
+	}
+	return nil
+}
+
+func collectImageKeys(v any, out *[]string) {
+	switch value := v.(type) {
+	case map[string]any:
+		if key, ok := value["image_key"].(string); ok && key != "" {
+			*out = append(*out, key)
+		}
+		for _, child := range value {
+			collectImageKeys(child, out)
+		}
+	case []any:
+		for _, child := range value {
+			collectImageKeys(child, out)
+		}
+	}
+}
+
+func uniqueKeys(keys []string) []string {
+	seen := make(map[string]bool, len(keys))
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, key)
+	}
+	return out
 }
 
 func cleanMentionText(text, botOpenID string) string {

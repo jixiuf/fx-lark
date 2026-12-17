@@ -165,6 +165,52 @@ func (c *Client) GetMessage(ctx context.Context, messageID string) (*FetchedMess
 	}, nil
 }
 
+const maxResourceBytes = 20 << 20
+
+// GetMessageResource downloads a message resource (image/file) and returns
+// its bytes and MIME type.
+func (c *Client) GetMessageResource(ctx context.Context, messageID, fileKey, resourceType string) ([]byte, string, error) {
+	token, err := c.Token(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	query := url.Values{}
+	query.Set("type", resourceType)
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) +
+		"/resources/" + url.PathEscape(fileKey) + "?" + query.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResourceBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(raw) > maxResourceBytes {
+		return nil, "", fmt.Errorf("message resource %s too large", fileKey)
+	}
+	contentType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("get resource %s: http %d: %s", fileKey, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if strings.Contains(strings.ToLower(contentType), "application/json") {
+		var env apiEnvelope
+		if json.Unmarshal(raw, &env) == nil && (env.Code != 0 || env.Msg != "") {
+			return nil, "", fmt.Errorf("get resource %s: code=%d msg=%s", fileKey, env.Code, env.Msg)
+		}
+	}
+	if contentType == "" || contentType == "application/octet-stream" {
+		contentType = http.DetectContentType(raw)
+	}
+	return raw, contentType, nil
+}
+
 // AddReaction adds an emoji reaction to a message (used as a "received" ack).
 func (c *Client) AddReaction(ctx context.Context, messageID, emojiType string) error {
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions"

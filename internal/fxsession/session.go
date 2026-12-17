@@ -265,9 +265,15 @@ func (s *Session) Connect(ctx context.Context) error {
 	return err
 }
 
+// Image is one base64-encoded image attached to a prompt turn.
+type Image struct {
+	MimeType string
+	Data     string
+}
+
 // Prompt runs one turn and returns the final stop reason. onChunk receives
-// streamed assistant text deltas.
-func (s *Session) Prompt(ctx context.Context, text string, onChunk func(string)) (PromptResult, error) {
+// streamed assistant text deltas. images are sent as ACP image content blocks.
+func (s *Session) Prompt(ctx context.Context, text string, images []Image, onChunk func(string)) (PromptResult, error) {
 	s.promptMu.Lock()
 	defer s.promptMu.Unlock()
 
@@ -293,11 +299,26 @@ func (s *Session) Prompt(ctx context.Context, text string, onChunk func(string))
 		s.turnMu.Unlock()
 	}()
 
+	blocks := make([]any, 0, 1+len(images))
+	if text != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": text})
+	}
+	for _, image := range images {
+		if image.MimeType == "" || image.Data == "" {
+			continue
+		}
+		blocks = append(blocks, map[string]any{
+			"type":     "image",
+			"mimeType": image.MimeType,
+			"data":     image.Data,
+		})
+	}
+	if len(blocks) == 0 {
+		blocks = append(blocks, map[string]any{"type": "text", "text": ""})
+	}
 	raw, err := p.Request(ctx, "session/prompt", map[string]any{
 		"sessionId": sessionID,
-		"prompt": []any{
-			map[string]any{"type": "text", "text": text},
-		},
+		"prompt":    blocks,
 	})
 	if err != nil {
 		if ctx.Err() != nil {

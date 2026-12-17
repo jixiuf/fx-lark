@@ -59,9 +59,24 @@ func TestParsePost(t *testing.T) {
 	}
 }
 
-func TestParseUnsupported(t *testing.T) {
+func TestParseImageAndPostImages(t *testing.T) {
 	m := &Message{MsgType: "image", Content: `{"image_key":"k"}`}
+	text, err := ParseContent(m, "ou_bot")
+	if err != nil || text != "" {
+		t.Fatalf("ParseContent image = %q, %v", text, err)
+	}
+	if keys := ExtractImageKeys(m); len(keys) != 1 || keys[0] != "k" {
+		t.Fatalf("image keys = %v", keys)
+	}
+	raw := `{"zh_cn":{"content":[[{"tag":"img","image_key":"k1"},{"tag":"img","image_key":"k2"},{"tag":"img","image_key":"k1"}]]}}`
+	if keys := ExtractImageKeys(&Message{MsgType: "post", Content: raw}); len(keys) != 2 || keys[0] != "k1" || keys[1] != "k2" {
+		t.Fatalf("post image keys = %v", keys)
+	}
+}
+
+func TestParseUnsupported(t *testing.T) {
+	m := &Message{MsgType: "file", Content: `{"file_key":"f"}`}
 	if _, err := ParseContent(m, "ou_bot"); err == nil {
-		t.Fatal("expected error for image message")
+		t.Fatal("expected error for file message")
 	}
 }

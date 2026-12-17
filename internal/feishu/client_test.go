@@ -32,6 +32,13 @@ func TestClientCardAndReplyFlow(t *testing.T) {
 					"body":       map[string]any{"content": `{"text":"被引用的原文"}`},
 				}},
 			}})
+		case "/open-apis/im/v1/messages/om_img/resources/img_key":
+			if r.URL.Query().Get("type") != "image" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("PNGDATA"))
 		default:
 			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{}})
 		}
@@ -59,6 +66,10 @@ func TestClientCardAndReplyFlow(t *testing.T) {
 	fetched, err := c.GetMessage(ctx, "om_parent")
 	if err != nil || fetched.MsgType != "text" || fetched.Content != `{"text":"被引用的原文"}` {
 		t.Fatalf("GetMessage = %+v, %v", fetched, err)
+	}
+	imgData, mimeType, err := c.GetMessageResource(ctx, "om_img", "img_key", "image")
+	if err != nil || string(imgData) != "PNGDATA" || mimeType != "image/png" {
+		t.Fatalf("GetMessageResource = %q, %q, %v", imgData, mimeType, err)
 	}
 	if err := c.PutCardContent(ctx, cardID, "hi", 2); err != nil {
 		t.Fatalf("PutCardContent: %v", err)
