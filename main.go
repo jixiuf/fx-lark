@@ -112,6 +112,7 @@ const initUsage = `用法:
 
 生成包含所有默认字段（即使为空）的配置文件模板，方便手动编辑。
 默认写入 ~/.fx-lark/config.toml（TOML）；文件已存在时不覆盖。
+serve / list-mcp / list-skills 在配置文件不存在时也会自动生成默认配置。
 
 Flags:
   --config <path>   目标配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）

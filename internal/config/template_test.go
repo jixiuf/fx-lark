@@ -93,3 +93,21 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		t.Fatalf("force overwrite: %v", err)
 	}
 }
+
+func TestLoadGeneratesDefaultConfigWhenMissing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := filepath.Join(home, ".fx-lark", "config.toml")
+
+	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "appId/appSecret not configured") {
+		t.Fatalf("Load missing config err = %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("default config not generated: %v", err)
+	}
+	if !strings.Contains(string(raw), `appId = ""`) || !strings.Contains(string(raw), `appSecret = ""`) {
+		t.Fatalf("generated config should leave credentials empty:\n%s", raw)
+	}
+}

@@ -291,7 +291,15 @@ func Load(path, selector string) (*Config, error) {
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		if os.IsNotExist(err) {
+			if _, werr := WriteTemplate(path, false); werr != nil {
+				return nil, fmt.Errorf("generate %s: %w", path, werr)
+			}
+			raw, err = os.ReadFile(path)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", path, err)
+		}
 	}
 	if err := toml.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)

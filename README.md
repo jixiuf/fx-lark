@@ -67,7 +67,7 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 
 配置文件为 TOML：`~/.fx-lark/config.toml`（权限 600）。多行 `system_prompt` 可直接使用 TOML 多行字符串 `"""..."""`。
 
-可用 `fx-lark init` 生成包含全部默认字段的配置模板（文件已存在时默认不覆盖，可加 `--force`）：
+可用 `fx-lark init` 生成包含全部默认字段的配置模板（文件已存在时默认不覆盖，可加 `--force`）；`fx-lark serve`、`list-mcp`、`list-skills` 在配置文件不存在时也会自动生成默认配置：
 
 ```bash
 fx-lark init
