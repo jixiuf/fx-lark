@@ -49,7 +49,7 @@ func TestInstallMergesAndUninstall(t *testing.T) {
 		t.Fatalf("hooks = %s", raw)
 	}
 	last := doc.Hooks.PreToolUse[1]
-	if last.Matcher != "skill|Skill|toolbox" || len(last.Hooks) != 1 || last.Hooks[0].ID != HookID {
+	if last.Matcher != "skill|Skill|toolbox|read_file|grep_files|glob_files|shell|write_file|edit_file" || len(last.Hooks) != 1 || last.Hooks[0].ID != HookID {
 		t.Fatalf("guard = %+v", last)
 	}
 	var command []string

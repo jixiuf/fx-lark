@@ -97,6 +97,64 @@ func TestDecideToolboxOpen(t *testing.T) {
 	}
 }
 
+func fileHookInput(tool string, args map[string]any, projectDir string) []byte {
+	rawArgs, _ := json.Marshal(args)
+	raw, _ := json.Marshal(map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       tool,
+		"tool_input":      json.RawMessage(rawArgs),
+		"project_dir":     projectDir,
+		"cwd":             projectDir,
+	})
+	return raw
+}
+
+func TestDecideDeniesDirectSkillFileAccess(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	skillDir := filepath.Join(home, ".agents", "skills", "code-search")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	skillFile := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(skillFile, []byte("---\nname: code-search\ndescription: test\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+	cases := []struct {
+		name   string
+		tool   string
+		args   map[string]any
+		denied bool
+	}{
+		{"read abs", "read_file", map[string]any{"path": skillFile}, true},
+		{"read tilde", "read_file", map[string]any{"path": "~/.agents/skills/code-search/SKILL.md"}, true},
+		{"read other", "read_file", map[string]any{"path": filepath.Join(workspace, "README.md")}, false},
+		{"shell cat abs", "shell", map[string]any{"command": "cat " + skillFile}, true},
+		{"shell cd and cat", "shell", map[string]any{"command": "cd ~/.agents/skills && cat code-search/SKILL.md"}, true},
+		{"shell wildcard skill", "shell", map[string]any{"command": "cat ~/.agents/skills/*/SKILL.md"}, true},
+		{"shell unrelated", "shell", map[string]any{"command": "echo hello"}, false},
+		{"grep path", "grep_files", map[string]any{"pattern": "gitlab-search", "path": skillDir}, true},
+		{"glob pattern", "glob_files", map[string]any{"pattern": "**/code-search/SKILL.md"}, true},
+		{"write path", "write_file", map[string]any{"path": filepath.Join(skillDir, "x.md"), "content": "x"}, true},
+	}
+	for _, tc := range cases {
+		allowed, reason, err := Decide("all,-code-search", fileHookInput(tc.tool, tc.args, workspace))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if tc.denied && allowed {
+			t.Fatalf("%s: expected deny, got allowed", tc.name)
+		}
+		if !tc.denied && !allowed {
+			t.Fatalf("%s: expected allow, got deny: %s", tc.name, reason)
+		}
+		if tc.denied && !strings.Contains(reason, "code-search") {
+			t.Fatalf("%s: reason %q does not mention code-search", tc.name, reason)
+		}
+	}
+}
+
 func TestRunWritesDenyJSON(t *testing.T) {
 	var out bytes.Buffer
 	code := Run(bytes.NewReader(makeHookInput("cms", "")), &out, func(key string) string {

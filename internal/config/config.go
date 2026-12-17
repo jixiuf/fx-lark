@@ -191,7 +191,7 @@ func WriteTemplate(path string, force bool) (string, error) {
 	b.WriteString("# mcp 可取: all / none / a,b / all,-a\n")
 	fmt.Fprintf(&b, "mcp = %s\n", tomlQuote("all"))
 	b.WriteString("# skills 可取: all / none / a,b / all,-a\n")
-	b.WriteString("# skills 过滤通过 fx PreToolUse hook 拦截 skill 工具和 toolbox open 技能调用；需先执行 fx-lark hooks install，并在工作区执行 fx hook trust\n")
+	b.WriteString("# skills 过滤通过 fx PreToolUse hook 拦截 skill / toolbox open 及对技能目录的直接读写/搜索/命令访问；需先执行 fx-lark hooks install，并在工作区执行 fx hook trust\n")
 	fmt.Fprintf(&b, "skills = %s\n", tomlQuote("all"))
 	fmt.Fprintf(&b, "fxBin = %s\n", tomlQuote("fx"))
 	fmt.Fprintf(&b, "statePath = %s\n", tomlQuote("~/.fx-lark/state.json"))

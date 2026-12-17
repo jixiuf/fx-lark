@@ -244,17 +244,19 @@ fx 目前没有 ACP 级 skills 过滤参数，桥接改为使用 fx 的 `PreTool
 工作方式：
 
 - 桥接为每个 `fx acp` 会话设置环境变量 `FX_LARK_SKILLS_FILTER=<生效的过滤值>`（`all` 时不设置）
-- hook 命令 `fx-lark hook-skill-guard` 在 `PreToolUse` 阶段匹配 `skill|Skill|toolbox`
+- hook 命令 `fx-lark hook-skill-guard` 在 `PreToolUse` 阶段匹配 `skill|Skill|toolbox|read_file|grep_files|glob_files|shell|write_file|edit_file`
   - `skill` 工具：检查 `tool_input.name` 和 `tool_input.location` 中的目录名（按 frontmatter `name` 或目录名匹配）
   - `toolbox` 工具：当 `{"open":"<skill>"}` 打开的是 skill（包括 `kind = "skill"`、`skill:` location 或本地已发现 skill）时，同样按过滤规则拦截
   - `toolbox search/run` 以及打开 MCP server/普通 tool 不会因为 skill 过滤被阻断
-- 不允许时返回 `permissionDecision: deny` 和原因，fx 拒绝该次 skill 调用
+  - `read_file` / `write_file` / `edit_file` / `grep_files` / `glob_files` / `shell`：拦截对被禁 skill 目录的直接路径访问、引用技能名的文件搜索，以及 `shell` 命令中对被禁 skill 目录/`SKILL.md` 的访问
+- 不允许时返回 `permissionDecision: deny` 和原因，fx 拒绝该次调用
 - `fx-lark hooks uninstall` 只移除 `fx-lark-skill-guard`，保留其他 hooks
 
 限制：
 
-- hook 不能隐藏 skill 目录和描述，模型仍能在 catalog / `toolbox search` 结果中看到技能信息；它拦截的是 `skill` 工具和 `toolbox open` 的实际加载
-- 不能阻止模型通过 `shell`/`read_file`/`grep_files` 直接读取 `SKILL.md`；需要严格隔离时应给 fx 增加原生 skills filter
+- hook 不能隐藏 skill 目录和描述，模型仍能在 catalog / `toolbox search` 结果中看到技能信息；它拦截的是实际加载和直接文件访问
+- hook 会拦截明显的 `shell`/`read_file`/`grep_files`/`glob_files` 访问路径，但不是操作系统沙箱：经过混淆的 shell 命令、子进程、已保存在旧会话上下文中的 token/API 知识或网络请求无法完全拦截
+- 需要严格隔离时应给 fx 增加原生 skills filter；已有会话发送 `/new` 后旧的 skill 内容才会从上下文中清除
 - hook 只对已信任并启用的 fx hooks 生效；`fx hook list` 可确认状态
 - 切换 skills 过滤后需要重启桥接并对已有会话 `/new`（环境变量随新的 `fx acp` 进程生效）
 
