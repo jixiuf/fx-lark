@@ -3,6 +3,8 @@ package skillhook
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -44,6 +46,54 @@ func TestDecideSkillFilter(t *testing.T) {
 	}
 	if allowed, _, err := Decide("all", []byte("not json")); err != nil || !allowed {
 		t.Fatalf("all should not parse input: allowed=%v err=%v", allowed, err)
+	}
+}
+
+func toolboxHookInput(open, kind, projectDir string) []byte {
+	args := map[string]any{"open": open}
+	if kind != "" {
+		args["kind"] = kind
+	}
+	rawArgs, _ := json.Marshal(args)
+	raw, _ := json.Marshal(map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "toolbox",
+		"tool_input":      json.RawMessage(rawArgs),
+		"project_dir":     projectDir,
+	})
+	return raw
+}
+
+func TestDecideToolboxOpen(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	skillDir := filepath.Join(home, ".agents", "skills", "code-search")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: code-search\ndescription: test\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+	if allowed, reason, err := Decide("all,-code-search", toolboxHookInput("code-search", "", workspace)); err != nil || allowed || !strings.Contains(reason, "code-search") {
+		t.Fatalf("toolbox open denied skill: allowed=%v reason=%q err=%v", allowed, reason, err)
+	}
+	if allowed, reason, err := Decide("dcp", toolboxHookInput("code-search", "skill", workspace)); err != nil || allowed || !strings.Contains(reason, "code-search") {
+		t.Fatalf("toolbox open kind=skill: allowed=%v reason=%q err=%v", allowed, reason, err)
+	}
+	if allowed, _, err := Decide("dcp", toolboxHookInput("chrome-devtools", "", workspace)); err != nil || !allowed {
+		t.Fatalf("toolbox open non-skill should pass: allowed=%v err=%v", allowed, err)
+	}
+	if allowed, _, err := Decide("all,-code-search", toolboxHookInput("code-search", "tool", workspace)); err != nil || !allowed {
+		t.Fatalf("toolbox open kind=tool should pass: allowed=%v err=%v", allowed, err)
+	}
+	searchInput, _ := json.Marshal(map[string]any{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "toolbox",
+		"tool_input":      map[string]any{"search": "code-search"},
+	})
+	if allowed, _, err := Decide("all,-code-search", searchInput); err != nil || !allowed {
+		t.Fatalf("toolbox search should pass through: allowed=%v err=%v", allowed, err)
 	}
 }
 

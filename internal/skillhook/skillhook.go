@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"fx-lark/internal/caps"
+	"fx-lark/internal/config"
 )
 
 // EnvFilter is set on each `fx acp` process to the conversation's effective
@@ -22,12 +23,16 @@ type hookInput struct {
 	HookEventName string          `json:"hook_event_name"`
 	ToolName      string          `json:"tool_name"`
 	ToolInput     json.RawMessage `json:"tool_input"`
+	Cwd           string          `json:"cwd"`
+	ProjectDir    string          `json:"project_dir"`
 }
 
 type toolInput struct {
 	Name     string `json:"name"`
 	Location string `json:"location"`
 	Resource string `json:"resource"`
+	Open     string `json:"open"`
+	Kind     string `json:"kind"`
 }
 
 func locationLeaf(location string) string {
@@ -64,7 +69,8 @@ func Decide(filterSpec string, hookInputJSON []byte) (bool, string, error) {
 	if err := json.Unmarshal(hookInputJSON, &in); err != nil {
 		return false, "无法解析 skill hook 输入", err
 	}
-	if !strings.EqualFold(strings.TrimSpace(in.ToolName), "skill") {
+	tool := strings.ToLower(strings.TrimSpace(in.ToolName))
+	if tool != "skill" && tool != "toolbox" {
 		return true, "", nil
 	}
 	var args toolInput
@@ -74,14 +80,49 @@ func Decide(filterSpec string, hookInputJSON []byte) (bool, string, error) {
 		}
 	}
 	var candidates []string
-	if name := strings.TrimSpace(args.Name); name != "" {
-		candidates = append(candidates, name)
-	}
-	if leaf := locationLeaf(args.Location); leaf != "" {
-		candidates = append(candidates, leaf)
-	}
-	if len(candidates) == 0 {
-		return false, fmt.Sprintf("无法识别 skill 名称或位置（当前 skills 过滤: %s）", filter.String()), nil
+	switch tool {
+	case "skill":
+		if name := strings.TrimSpace(args.Name); name != "" {
+			candidates = append(candidates, name)
+		}
+		if leaf := locationLeaf(args.Location); leaf != "" {
+			candidates = append(candidates, leaf)
+		}
+		if len(candidates) == 0 {
+			return false, fmt.Sprintf("无法识别 skill 名称或位置（当前 skills 过滤: %s）", filter.String()), nil
+		}
+	case "toolbox":
+		if args.Open == "" {
+			// toolbox search / run do not load skill instructions.
+			return true, "", nil
+		}
+		kind := strings.ToLower(strings.TrimSpace(args.Kind))
+		if kind == "tool" || kind == "mcp_server" {
+			return true, "", nil
+		}
+		target := strings.TrimSpace(args.Open)
+		isSkill := kind == "skill" || strings.HasPrefix(target, "skill:") || filepath.IsAbs(target)
+		if !isSkill {
+			workspace := strings.TrimSpace(in.ProjectDir)
+			if workspace == "" {
+				workspace = strings.TrimSpace(in.Cwd)
+			}
+			for _, skill := range caps.DiscoverSkills(config.HomeDir(), workspace) {
+				if strings.EqualFold(skill.Name, target) || strings.EqualFold(skill.DirName, target) {
+					isSkill = true
+					break
+				}
+			}
+		}
+		if !isSkill {
+			return true, "", nil
+		}
+		if leaf := locationLeaf(target); leaf != "" {
+			candidates = append(candidates, leaf)
+		}
+		if len(candidates) == 0 {
+			candidates = append(candidates, target)
+		}
 	}
 	if filter.AllowsAny(candidates...) {
 		return true, "", nil

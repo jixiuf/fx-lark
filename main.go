@@ -62,11 +62,11 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
 
 说明:
   MCP 的 "feishu" 是桥接内置的 ask_user 交互卡片 MCP；mcp = "none" 会一并禁用。
-  skills 过滤通过 fx PreToolUse hook 拦截 skill 工具调用实现：
+  skills 过滤通过 fx PreToolUse hook 拦截 skill 工具和 toolbox open 技能实现：
     1. 运行 fx-lark hooks install 写入 ~/.fx/hooks.json 并启用 experimental.hooks
     2. 在运行 fx-lark 的工作区执行 fx hook trust 信任 hook
     3. 重启 fx-lark serve；已有会话建议发送 /new
-  hook 只拦截 skill 工具调用，不会隐藏 skill 目录/描述，也不能阻止 shell/read_file 直接读文件。
+  hook 只拦截 skill 工具和 toolbox open 加载 skill，不会隐藏 skill 目录/描述，也不能阻止 shell/read_file 直接读文件。
   list-mcp / list-skills 会按 config.toml 中的 mcp / skills 显示启用状态。
   工作区 .mcp.json 不受 mcp 过滤；skills 过滤由 hook 对全局和工作区 skill 调用生效。
   修改过滤后请重启 serve 并对已有会话发送 /new。
@@ -159,7 +159,7 @@ uninstall:
 
 skill guard:
   桥接为每个 fx acp 会话设置环境变量 FX_LARK_SKILLS_FILTER，hook 命令
-  fx-lark hook-skill-guard 在 PreToolUse 阶段拦截 skill 工具调用。
+  fx-lark hook-skill-guard 在 PreToolUse 阶段拦截 skill 工具和 toolbox open 技能调用。
 
 Flags:
   -h, --help            显示帮助

@@ -117,7 +117,7 @@ func Install(profileDir, exePath string) (hookPath, settingsPath string, err err
 	groups, _ := hooksMap["PreToolUse"].([]any)
 	groups, _ = removeGuard(groups)
 	groups = append(groups, map[string]any{
-		"matcher": "skill|Skill",
+		"matcher": "skill|Skill|toolbox",
 		"hooks": []any{map[string]any{
 			"type":    "command",
 			"id":      HookID,
