@@ -378,6 +378,7 @@ internal/ask/                 ask_user 工具参数校验与答案编码
 internal/mcphttp/             loopback MCP Streamable HTTP server
 internal/fxsession/           `fx acp` 子进程与 JSON-RPC / 会话管理
 internal/bridge/              消息路由、去重、命令、待回答问题、按会话队列
+examples/skills/fx-lark-config/ 配置 fx-lark 的 skill（可 ln 到 ~/.agents/skills）
 ```
 
 ## 已知限制 / 后续可扩展

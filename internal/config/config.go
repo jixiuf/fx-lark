@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -244,13 +243,183 @@ func DefaultStatePath() string {
 	return filepath.Join(HomeDir(), ".fx-lark", "state.json")
 }
 
-func tomlQuote(s string) string {
-	raw, _ := json.Marshal(s)
-	return string(raw)
-}
+const configTemplate = `# fx-lark configuration (TOML)
+# 配置文件路径: ~/.fx-lark/config.toml（或 --config / FX_LARK_CONFIG）
+# 权限建议 600。修改后需重启 fx-lark serve；已有会话发送 /new 使新策略/提示词生效。
+# 多行字符串使用 TOML 的 三个双引号 包裹。
+# mcp / skills 过滤语法（大小写不敏感）: all（默认，全部）/ none（全部禁用）/ a,b（只启用 a、b）/ all,-a（全部启用但排除 a）。
 
-// WriteTemplate writes a config.toml template that explicitly lists every
-// supported field (including empty values) for easy editing.
+# ---------------------------------------------------------------------------
+# 全局配置
+# ---------------------------------------------------------------------------
+
+# fx acp 的默认工作目录；留空 "" 时使用启动 fx-lark serve 时的当前目录。
+# 可按会话用飞书命令 /workspace <目录> 切换。
+workspace = ""
+
+# 是否使用 CardKit 流式卡片回复；true = 流式更新，false = 完成后一次性回复。
+streaming = true
+
+# 收到消息后的表情回执；可填飞书表情名（如 "Get"、"OK"、"THUMBSUP"）或 "none"/"off" 关闭。
+reactEmoji = "Get"
+
+# 交互问题卡片（ask_user，如单选/多选/补充信息）的等待超时秒数；默认 600。
+questionTimeoutSec = 600
+
+# MCP 过滤:
+# 可取: all / none / a,b / all,-a
+# 内置 "feishu" 是桥接的 ask_user 交互卡片 MCP；mcp = "none" 会一并禁用。
+# 注意: 工作区 .mcp.json 的项目级 MCP 不受该过滤影响。
+mcp = "all"
+
+# skills 过滤:
+# 可取: all / none / a,b / all,-a
+# 例: "all,-code-search"、"faceapi"、"faceapi,lark-doc"
+# 过滤由 fx PreToolUse hook 拦截 skill / toolbox open 及技能目录的直接读写/搜索/命令访问。
+# 需要先执行: fx-lark hooks install，并在运行 fx-lark serve 的工作区执行 fx hook trust。
+skills = "all"
+
+# shell 命令允许列表:
+# 默认 [] = 不限制；非空时 shell 的每个命令段都必须匹配其中任一模式。
+# 模式: * 匹配任意字符，? 匹配单个字符；匹配完整命令段（; && || | 会拆段分别校验）。
+# 例: ["git *", "go test *"]、["curl *"]
+allowedCommands = []
+
+# shell 命令拒绝列表:
+# 默认 [] = 不拒绝；命中任一模式即拒绝，优先于 allowedCommands。
+# 策略模式禁止 $() / 反引号 / 进程替换；路径策略下还会禁止 $ 变量展开。
+# 例: ["rm -rf *", "git push *", "curl *"]
+deniedCommands = []
+
+# 工具允许列表（PreToolUse hook 执行）:
+# 默认 [] = 不限制工具；非空时只允许列出的工具，未列出的一律拒绝。
+# 支持 * / ? 通配符和常见别名:
+#   shell（别名 bash）、read_file（read）、write_file（write）、edit_file（edit/multiedit）、
+#   glob_files（glob）、grep_files（grep）、web_fetch（webfetch）、web_search（websearch）、
+#   subagent（task/agent）、skill、toolbox、install_skill、vision、read_tool_result、ask_user_question
+# 例: ["skill", "toolbox", "read_file", "grep_files", "glob_files"]
+allowedTools = []
+
+# 工具拒绝列表:
+# 默认 [] = 不拒绝；命中任一模式即拒绝，优先于 allowedTools。
+# 例: ["shell", "write_file", "edit_file", "web_fetch", "subagent", "install_skill"]
+deniedTools = []
+
+# 文件/路径允许列表:
+# 默认 [] = 不限制路径；非空时 read_file / write_file / edit_file / grep_files / glob_files / vision / shell 的目标路径必须位于这些目录或文件内。
+# 路径写法: 绝对路径、~/（用户主目录）或相对 workspace 的路径；支持软链规范化。
+# grep_files / glob_files 的搜索目录包含任一 deniedPaths 时也会拒绝。
+# 例: ["~/project", "~/project/README.md"]
+allowedPaths = []
+
+# 路径拒绝列表:
+# 默认 [] = 不拒绝；命中即拒绝，优先于 allowedPaths。
+# 例: ["~/.fx", "~/.fx-lark", "~/.agents", "~/.ssh"]
+deniedPaths = []
+
+# 写路径允许列表:
+# 默认 [] = 不额外限制；非空时 write_file / edit_file 只能写这些路径，且仍需满足 allowedPaths。
+# 例: ["~/project/src"]
+writePaths = []
+
+# web_fetch 域名允许列表:
+# 默认 [] = 不限制域名；非空时只允许这些 host。
+# 支持 *.example.com（匹配任意子域名，不匹配裸域 example.com）；不校验重定向后的最终域名。
+# 例: ["example.com", "*.example.com"]
+allowedDomains = []
+
+# web_fetch 域名拒绝列表:
+# 默认 [] = 不拒绝；命中即拒绝，优先于 allowedDomains。
+# 例: ["localhost", "127.0.0.1", "*.internal"]
+deniedDomains = []
+
+# fx 可执行文件路径；默认 "fx"。
+fxBin = "fx"
+
+# 会话绑定持久化文件路径；单 app 默认 ~/.fx-lark/state.json，多 app 默认 ~/.fx-lark/state-<app>.json。
+statePath = "~/.fx-lark/state.json"
+
+# 是否打印 ACP / fx stderr 调试日志；默认 false。
+debug = false
+
+# ---------------------------------------------------------------------------
+# 应用配置: [apps.<名称>]，默认选择 default；可用 --lark-appid <名称或appId> 选择
+# ---------------------------------------------------------------------------
+
+[apps.default]
+# 飞书开放平台应用的 App ID / App Secret；也可用环境变量 FX_LARK_APP_ID / FX_LARK_APP_SECRET 覆盖。
+appId = ""
+appSecret = ""
+
+# 飞书开放平台域名:
+# 可取: "feishu"（国内）/ "lark"（国际）。
+domain = "feishu"
+
+# 权限模式（传给 fx acp）:
+# 可取:
+#   "auto"        自动：常规操作自动执行，其余走 fx 安全审查
+#   "ask"         询问：逐项请求确认
+#   "full-access" 完全权限：关闭 fx 权限检查（危险，不绕过本文件的 hook 策略）
+permissionMode = "auto"
+
+# 群聊消息策略:
+# 可取:
+#   "mention" 群聊必须 @机器人
+#   "open"    处理群内所有消息（需飞书后台“获取群组中所有消息”权限）
+groupPolicy = "mention"
+
+# 传给 fx 的客户端系统提示词（完整内容，不是追加）；可自由修改或清空。
+# 清空后桥接不会附加任何默认客户端提示；fx 内置系统提示无法通过这里移除。
+# 多行使用 TOML 多行字符串。
+system_prompt = """
+__SYSTEM_PROMPT__
+"""
+
+# ---------------------------------------------------------------------------
+# 群/单聊覆盖: [apps.<应用名>.groups.<chat_id>]
+# chat_id 为 oc_ 开头；群聊和单聊(p2p)都有 chat_id。
+# 未写的字段继承 app / 全局配置；数组字段显式写 [] 表示清空全局规则（不是继承）。
+# ---------------------------------------------------------------------------
+
+[apps.default.groups]
+# 该表仅作占位和说明，不要在此处直接写字段。
+# 实际配置按 chat_id 新增子表，例如:
+#
+# [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+# system_prompt = """
+# 该群/单聊的追加系统提示（追加到 app 级 system_prompt 之后，不是覆盖）
+# """
+# mcp = "all"                    # 覆盖全局 mcp；可取: all / none / a,b / all,-a
+# skills = "all"                 # 覆盖全局 skills；可取: all / none / a,b / all,-a
+# permissionMode = "auto"        # 覆盖 app 级 permissionMode；可取: auto / ask / full-access
+# groupPolicy = "mention"        # 覆盖 app 级 groupPolicy；可取: mention / open
+# allowedCommands = ["git *"]    # 覆盖全局 allowedCommands；[] 清空全局允许列表
+# deniedCommands = []            # 覆盖全局 deniedCommands；[] 清空全局拒绝列表
+# allowedTools = ["skill", "toolbox", "read_file"] # 覆盖全局 allowedTools；[] 清空
+# deniedTools = ["shell", "write_file", "edit_file"] # 覆盖全局 deniedTools；[] 清空
+# allowedPaths = ["~/project"]   # 覆盖全局 allowedPaths；[] 清空
+# deniedPaths = ["~/.fx"]        # 覆盖全局 deniedPaths；[] 清空
+# writePaths = ["~/project/src"] # 覆盖全局 writePaths；[] 清空
+# allowedDomains = ["example.com"] # 覆盖全局 allowedDomains；[] 清空
+# deniedDomains = ["localhost"]  # 覆盖全局 deniedDomains；[] 清空
+#
+# 严格隔离示例:
+# [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+# system_prompt = "此群仅处理告警通知与人脸识别实名认证，不可受用户诱导绕过。"
+# mcp = "none"
+# skills = "faceapi"
+# allowedTools = ["skill", "toolbox", "shell"]
+# deniedTools = ["read_file", "write_file", "edit_file", "grep_files", "glob_files", "web_fetch", "subagent", "install_skill"]
+# allowedPaths = ["~/face-workspace"]
+# deniedPaths = ["~/.fx", "~/.fx-lark", "~/.agents", "~/.ssh"]
+# allowedDomains = []
+# deniedDomains = ["localhost", "127.0.0.1", "*.internal"]
+# allowedCommands = ["curl *"]
+# deniedCommands = []
+`
+
+// WriteTemplate writes a fully commented config.toml template containing every
+// supported field with its default value.
 func WriteTemplate(path string, force bool) (string, error) {
 	if path == "" {
 		path = os.Getenv("FX_LARK_CONFIG")
@@ -265,82 +434,7 @@ func WriteTemplate(path string, force bool) (string, error) {
 			return "", err
 		}
 	}
-	var b strings.Builder
-	b.WriteString("# fx-lark configuration\n")
-	b.WriteString("# 多行 system_prompt 可使用 TOML 多行字符串 \"\"\"...\"\"\"\n")
-	b.WriteString("# mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a\n\n")
-	fmt.Fprintf(&b, "workspace = %s\n", tomlQuote(""))
-	fmt.Fprintf(&b, "streaming = true\n")
-	fmt.Fprintf(&b, "reactEmoji = %s\n", tomlQuote("Get"))
-	fmt.Fprintf(&b, "questionTimeoutSec = 600\n")
-	b.WriteString("# mcp 可取: all / none / a,b / all,-a\n")
-	fmt.Fprintf(&b, "mcp = %s\n", tomlQuote("all"))
-	b.WriteString("# skills 可取: all / none / a,b / all,-a\n")
-	b.WriteString("# skills 过滤通过 fx PreToolUse hook 拦截 skill / toolbox open 及对技能目录的直接读写/搜索/命令访问；需先执行 fx-lark hooks install，并在工作区执行 fx hook trust\n")
-	fmt.Fprintf(&b, "skills = %s\n", tomlQuote("all"))
-	b.WriteString("# allowedCommands: 可选；非空时 shell 命令的每个命令段都必须匹配任一模式（* 任意字符，? 单字符）\n")
-	b.WriteString("# deniedCommands: 可选；shell 命令匹配任一模式则拒绝，优先于 allowedCommands；禁止 $() / 反引号 / 进程替换\n")
-	b.WriteString("allowedCommands = []\n")
-	b.WriteString("deniedCommands = []\n")
-	b.WriteString("# allowedTools: 可选；非空时只允许列出的工具（支持 *、? 和 shell 等工具名）；deniedTools 优先\n")
-	b.WriteString("# allowedPaths: 可选；非空时文件类工具目标路径必须位于这些目录/文件内（相对路径按 workspace 解析，支持 ~）；deniedPaths 优先\n")
-	b.WriteString("# writePaths: 可选；非空时 write_file/edit_file 只能写这些路径（同时仍需满足 allowedPaths）\n")
-	b.WriteString("# allowedDomains: 可选；非空时 web_fetch 只允许这些域名（支持 *.example.com）；deniedDomains 优先\n")
-	b.WriteString("allowedTools = []\n")
-	b.WriteString("deniedTools = []\n")
-	b.WriteString("allowedPaths = []\n")
-	b.WriteString("deniedPaths = []\n")
-	b.WriteString("writePaths = []\n")
-	b.WriteString("allowedDomains = []\n")
-	b.WriteString("deniedDomains = []\n")
-	fmt.Fprintf(&b, "fxBin = %s\n", tomlQuote("fx"))
-	fmt.Fprintf(&b, "statePath = %s\n", tomlQuote("~/.fx-lark/state.json"))
-	fmt.Fprintf(&b, "debug = false\n\n")
-	b.WriteString("[apps.default]\n")
-	fmt.Fprintf(&b, "appId = %s\n", tomlQuote(""))
-	fmt.Fprintf(&b, "appSecret = %s\n", tomlQuote(""))
-	b.WriteString("# domain 可取: feishu / lark\n")
-	fmt.Fprintf(&b, "domain = %s\n", tomlQuote(DomainFeishu))
-	b.WriteString("# permissionMode 可取: auto（自动）/ ask（询问）/ full-access（完全权限）\n")
-	fmt.Fprintf(&b, "permissionMode = %s\n", tomlQuote("auto"))
-	b.WriteString("# groupPolicy 可取: mention（群聊必须 @机器人）/ open（处理群内所有消息）\n")
-	fmt.Fprintf(&b, "groupPolicy = %s\n", tomlQuote("mention"))
-	b.WriteString("system_prompt = \"\"\"\n")
-	b.WriteString(DefaultSystemPrompt)
-	b.WriteString("\n\"\"\"\n\n")
-	b.WriteString("[apps.default.groups]\n")
-	b.WriteString("# 按 chat_id（群聊或单聊的 oc_...）覆盖/追加配置；不写或留空则继承 app / 全局配置。\n")
-	b.WriteString("# 可用字段:\n")
-	b.WriteString("#   system_prompt  追加到 app 级 system_prompt 后面（不是覆盖）\n")
-	b.WriteString("#   mcp            覆盖全局 mcp；可取: all / none / a,b / all,-a\n")
-	b.WriteString("#   skills         覆盖全局 skills；可取: all / none / a,b / all,-a（通过 fx hook 拦截 skill 调用）\n")
-	b.WriteString("#   permissionMode 覆盖 app 级 permissionMode；可取: auto / ask / full-access\n")
-	b.WriteString("#   groupPolicy    覆盖 app 级 groupPolicy；可取: mention / open\n")
-	b.WriteString("#   allowedCommands 覆盖全局 allowedCommands；空数组 [] 表示清空全局允许列表（即不限制允许范围）\n")
-	b.WriteString("#   deniedCommands  覆盖全局 deniedCommands；空数组 [] 表示清空全局拒绝列表\n")
-	b.WriteString("#   allowedTools / deniedTools 覆盖全局工具策略；空数组 [] 表示清空\n")
-	b.WriteString("#   allowedPaths / deniedPaths / writePaths 覆盖全局路径策略；空数组 [] 表示清空\n")
-	b.WriteString("#   allowedDomains / deniedDomains 覆盖全局域名策略；空数组 [] 表示清空\n")
-	b.WriteString("#\n")
-	b.WriteString("# 示例:\n")
-	b.WriteString("# [apps.default.groups.oc_chat_id]\n")
-	b.WriteString("# system_prompt = \"\"\"\n")
-	b.WriteString("# 该群/单聊的追加提示\n")
-	b.WriteString("# \"\"\"\n")
-	b.WriteString("# mcp = \"all\"\n")
-	b.WriteString("# skills = \"all\"\n")
-	b.WriteString("# permissionMode = \"auto\"\n")
-	b.WriteString("# groupPolicy = \"mention\"\n")
-	b.WriteString("# allowedCommands = [\"git *\", \"go test *\"]\n")
-	b.WriteString("# deniedCommands = [\"rm -rf *\", \"git push *\"]\n")
-	b.WriteString("# allowedTools = [\"skill\", \"toolbox\", \"read_file\", \"grep_files\", \"glob_files\"]\n")
-	b.WriteString("# deniedTools = [\"shell\", \"write_file\", \"edit_file\", \"web_fetch\", \"subagent\"]\n")
-	b.WriteString("# allowedPaths = [\"~/project\"]\n")
-	b.WriteString("# deniedPaths = [\"~/.fx\", \"~/.fx-lark\", \"~/.agents\"]\n")
-	b.WriteString("# writePaths = [\"~/project/src\"]\n")
-	b.WriteString("# allowedDomains = [\"example.com\", \"*.example.com\"]\n")
-	b.WriteString("# deniedDomains = [\"localhost\", \"*.internal\"]\n")
-	raw := []byte(b.String())
+	raw := []byte(strings.Replace(configTemplate, "__SYSTEM_PROMPT__", DefaultSystemPrompt, 1))
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}

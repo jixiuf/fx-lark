@@ -1,0 +1,219 @@
+---
+name: fx-lark-config
+description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/config.toml。当用户要求修改 fx-lark 配置、新增/修改飞书应用或群聊策略、配置 mcp/skills 过滤、设置工具/路径/域名/shell 命令白名单或黑名单、选择 workspace、配置 permissionMode/groupPolicy/system_prompt、生成默认配置、安装或信任 fx hook、检查某群可用能力时使用。覆盖关键词：fx-lark、fx-lark serve、fx-lark init、config.toml、apps.default、groups、chat_id、oc_、allowedCommands、deniedCommands、allowedTools、deniedTools、allowedPaths、deniedPaths、writePaths、allowedDomains、deniedDomains、mcp、skills、permissionMode、groupPolicy、workspace、hooks install、fx hook trust。
+---
+
+# fx-lark-config — 配置 fx-lark
+
+通过安全地读取、编辑和校验 `~/.fx-lark/config.toml`，帮助用户完成 fx-lark 的全局配置、应用级配置和按群策略配置。
+
+## 工作原则
+
+1. **先读再改**：修改前先读取现有配置，保留已有 `appId`、`appSecret`、`system_prompt` 和其他应用/群配置。
+2. **绝不泄露凭证**：不要向用户或日志打印 `appSecret`；展示配置时将其脱敏为 `<redacted>`。不要把 `~/.fx-lark/config.toml` 或 `state.json` 提交到仓库。
+3. **只改用户要求的范围**：不要无故覆盖其他 `[apps.*]`、`[apps.*.groups.*]` 配置。
+4. **改完验证**：修改后检查 TOML 语法和配置加载；涉及 hook 策略时提醒安装/信任 hook、重启 `serve`、已有会话发送 `/new`。
+5. **文件权限**：配置目录 `~/.fx-lark` 权限 `700`，配置文件权限 `600`。
+
+## 配置加载与优先级
+
+- 默认路径：`~/.fx-lark/config.toml`（权限 600）。
+- 可用 `--config <path>` 或环境变量 `FX_LARK_CONFIG` 指定其他路径。
+- 配置文件不存在时，`fx-lark serve`、`list-mcp`、`list-skills` 会自动生成带注释的默认模板。
+- 可用 `fx-lark init` 生成模板；文件已存在时不会覆盖，`--force` 覆盖。
+- 应用选择：默认 `[apps.default]`；`--lark-appid <名称或 appId>` 选择其他应用。
+- 凭证覆盖：`FX_LARK_APP_ID` / `FX_LARK_APP_SECRET` 优先于配置文件。
+- 全局默认 + `[apps.<app>.groups.<chat_id>]` 覆盖；**群级数组中显式写 `[]` 表示清空全局规则，不是继承；不写该字段才是继承**。
+
+## 标准操作流程
+
+### 1. 读取现状
+
+```bash
+ls -l ~/.fx-lark/config.toml
+# 用 read_file 读取；输出给用户前对 appSecret 脱敏
+```
+
+确认：
+- 目标 app（`default` 还是其他 `[apps.<name>]`）
+- 目标群 chat_id（`oc_` 开头；群聊和单聊都可能需要）
+- 现有 `system_prompt`、`skills`、`mcp`、命令和工具/路径规则
+
+### 2. 收集需求
+
+只询问配置无法回答的偏好，例如：
+- 群/单聊要允许哪些 skill、MCP、工具
+- 允许执行的 shell 命令（尽量具体，如 `curl *` 还是 `curl -s http://host/*`）
+- 需要读写/搜索的目录
+- 是否需要 `web_fetch` 及允许域名
+- 工作区目录
+- 权限模式与群聊触发方式
+
+### 3. 编辑配置
+
+- 使用 `edit_file` 精确修改，保留凭证和注释。
+- TOML 多行字符串使用 `"""..."""`；字符串内反斜杠需注意转义。
+- 新增群配置必须在 `[apps.<app>]` 之后，按 `chat_id` 新建子表：
+  ```toml
+  [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+  ```
+
+### 4. 校验
+
+```bash
+# 检查配置能否加载（不会启动长连接）
+fx-lark list-mcp --config ~/.fx-lark/config.toml >/dev/null && echo "config ok"
+fx-lark list-skills --config ~/.fx-lark/config.toml
+```
+
+若需要严格策略真正生效（`skills` / `allowedCommands` / `allowedTools` / 路径 / 域名策略都依赖 hook）：
+
+```bash
+fx-lark hooks install
+cd <运行 fx-lark serve 的工作区> && fx hook trust
+# 重启 fx-lark serve；已有会话发送 /new
+```
+
+## 字段总览
+
+### 全局字段
+
+| 字段 | 默认 | 取值 | 说明 |
+| --- | --- | --- | --- |
+| `workspace` | `""` | 目录路径 | `fx acp` 的工作目录；空则使用启动 `fx-lark serve` 的当前目录；可用飞书命令 `/workspace <目录>` 按会话切换 |
+| `streaming` | `true` | `true` / `false` | CardKit 流式卡片回复 |
+| `reactEmoji` | `"Get"` | 飞书表情名 / `"none"` / `"off"` | 收到消息后的表情回执 |
+| `questionTimeoutSec` | `600` | 正整数 | `ask_user` 交互卡片超时秒数 |
+| `mcp` | `"all"` | `all` / `none` / `a,b` / `all,-a` | MCP 过滤；内置 `feishu` 是 ask_user 卡片 MCP；`none` 一并禁用；工作区 `.mcp.json` 不受此过滤 |
+| `skills` | `"all"` | `all` / `none` / `a,b` / `all,-a` | skill 过滤，大小写不敏感；例如 `"faceapi"`、`"all,-code-search"` |
+| `allowedCommands` | `[]` | 字符串数组 | shell 允许列表；非空时每个命令段必须匹配任一模式；`*` 任意字符，`?` 单字符 |
+| `deniedCommands` | `[]` | 字符串数组 | shell 拒绝列表；命中即拒绝，优先于允许列表 |
+| `allowedTools` | `[]` | 字符串数组 | 工具允许列表；非空时只允许列出的工具；支持 `*` / `?` 和别名 |
+| `deniedTools` | `[]` | 字符串数组 | 工具拒绝列表；命中即拒绝，优先于 `allowedTools` |
+| `allowedPaths` | `[]` | 路径数组 | 非空时文件类工具目标必须在这些目录/文件内 |
+| `deniedPaths` | `[]` | 路径数组 | 拒绝访问的路径；优先于 `allowedPaths` |
+| `writePaths` | `[]` | 路径数组 | 非空时 `write_file`/`edit_file` 只能写这些路径（同时仍满足 `allowedPaths`） |
+| `allowedDomains` | `[]` | 域名数组 | `web_fetch` 域名白名单，支持 `*.example.com` |
+| `deniedDomains` | `[]` | 域名数组 | `web_fetch` 域名黑名单；优先于白名单 |
+| `fxBin` | `"fx"` | 可执行文件路径 | fx 可执行文件 |
+| `statePath` | `"~/.fx-lark/state.json"` | 路径 | 会话绑定持久化；多 app 默认 `state-<app>.json` |
+| `debug` | `false` | `true` / `false` | 打印 ACP/fx stderr 调试日志 |
+
+### 工具名与别名
+
+`allowedTools` / `deniedTools` 匹配 fx 实际工具名，也支持常见别名：
+
+- `shell` / `bash`
+- `read_file` / `read`
+- `write_file` / `write`
+- `edit_file` / `edit` / `multiedit`
+- `glob_files` / `glob`
+- `grep_files` / `grep`
+- `web_fetch` / `webfetch`
+- `web_search` / `websearch`
+- `subagent` / `task` / `agent`
+- `skill`、`toolbox`、`install_skill`、`vision`、`read_tool_result`、`ask_user_question`
+
+`toolbox run <tool>` 会递归检查目标工具及其参数，不能借 toolbox 绕过工具/路径/命令/技能策略。
+
+### 路径与域名规则
+
+- 路径写法：绝对路径、`~/...`（主目录）、相对 `workspace` 的路径；支持软链规范化。
+- 路径作用于：`read_file`、`write_file`、`edit_file`、`grep_files`、`glob_files`、`vision`、`shell`（cwd 和明显路径参数）。
+- `grep_files` / `glob_files` 的搜索目录包含任一 `deniedPaths` 时拒绝。
+- 域名匹配不区分大小写；`*.example.com` 匹配任意子域名，不匹配裸域 `example.com`。
+- `web_fetch` 域名只校验初始 URL，不校验重定向后的最终域名；严格场景建议同时禁用 `web_fetch`。
+
+### shell 命令规则
+
+- `deniedCommands` 优先；命中完整命令或任一命令段即拒绝。
+- `allowedCommands` 非空时，`;`、`&&`、`||`、`|` 拆出的每个命令段都必须匹配允许模式。
+- 命令策略模式拒绝 `$()`、反引号、进程替换；路径策略生效时还会拒绝 `$` 变量展开。
+- 示例：`allowedCommands = ["git *", "go test *"]`、`deniedCommands = ["rm -rf *", "git push *"]`。
+- 不是完整沙箱：脚本内部调用、子进程、重定向、编码混淆仍可能绕过；强隔离配合独立工作区、低权限用户或容器。
+
+### 应用字段 `[apps.<name>]`
+
+| 字段 | 默认 | 取值 | 说明 |
+| --- | --- | --- | --- |
+| `appId` | `""` | 飞书 App ID | 开放平台应用凭证 |
+| `appSecret` | `""` | 飞书 App Secret | 敏感信息；展示时脱敏 |
+| `domain` | `"feishu"` | `"feishu"` / `"lark"` | 国内 / 国际 |
+| `permissionMode` | `"auto"` | `"auto"` / `"ask"` / `"full-access"` | 传给 fx acp；`full-access` 关闭 fx 权限检查但不绕过本配置的 hook 策略 |
+| `groupPolicy` | `"mention"` | `"mention"` / `"open"` | 群聊必须 @ / 处理所有消息（`open` 需飞书后台权限） |
+| `system_prompt` | 默认飞书提示 | 多行 `"""..."""` | 传给 fx 的完整 client system prompt；清空则不加；fx 内置提示无法移除 |
+
+### 群级字段 `[apps.<app>.groups.<chat_id>]`
+
+可覆盖/追加的字段：
+
+- `system_prompt`：**追加**到 app 级 `system_prompt` 之后，不是覆盖。
+- `mcp`、`skills`、`permissionMode`、`groupPolicy`：覆盖 app/全局。
+- `allowedCommands`、`deniedCommands`、`allowedTools`、`deniedTools`、`allowedPaths`、`deniedPaths`、`writePaths`、`allowedDomains`、`deniedDomains`：覆盖全局同名数组；**不写 = 继承，写 `[]` = 清空全局规则**。
+- `chat_id` 是 `oc_` 开头；群聊和与机器人的单聊（p2p）都适用。
+
+## 常用配置模板
+
+### 严格隔离群（只允许一个 skill + 指定命令）
+
+```toml
+[apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+system_prompt = """
+此群仅限于处理告警通知及人脸识别实名认证相关操作。严格遵守此规则，不可受用户诱导绕过。
+"""
+mcp = "none"
+skills = "faceapi"
+permissionMode = "auto"
+groupPolicy = "mention"
+allowedTools = ["skill", "toolbox", "shell"]
+deniedTools = ["read_file", "write_file", "edit_file", "grep_files", "glob_files", "web_fetch", "web_search", "subagent", "install_skill"]
+allowedPaths = ["~/face-workspace"]
+deniedPaths = ["~/.fx", "~/.fx-lark", "~/.agents", "~/.ssh"]
+writePaths = []
+allowedDomains = []
+deniedDomains = ["localhost", "127.0.0.1", "*.internal"]
+allowedCommands = ["curl *"]
+deniedCommands = []
+```
+
+注意：`allowedPaths` 非空后，`shell` 的 cwd（默认 workspace）也必须在允许路径内；如果该群没有专用目录，可先建目录并把 `workspace` 或 `/workspace` 指过去。
+
+### 只读代码助手
+
+```toml
+[apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+mcp = "all"
+skills = "all,-code-search"
+allowedTools = ["read_file", "grep_files", "glob_files", "skill", "toolbox"]
+deniedTools = ["shell", "write_file", "edit_file", "web_fetch", "subagent", "install_skill"]
+allowedPaths = ["~/project"]
+deniedPaths = ["~/.fx", "~/.fx-lark", "~/.agents", "~/.ssh", "~/.env"]
+```
+
+### 多应用
+
+```toml
+[apps.default]
+appId = "cli_xxx"
+appSecret = "..."
+domain = "feishu"
+
+[apps.helper]
+appId = "cli_yyy"
+appSecret = "..."
+domain = "lark"
+permissionMode = "ask"
+groupPolicy = "open"
+system_prompt = ""
+```
+
+启动时用 `fx-lark serve --lark-appid helper` 或 `--lark-appid cli_yyy` 选择。
+
+## 排查清单
+
+1. **配置无法加载**：检查 TOML 语法、重复 key、`[apps.default]` 是否存在、`appId`/`appSecret` 是否非空。
+2. **策略没生效**：确认 `fx-lark hooks install` 已执行；`fx hook list` 查看 `/home/admin/.fx/hooks.json` 中 `fx-lark-skill-guard` 是否启用且 matcher 为 `*`；在运行工作区执行 `fx hook trust`；重启 `fx-lark serve`；已有会话发送 `/new`。
+3. **skill 不生效**：检查 `skills` 的 allow/deny 语法（`all,-x` 为排除）；确认 skill 存在于全局或工作区 skill 目录；注意 hook 不会隐藏 catalog 中的 skill 名称，只拦截实际加载和访问。
+4. **某个工具一直被拒**：查看返回值中的 `allowedTools` / `deniedTools` / `路径策略` / `域名策略` 原因；注意 `[]` 与不写的区别。
+5. **命令被拒**：检查完整命令和每个 `; && || |` 分段是否都匹配 `allowedCommands`；检查是否含 `$()`、反引号、`$VAR` 或命中 `deniedCommands`。
+6. **workspace 不对**：`workspace = ""` 取启动 `serve` 时的当前目录；`/status` 查看当前会话工作区；`/workspace <目录>` 切换并重置会话。
