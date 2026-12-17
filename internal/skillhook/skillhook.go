@@ -24,6 +24,13 @@ const EnvFilter = "FX_LARK_SKILLS_FILTER"
 const (
 	EnvAllowedCommands = "FX_LARK_ALLOWED_COMMANDS"
 	EnvDeniedCommands  = "FX_LARK_DENIED_COMMANDS"
+	EnvAllowedTools    = "FX_LARK_ALLOWED_TOOLS"
+	EnvDeniedTools     = "FX_LARK_DENIED_TOOLS"
+	EnvAllowedPaths    = "FX_LARK_ALLOWED_PATHS"
+	EnvDeniedPaths     = "FX_LARK_DENIED_PATHS"
+	EnvWritePaths      = "FX_LARK_WRITE_PATHS"
+	EnvAllowedDomains  = "FX_LARK_ALLOWED_DOMAINS"
+	EnvDeniedDomains   = "FX_LARK_DENIED_DOMAINS"
 )
 
 type hookInput struct {
@@ -35,29 +42,45 @@ type hookInput struct {
 }
 
 type toolInput struct {
-	Name     string `json:"name"`
-	Location string `json:"location"`
-	Resource string `json:"resource"`
-	Open     string `json:"open"`
-	Kind     string `json:"kind"`
-	Path     string `json:"path"`
-	Pattern  string `json:"pattern"`
-	Command  string `json:"command"`
-	Cwd      string `json:"cwd"`
+	Name      string          `json:"name"`
+	Location  string          `json:"location"`
+	Resource  string          `json:"resource"`
+	Open      string          `json:"open"`
+	Kind      string          `json:"kind"`
+	Run       string          `json:"run"`
+	Arguments json.RawMessage `json:"arguments"`
+	Path      string          `json:"path"`
+	Paths     []string        `json:"paths"`
+	Pattern   string          `json:"pattern"`
+	Command   string          `json:"command"`
+	Cwd       string          `json:"cwd"`
+	URL       string          `json:"url"`
 }
 
 // Decide returns whether a PreToolUse call is allowed by the skills filter on
 // the hook input JSON. It returns the denial reason when the call is blocked.
 func Decide(filterSpec string, inputJSON []byte) (bool, string, error) {
-	return DecideWithCommandPolicy(filterSpec, "", "", inputJSON)
+	return DecideWithPolicy(filterSpec, PolicyEnv{}, inputJSON)
 }
 
 // DecideWithCommandPolicy applies both the skills filter and the optional
 // per-chat shell command policy (JSON string arrays of wildcard patterns).
 func DecideWithCommandPolicy(filterSpec, allowedJSON, deniedJSON string, inputJSON []byte) (bool, string, error) {
+	return DecideWithPolicy(filterSpec, PolicyEnv{
+		AllowedCommands: allowedJSON,
+		DeniedCommands:  deniedJSON,
+	}, inputJSON)
+}
+
+// DecideWithPolicy applies the skills filter and the per-chat tool, path,
+// domain and shell command policies to one PreToolUse hook input.
+func DecideWithPolicy(filterSpec string, env PolicyEnv, inputJSON []byte) (bool, string, error) {
 	filter := caps.Parse(filterSpec)
-	allowed, denied, policyErr := parseCommandPolicy(allowedJSON, deniedJSON)
-	if filter.IsAll() && len(allowed) == 0 && len(denied) == 0 && policyErr == nil {
+	policy, policyErr := parsePolicy(env)
+	if policyErr != nil {
+		return false, "策略配置无效", policyErr
+	}
+	if filter.IsAll() && !policy.active() {
 		return true, "", nil
 	}
 	var in hookInput
@@ -65,36 +88,59 @@ func DecideWithCommandPolicy(filterSpec, allowedJSON, deniedJSON string, inputJS
 		return false, "无法解析 skill hook 输入", err
 	}
 	tool := strings.ToLower(strings.TrimSpace(in.ToolName))
-	if tool == "shell" {
-		if policyErr != nil {
-			return false, "命令策略配置无效", policyErr
+	workspace := strings.TrimSpace(in.ProjectDir)
+	if workspace == "" {
+		workspace = strings.TrimSpace(in.Cwd)
+	}
+	var args toolInput
+	if len(in.ToolInput) > 0 {
+		if err := json.Unmarshal(in.ToolInput, &args); err != nil {
+			return false, "无法解析工具参数", err
 		}
-		var args toolInput
-		if len(in.ToolInput) > 0 {
-			if err := json.Unmarshal(in.ToolInput, &args); err != nil {
-				return false, "无法解析 shell 参数", err
+	}
+
+	if ok, reason := checkCallPolicy(policy, tool, args, workspace); !ok {
+		return false, reason, nil
+	}
+	if tool == "toolbox" {
+		if run := strings.ToLower(strings.TrimSpace(args.Run)); run != "" {
+			if ok, reason := checkToolPolicy(policy, run); !ok {
+				return false, reason, nil
+			}
+			var nested toolInput
+			if len(args.Arguments) > 0 && strings.TrimSpace(string(args.Arguments)) != "null" {
+				if err := json.Unmarshal(args.Arguments, &nested); err != nil {
+					return false, "无法解析 toolbox 参数", err
+				}
+			}
+			if ok, reason := checkCallPolicy(policy, run, nested, workspace); !ok {
+				return false, reason, nil
+			}
+			if run == "shell" {
+				if ok, reason := checkShellCommand(nested.Command, policy.allowedCommands, policy.deniedCommands); !ok {
+					return false, reason, nil
+				}
+			}
+			if run == "skill" {
+				candidates := skillCandidates(nested.Name, nested.Location)
+				if len(candidates) > 0 && !filter.AllowsAny(candidates...) {
+					return false, denyReason(filter, candidates...), nil
+				}
 			}
 		}
-		if ok, reason := checkShellCommand(args.Command, allowed, denied); !ok {
+	}
+	if tool == "shell" {
+		if ok, reason := checkShellCommand(args.Command, policy.allowedCommands, policy.deniedCommands); !ok {
 			return false, reason, nil
 		}
 	}
 	if filter.IsAll() {
 		return true, "", nil
 	}
-	workspace := strings.TrimSpace(in.ProjectDir)
-	if workspace == "" {
-		workspace = strings.TrimSpace(in.Cwd)
-	}
+
 	home := config.HomeDir()
 	deniedSkillList := deniedSkills(filter, home, workspace)
 
-	var args toolInput
-	if len(in.ToolInput) > 0 {
-		if err := json.Unmarshal(in.ToolInput, &args); err != nil {
-			return false, "无法解析 skill 参数", err
-		}
-	}
 	switch tool {
 	case "skill":
 		candidates := skillCandidates(args.Name, args.Location)
@@ -155,36 +201,6 @@ func DecideWithCommandPolicy(filterSpec, allowedJSON, deniedJSON string, inputJS
 		}
 	}
 	return true, "", nil
-}
-
-func parseCommandPolicy(allowedJSON, deniedJSON string) ([]string, []string, error) {
-	parse := func(raw string) ([]string, error) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			return nil, nil
-		}
-		var patterns []string
-		if err := json.Unmarshal([]byte(raw), &patterns); err != nil {
-			return nil, err
-		}
-		out := make([]string, 0, len(patterns))
-		for _, pattern := range patterns {
-			pattern = strings.TrimSpace(pattern)
-			if pattern != "" {
-				out = append(out, pattern)
-			}
-		}
-		return out, nil
-	}
-	allowed, err := parse(allowedJSON)
-	if err != nil {
-		return nil, nil, err
-	}
-	denied, err := parse(deniedJSON)
-	if err != nil {
-		return nil, nil, err
-	}
-	return allowed, denied, nil
 }
 
 func checkShellCommand(command string, allowed, denied []string) (bool, string) {
@@ -608,7 +624,18 @@ func Run(r io.Reader, w io.Writer, getenv func(string) string) int {
 		writeDeny(w, "读取 skill hook 输入失败")
 		return 0
 	}
-	allowed, reason, err := DecideWithCommandPolicy(filterSpec, getenv(EnvAllowedCommands), getenv(EnvDeniedCommands), input)
+	env := PolicyEnv{
+		AllowedCommands: getenv(EnvAllowedCommands),
+		DeniedCommands:  getenv(EnvDeniedCommands),
+		AllowedTools:    getenv(EnvAllowedTools),
+		DeniedTools:     getenv(EnvDeniedTools),
+		AllowedPaths:    getenv(EnvAllowedPaths),
+		DeniedPaths:     getenv(EnvDeniedPaths),
+		WritePaths:      getenv(EnvWritePaths),
+		AllowedDomains:  getenv(EnvAllowedDomains),
+		DeniedDomains:   getenv(EnvDeniedDomains),
+	}
+	allowed, reason, err := DecideWithPolicy(filterSpec, env, input)
 	if err != nil {
 		writeDeny(w, reason)
 		return 0

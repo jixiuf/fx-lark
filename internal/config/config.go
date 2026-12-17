@@ -24,6 +24,13 @@ type GroupConfig struct {
 	GroupPolicy     string   `toml:"groupPolicy,omitempty"`
 	AllowedCommands []string `toml:"allowedCommands,omitempty"`
 	DeniedCommands  []string `toml:"deniedCommands,omitempty"`
+	AllowedTools    []string `toml:"allowedTools,omitempty"`
+	DeniedTools     []string `toml:"deniedTools,omitempty"`
+	AllowedPaths    []string `toml:"allowedPaths,omitempty"`
+	DeniedPaths     []string `toml:"deniedPaths,omitempty"`
+	WritePaths      []string `toml:"writePaths,omitempty"`
+	AllowedDomains  []string `toml:"allowedDomains,omitempty"`
+	DeniedDomains   []string `toml:"deniedDomains,omitempty"`
 }
 
 // AppConfig is one Feishu/Lark application entry under "apps" in config.toml.
@@ -53,6 +60,13 @@ type Config struct {
 	Skills             string               `toml:"skills,omitempty"`
 	AllowedCommands    []string             `toml:"allowedCommands,omitempty"`
 	DeniedCommands     []string             `toml:"deniedCommands,omitempty"`
+	AllowedTools       []string             `toml:"allowedTools,omitempty"`
+	DeniedTools        []string             `toml:"deniedTools,omitempty"`
+	AllowedPaths       []string             `toml:"allowedPaths,omitempty"`
+	DeniedPaths        []string             `toml:"deniedPaths,omitempty"`
+	WritePaths         []string             `toml:"writePaths,omitempty"`
+	AllowedDomains     []string             `toml:"allowedDomains,omitempty"`
+	DeniedDomains      []string             `toml:"deniedDomains,omitempty"`
 	FXBin              string               `toml:"fxBin"`
 	StatePath          string               `toml:"statePath"`
 	Debug              bool                 `toml:"debug,omitempty"`
@@ -161,6 +175,55 @@ func (c *Config) DeniedCommandsForChat(chatID string) []string {
 	return c.DeniedCommands
 }
 
+func (c *Config) AllowedToolsForChat(chatID string) []string {
+	if group := c.GroupConfigForChat(chatID); group.AllowedTools != nil {
+		return group.AllowedTools
+	}
+	return c.AllowedTools
+}
+
+func (c *Config) DeniedToolsForChat(chatID string) []string {
+	if group := c.GroupConfigForChat(chatID); group.DeniedTools != nil {
+		return group.DeniedTools
+	}
+	return c.DeniedTools
+}
+
+func (c *Config) AllowedPathsForChat(chatID string) []string {
+	if group := c.GroupConfigForChat(chatID); group.AllowedPaths != nil {
+		return group.AllowedPaths
+	}
+	return c.AllowedPaths
+}
+
+func (c *Config) DeniedPathsForChat(chatID string) []string {
+	if group := c.GroupConfigForChat(chatID); group.DeniedPaths != nil {
+		return group.DeniedPaths
+	}
+	return c.DeniedPaths
+}
+
+func (c *Config) WritePathsForChat(chatID string) []string {
+	if group := c.GroupConfigForChat(chatID); group.WritePaths != nil {
+		return group.WritePaths
+	}
+	return c.WritePaths
+}
+
+func (c *Config) AllowedDomainsForChat(chatID string) []string {
+	if group := c.GroupConfigForChat(chatID); group.AllowedDomains != nil {
+		return group.AllowedDomains
+	}
+	return c.AllowedDomains
+}
+
+func (c *Config) DeniedDomainsForChat(chatID string) []string {
+	if group := c.GroupConfigForChat(chatID); group.DeniedDomains != nil {
+		return group.DeniedDomains
+	}
+	return c.DeniedDomains
+}
+
 const (
 	DomainFeishu = "feishu"
 	DomainLark   = "lark"
@@ -219,6 +282,17 @@ func WriteTemplate(path string, force bool) (string, error) {
 	b.WriteString("# deniedCommands: 可选；shell 命令匹配任一模式则拒绝，优先于 allowedCommands；禁止 $() / 反引号 / 进程替换\n")
 	b.WriteString("allowedCommands = []\n")
 	b.WriteString("deniedCommands = []\n")
+	b.WriteString("# allowedTools: 可选；非空时只允许列出的工具（支持 *、? 和 shell 等工具名）；deniedTools 优先\n")
+	b.WriteString("# allowedPaths: 可选；非空时文件类工具目标路径必须位于这些目录/文件内（相对路径按 workspace 解析，支持 ~）；deniedPaths 优先\n")
+	b.WriteString("# writePaths: 可选；非空时 write_file/edit_file 只能写这些路径（同时仍需满足 allowedPaths）\n")
+	b.WriteString("# allowedDomains: 可选；非空时 web_fetch 只允许这些域名（支持 *.example.com）；deniedDomains 优先\n")
+	b.WriteString("allowedTools = []\n")
+	b.WriteString("deniedTools = []\n")
+	b.WriteString("allowedPaths = []\n")
+	b.WriteString("deniedPaths = []\n")
+	b.WriteString("writePaths = []\n")
+	b.WriteString("allowedDomains = []\n")
+	b.WriteString("deniedDomains = []\n")
 	fmt.Fprintf(&b, "fxBin = %s\n", tomlQuote("fx"))
 	fmt.Fprintf(&b, "statePath = %s\n", tomlQuote("~/.fx-lark/state.json"))
 	fmt.Fprintf(&b, "debug = false\n\n")
@@ -244,6 +318,9 @@ func WriteTemplate(path string, force bool) (string, error) {
 	b.WriteString("#   groupPolicy    覆盖 app 级 groupPolicy；可取: mention / open\n")
 	b.WriteString("#   allowedCommands 覆盖全局 allowedCommands；空数组 [] 表示清空全局允许列表（即不限制允许范围）\n")
 	b.WriteString("#   deniedCommands  覆盖全局 deniedCommands；空数组 [] 表示清空全局拒绝列表\n")
+	b.WriteString("#   allowedTools / deniedTools 覆盖全局工具策略；空数组 [] 表示清空\n")
+	b.WriteString("#   allowedPaths / deniedPaths / writePaths 覆盖全局路径策略；空数组 [] 表示清空\n")
+	b.WriteString("#   allowedDomains / deniedDomains 覆盖全局域名策略；空数组 [] 表示清空\n")
 	b.WriteString("#\n")
 	b.WriteString("# 示例:\n")
 	b.WriteString("# [apps.default.groups.oc_chat_id]\n")
@@ -256,6 +333,13 @@ func WriteTemplate(path string, force bool) (string, error) {
 	b.WriteString("# groupPolicy = \"mention\"\n")
 	b.WriteString("# allowedCommands = [\"git *\", \"go test *\"]\n")
 	b.WriteString("# deniedCommands = [\"rm -rf *\", \"git push *\"]\n")
+	b.WriteString("# allowedTools = [\"skill\", \"toolbox\", \"read_file\", \"grep_files\", \"glob_files\"]\n")
+	b.WriteString("# deniedTools = [\"shell\", \"write_file\", \"edit_file\", \"web_fetch\", \"subagent\"]\n")
+	b.WriteString("# allowedPaths = [\"~/project\"]\n")
+	b.WriteString("# deniedPaths = [\"~/.fx\", \"~/.fx-lark\", \"~/.agents\"]\n")
+	b.WriteString("# writePaths = [\"~/project/src\"]\n")
+	b.WriteString("# allowedDomains = [\"example.com\", \"*.example.com\"]\n")
+	b.WriteString("# deniedDomains = [\"localhost\", \"*.internal\"]\n")
 	raw := []byte(b.String())
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
@@ -324,23 +408,11 @@ func Load(path, selector string) (*Config, error) {
 	cfg.AppSystemPrompt = app.SystemPrompt
 	cfg.GroupOverrides = make(map[string]GroupConfig, len(app.Groups))
 	for chatID, group := range app.Groups {
-		groupAllowed, err := normalizeCommandPatterns("allowedCommands", group.AllowedCommands)
+		normalized, err := normalizeGroupPolicy(group)
 		if err != nil {
 			return nil, fmt.Errorf("groups[%s]: %w", chatID, err)
 		}
-		groupDenied, err := normalizeCommandPatterns("deniedCommands", group.DeniedCommands)
-		if err != nil {
-			return nil, fmt.Errorf("groups[%s]: %w", chatID, err)
-		}
-		cfg.GroupOverrides[chatID] = GroupConfig{
-			SystemPrompt:    group.SystemPrompt,
-			MCP:             strings.TrimSpace(group.MCP),
-			Skills:          strings.TrimSpace(group.Skills),
-			PermissionMode:  strings.TrimSpace(group.PermissionMode),
-			GroupPolicy:     strings.TrimSpace(group.GroupPolicy),
-			AllowedCommands: groupAllowed,
-			DeniedCommands:  groupDenied,
-		}
+		cfg.GroupOverrides[chatID] = normalized
 		if mode := strings.TrimSpace(group.PermissionMode); mode != "" {
 			switch mode {
 			case "auto", "ask", "full-access":
@@ -362,6 +434,27 @@ func Load(path, selector string) (*Config, error) {
 		return nil, errPattern
 	}
 	if cfg.DeniedCommands, errPattern = normalizeCommandPatterns("deniedCommands", cfg.DeniedCommands); errPattern != nil {
+		return nil, errPattern
+	}
+	if cfg.AllowedTools, errPattern = normalizeList("allowedTools", cfg.AllowedTools); errPattern != nil {
+		return nil, errPattern
+	}
+	if cfg.DeniedTools, errPattern = normalizeList("deniedTools", cfg.DeniedTools); errPattern != nil {
+		return nil, errPattern
+	}
+	if cfg.AllowedPaths, errPattern = normalizeList("allowedPaths", cfg.AllowedPaths); errPattern != nil {
+		return nil, errPattern
+	}
+	if cfg.DeniedPaths, errPattern = normalizeList("deniedPaths", cfg.DeniedPaths); errPattern != nil {
+		return nil, errPattern
+	}
+	if cfg.WritePaths, errPattern = normalizeList("writePaths", cfg.WritePaths); errPattern != nil {
+		return nil, errPattern
+	}
+	if cfg.AllowedDomains, errPattern = normalizeList("allowedDomains", cfg.AllowedDomains); errPattern != nil {
+		return nil, errPattern
+	}
+	if cfg.DeniedDomains, errPattern = normalizeList("deniedDomains", cfg.DeniedDomains); errPattern != nil {
 		return nil, errPattern
 	}
 
@@ -453,6 +546,76 @@ func normalizeCommandPatterns(field string, patterns []string) ([]string, error)
 		out = append(out, pattern)
 	}
 	return out, nil
+}
+
+func normalizeList(field string, values []string) ([]string, error) {
+	if values == nil {
+		return nil, nil
+	}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return nil, fmt.Errorf("invalid %s: empty value", field)
+		}
+		out = append(out, value)
+	}
+	return out, nil
+}
+
+func normalizeGroupPolicy(group GroupConfig) (GroupConfig, error) {
+	allowedCommands, err := normalizeCommandPatterns("allowedCommands", group.AllowedCommands)
+	if err != nil {
+		return GroupConfig{}, err
+	}
+	deniedCommands, err := normalizeCommandPatterns("deniedCommands", group.DeniedCommands)
+	if err != nil {
+		return GroupConfig{}, err
+	}
+	allowedTools, err := normalizeList("allowedTools", group.AllowedTools)
+	if err != nil {
+		return GroupConfig{}, err
+	}
+	deniedTools, err := normalizeList("deniedTools", group.DeniedTools)
+	if err != nil {
+		return GroupConfig{}, err
+	}
+	allowedPaths, err := normalizeList("allowedPaths", group.AllowedPaths)
+	if err != nil {
+		return GroupConfig{}, err
+	}
+	deniedPaths, err := normalizeList("deniedPaths", group.DeniedPaths)
+	if err != nil {
+		return GroupConfig{}, err
+	}
+	writePaths, err := normalizeList("writePaths", group.WritePaths)
+	if err != nil {
+		return GroupConfig{}, err
+	}
+	allowedDomains, err := normalizeList("allowedDomains", group.AllowedDomains)
+	if err != nil {
+		return GroupConfig{}, err
+	}
+	deniedDomains, err := normalizeList("deniedDomains", group.DeniedDomains)
+	if err != nil {
+		return GroupConfig{}, err
+	}
+	return GroupConfig{
+		SystemPrompt:    group.SystemPrompt,
+		MCP:             strings.TrimSpace(group.MCP),
+		Skills:          strings.TrimSpace(group.Skills),
+		PermissionMode:  strings.TrimSpace(group.PermissionMode),
+		GroupPolicy:     strings.TrimSpace(group.GroupPolicy),
+		AllowedCommands: allowedCommands,
+		DeniedCommands:  deniedCommands,
+		AllowedTools:    allowedTools,
+		DeniedTools:     deniedTools,
+		AllowedPaths:    allowedPaths,
+		DeniedPaths:     deniedPaths,
+		WritePaths:      writePaths,
+		AllowedDomains:  allowedDomains,
+		DeniedDomains:   deniedDomains,
+	}, nil
 }
 
 func applyEnv(cfg *Config) {

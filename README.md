@@ -150,6 +150,13 @@ system_prompt = ""
 | `skills` | `all` | 可用 skills 过滤：`all` / `none` / `a,b` / `all,-a`（通过 fx `PreToolUse` hook 拦截，见下文“能力过滤”） |
 | `allowedCommands` | `[]` | 可选 shell 命令允许列表；非空时 `shell` 命令必须匹配其中任一模式；模式支持 `*` / `?` |
 | `deniedCommands` | `[]` | 可选 shell 命令拒绝列表；命中任一模式即拒绝，优先于 `allowedCommands` |
+| `allowedTools` | `[]` | 可选工具允许列表；非空时只允许列出的工具，支持 `*` / `?` 及 `bash`/`read`/`grep`/`glob`/`webfetch` 等别名 |
+| `deniedTools` | `[]` | 可选工具拒绝列表；命中即拒绝，优先于 `allowedTools` |
+| `allowedPaths` | `[]` | 可选路径允许列表；非空时文件类工具目标必须位于这些目录/文件内（相对路径按 workspace，支持 `~` 和软链规范化） |
+| `deniedPaths` | `[]` | 可选路径拒绝列表；命中即拒绝，优先于 `allowedPaths` |
+| `writePaths` | `[]` | 可选写路径允许列表；非空时 `write_file` / `edit_file` 只能写这些路径（仍需满足 `allowedPaths`） |
+| `allowedDomains` | `[]` | 可选 `web_fetch` 域名允许列表，支持 `*.example.com` |
+| `deniedDomains` | `[]` | 可选 `web_fetch` 域名拒绝列表；命中即拒绝，优先于 `allowedDomains` |
 | `fxBin` | `fx` | fx 可执行文件路径 |
 | `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
@@ -157,7 +164,7 @@ system_prompt = ""
 | `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto`（自动）/ `ask`（询问）/ `full-access`（完全权限） |
 | `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人：`mention`（必须 @）/ `open`（处理群里所有消息，需后台开通“获取群组中所有消息”权限） |
 | `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示。多行内容使用 TOML `"""..."""` |
-| `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 覆盖/追加配置。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头）**。支持字段：`system_prompt`（追加）、`mcp`、`skills`、`permissionMode`、`groupPolicy`、`allowedCommands`、`deniedCommands`；未写或留空的字段继承 app / 全局配置 |
+| `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 覆盖/追加配置。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头）**。支持字段：`system_prompt`（追加）、`mcp`、`skills`、`permissionMode`、`groupPolicy`、`allowedCommands`、`deniedCommands`、`allowedTools`、`deniedTools`、`allowedPaths`、`deniedPaths`、`writePaths`、`allowedDomains`、`deniedDomains`；未写或留空的字段继承 app / 全局配置 |
 
 群级 `groups.<chat_id>` 可用字段汇总：
 
@@ -170,6 +177,9 @@ system_prompt = ""
 | `groupPolicy` | `mention` / `open` | 覆盖 app 级 `groupPolicy`；留空继承 |
 | `allowedCommands` | 字符串数组 / `[]` | 覆盖全局 `allowedCommands`；未写继承全局，显式 `[]` 清空全局允许列表 |
 | `deniedCommands` | 字符串数组 / `[]` | 覆盖全局 `deniedCommands`；未写继承全局，显式 `[]` 清空全局拒绝列表 |
+| `allowedTools` / `deniedTools` | 字符串数组 / `[]` | 覆盖全局工具策略；未写继承全局，显式 `[]` 清空 |
+| `allowedPaths` / `deniedPaths` / `writePaths` | 字符串数组 / `[]` | 覆盖全局路径策略；未写继承全局，显式 `[]` 清空 |
+| `allowedDomains` / `deniedDomains` | 字符串数组 / `[]` | 覆盖全局 `web_fetch` 域名策略；未写继承全局，显式 `[]` 清空 |
 
 关于“两层”系统提示词：
 
@@ -255,7 +265,7 @@ fx 目前没有 ACP 级 skills 过滤参数，桥接改为使用 fx 的 `PreTool
 工作方式：
 
 - 桥接为每个 `fx acp` 会话设置环境变量 `FX_LARK_SKILLS_FILTER=<生效的过滤值>`（`all` 时不设置）
-- hook 命令 `fx-lark hook-skill-guard` 在 `PreToolUse` 阶段匹配 `skill|Skill|toolbox|read_file|grep_files|glob_files|shell|write_file|edit_file`
+- hook 命令 `fx-lark hook-skill-guard` 在 `PreToolUse` 阶段使用 matcher `*` 覆盖所有工具，执行技能、工具、路径、域名和 shell 策略
   - `skill` 工具：检查 `tool_input.name` 和 `tool_input.location` 中的目录名（按 frontmatter `name` 或目录名匹配）
   - `toolbox` 工具：当 `{"open":"<skill>"}` 打开的是 skill（包括 `kind = "skill"`、`skill:` location 或本地已发现 skill）时，同样按过滤规则拦截
   - `toolbox search/run` 以及打开 MCP server/普通 tool 不会因为 skill 过滤被阻断
@@ -294,6 +304,33 @@ deniedCommands = ["curl *"]                     # 覆盖全局；[] 清空全局
 - 策略通过现有 `fx-lark-skill-guard` hook 执行，需要已安装并信任 hook（`fx-lark hooks install` + `fx hook trust`），修改后需重启 `fx-lark serve` 并对已有会话 `/new`
 - 这不是完整沙箱：不匹配列表的绕过方式（如变量展开、脚本内部调用、子进程）无法绝对阻断；需要强隔离时应使用操作系统沙箱/容器
 - fx 原生的 `permission` 规则位于 `~/.fx/settings.json`（`"permission": {"bash": {"rm -rf *": "deny"}}`）或工作区 `.fx/settings.json`，作用于全局/工作区，不能按飞书群区分
+
+### 工具 / 路径 / 域名策略（按群严格隔离）
+
+fx-lark 在同一个 `PreToolUse` hook 中统一执行以下策略，可按全局或群覆盖：
+
+```toml
+[apps.default.groups.oc_strict]
+skills = "faceapi"
+mcp = "none"
+allowedTools = ["skill", "toolbox", "read_file", "grep_files", "glob_files"]
+deniedTools = ["shell", "write_file", "edit_file", "web_fetch", "subagent", "install_skill"]
+allowedPaths = ["~/face-workspace"]
+deniedPaths = ["~/.fx", "~/.fx-lark", "~/.agents", "~/.ssh"]
+writePaths = []
+allowedDomains = []
+deniedDomains = ["localhost", "127.0.0.1", "*.internal"]
+allowedCommands = ["curl *"]
+```
+
+规则：
+
+- 工具策略：`deniedTools` 优先；`allowedTools` 非空时，未列出的工具全部拒绝；支持 `*` / `?` 和常见别名（`bash` = `shell`、`read` = `read_file`、`edit` = `edit_file`、`grep`、`glob`、`webfetch`）。
+- 路径策略：作用于 `read_file`、`write_file`、`edit_file`、`grep_files`、`glob_files`、`vision` 和 `shell`（cwd + 命令中的明显路径）；路径会做 `~` 展开、相对 workspace 解析和软链规范化。`grep_files` / `glob_files` 搜索目录包含任一 `deniedPaths` 时也会拒绝，防止从父目录间接搜索到被禁路径。
+- 域名策略：作用于 `web_fetch`，只校验初始 URL 的 host；`*.example.com` 匹配任意子域名，不匹配裸域 `example.com`。
+- `toolbox` 本身也受工具策略控制；`toolbox run <tool>` 会继续用同一套策略检查被调用的目标工具及其 `arguments`，不能通过 toolbox 绕过。
+- 所有策略依赖已安装并信任 hook（`fx-lark hooks install` + `fx hook trust`）；修改后需重启 `fx-lark serve` 并对已有会话执行 `/new`。
+- 这仍是策略门而非 OS 沙箱：shell 命令解析是尽力而为，重定向、脚本内部调用、子进程、网络重定向和已进入上下文的旧内容无法完全隔离；强隔离请配合独立工作区、低权限用户、容器/沙箱和 fx 原生 `permission` 规则。
 
 ## 交互式提问（点击/多选）
 

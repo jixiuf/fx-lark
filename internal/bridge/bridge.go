@@ -62,6 +62,27 @@ type capabilityPlan struct {
 	profileMCP      caps.ProfileMCP
 	allowedCommands []string
 	deniedCommands  []string
+	allowedTools    []string
+	deniedTools     []string
+	allowedPaths    []string
+	deniedPaths     []string
+	writePaths      []string
+	allowedDomains  []string
+	deniedDomains   []string
+}
+
+func (p capabilityPlan) policy() skillhook.Policy {
+	return skillhook.Policy{
+		AllowedCommands: p.allowedCommands,
+		DeniedCommands:  p.deniedCommands,
+		AllowedTools:    p.allowedTools,
+		DeniedTools:     p.deniedTools,
+		AllowedPaths:    p.allowedPaths,
+		DeniedPaths:     p.deniedPaths,
+		WritePaths:      p.writePaths,
+		AllowedDomains:  p.allowedDomains,
+		DeniedDomains:   p.deniedDomains,
+	}
 }
 
 type promptAttachments struct {
@@ -141,12 +162,19 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 
 	b.chatPlans = make(map[string]capabilityPlan)
 	home := config.HomeDir()
-	buildPlan := func(mcpSpec, skillsSpec string, allowedCommands, deniedCommands []string) (capabilityPlan, error) {
+	buildPlan := func(mcpSpec, skillsSpec string, allowedCommands, deniedCommands, allowedTools, deniedTools, allowedPaths, deniedPaths, writePaths, allowedDomains, deniedDomains []string) (capabilityPlan, error) {
 		p := capabilityPlan{
 			mcpFilter:       caps.Parse(mcpSpec),
 			skillsFilter:    caps.Parse(skillsSpec),
 			allowedCommands: allowedCommands,
 			deniedCommands:  deniedCommands,
+			allowedTools:    allowedTools,
+			deniedTools:     deniedTools,
+			allowedPaths:    allowedPaths,
+			deniedPaths:     deniedPaths,
+			writePaths:      writePaths,
+			allowedDomains:  allowedDomains,
+			deniedDomains:   deniedDomains,
 		}
 		if p.mcpFilter.IsAll() {
 			p.profileMCP = caps.ProfileMCP{UseProfileAll: true}
@@ -160,14 +188,26 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 		return p, nil
 	}
 
-	defaultPlan, err := buildPlan(cfg.MCP, cfg.Skills, cfg.AllowedCommands, cfg.DeniedCommands)
+	defaultPlan, err := buildPlan(
+		cfg.MCP, cfg.Skills,
+		cfg.AllowedCommands, cfg.DeniedCommands,
+		cfg.AllowedTools, cfg.DeniedTools,
+		cfg.AllowedPaths, cfg.DeniedPaths, cfg.WritePaths,
+		cfg.AllowedDomains, cfg.DeniedDomains,
+	)
 	if err != nil {
 		b.initErr = err
 		return b
 	}
 	b.defaultPlan = defaultPlan
 	for chatID := range cfg.GroupOverrides {
-		plan, err := buildPlan(cfg.MCPForChat(chatID), cfg.SkillsForChat(chatID), cfg.AllowedCommandsForChat(chatID), cfg.DeniedCommandsForChat(chatID))
+		plan, err := buildPlan(
+			cfg.MCPForChat(chatID), cfg.SkillsForChat(chatID),
+			cfg.AllowedCommandsForChat(chatID), cfg.DeniedCommandsForChat(chatID),
+			cfg.AllowedToolsForChat(chatID), cfg.DeniedToolsForChat(chatID),
+			cfg.AllowedPathsForChat(chatID), cfg.DeniedPathsForChat(chatID), cfg.WritePathsForChat(chatID),
+			cfg.AllowedDomainsForChat(chatID), cfg.DeniedDomainsForChat(chatID),
+		)
 		if err != nil {
 			b.initErr = fmt.Errorf("chat %s: %w", chatID, err)
 			return b
@@ -200,9 +240,11 @@ func (b *Bridge) logCapabilities() {
 	logPlan := func(scope string, plan capabilityPlan) {
 		feishuMCP := plan.mcpFilter.Allows("feishu")
 		profileCount := len(plan.profileMCP.Servers)
-		b.logger.Printf("capabilities[%s]: mcp=%s (feishu=%v profileAll=%v profileSelected=%d) skills=%s (hook enforced) allowedCommands=%v deniedCommands=%v",
+		b.logger.Printf("capabilities[%s]: mcp=%s (feishu=%v profileAll=%v profileSelected=%d) skills=%s (hook enforced) allowedCommands=%v deniedCommands=%v allowedTools=%v deniedTools=%v allowedPaths=%v deniedPaths=%v writePaths=%v allowedDomains=%v deniedDomains=%v",
 			scope, plan.mcpFilter.String(), feishuMCP, plan.profileMCP.UseProfileAll, profileCount,
-			plan.skillsFilter.String(), plan.allowedCommands, plan.deniedCommands)
+			plan.skillsFilter.String(), plan.allowedCommands, plan.deniedCommands,
+			plan.allowedTools, plan.deniedTools, plan.allowedPaths, plan.deniedPaths, plan.writePaths,
+			plan.allowedDomains, plan.deniedDomains)
 		for _, note := range plan.profileMCP.Notes {
 			b.logger.Printf("capabilities[%s]: %s", scope, note)
 		}
@@ -540,16 +582,7 @@ func (b *Bridge) getConversation(key, chatID string) *conversation {
 	if !plan.skillsFilter.IsAll() {
 		sess.ExtraEnv = append(sess.ExtraEnv, skillhook.EnvFilter+"="+plan.skillsFilter.String())
 	}
-	if len(plan.allowedCommands) > 0 {
-		if raw, err := json.Marshal(plan.allowedCommands); err == nil {
-			sess.ExtraEnv = append(sess.ExtraEnv, skillhook.EnvAllowedCommands+"="+string(raw))
-		}
-	}
-	if len(plan.deniedCommands) > 0 {
-		if raw, err := json.Marshal(plan.deniedCommands); err == nil {
-			sess.ExtraEnv = append(sess.ExtraEnv, skillhook.EnvDeniedCommands+"="+string(raw))
-		}
-	}
+	sess.ExtraEnv = append(sess.ExtraEnv, plan.policy().Env()...)
 	if plan.mcpFilter.Allows("feishu") {
 		if qSrv, err := b.ensureQuestionServer(); err == nil {
 			token := mcphttp.RandomToken()

@@ -22,6 +22,8 @@ func TestPerChatCapabilityPlans(t *testing.T) {
 		GroupPolicy:     "mention",
 		AllowedCommands: []string{"git *"},
 		DeniedCommands:  []string{"rm -rf *"},
+		AllowedTools:    []string{"read_file"},
+		DeniedTools:     []string{"shell"},
 		GroupOverrides: map[string]config.GroupConfig{
 			"oc_group": {
 				MCP:             "feishu",
@@ -30,6 +32,13 @@ func TestPerChatCapabilityPlans(t *testing.T) {
 				GroupPolicy:     "open",
 				AllowedCommands: []string{"go test *"},
 				DeniedCommands:  []string{"curl *"},
+				AllowedTools:    []string{"grep_files"},
+				DeniedTools:     []string{"web_fetch"},
+				AllowedPaths:    []string{"~/project"},
+				DeniedPaths:     []string{"~/project/.env"},
+				WritePaths:      []string{"~/project/docs"},
+				AllowedDomains:  []string{"docs.example.com"},
+				DeniedDomains:   []string{"bad.example.com"},
 			},
 		},
 	}
@@ -69,6 +78,15 @@ func TestPerChatCapabilityPlans(t *testing.T) {
 	}
 	if got := b.planForChat("oc_other").deniedCommands; len(got) != 1 || got[0] != "rm -rf *" {
 		t.Fatalf("default deniedCommands = %v", got)
+	}
+	if got := b.planForChat("oc_group").allowedTools; len(got) != 1 || got[0] != "grep_files" {
+		t.Fatalf("group allowedTools = %v", got)
+	}
+	if got := b.planForChat("oc_other").allowedTools; len(got) != 1 || got[0] != "read_file" {
+		t.Fatalf("default allowedTools = %v", got)
+	}
+	if got := b.planForChat("oc_group").policy().Env(); len(got) == 0 {
+		t.Fatal("expected policy env for group")
 	}
 }
 

@@ -193,6 +193,84 @@ deniedCommands = []
 	}
 }
 
+func TestLoadPolicyOverrides(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `
+allowedTools = ["read_file"]
+deniedTools = ["shell"]
+allowedPaths = ["~/proj"]
+deniedPaths = ["~/.fx"]
+writePaths = ["~/proj/src"]
+allowedDomains = ["example.com"]
+deniedDomains = ["localhost"]
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+
+[apps.default.groups.oc_group]
+allowedTools = ["grep_files"]
+deniedTools = ["web_fetch"]
+allowedPaths = ["~/project"]
+deniedPaths = ["~/project/.env"]
+writePaths = ["~/project/docs"]
+allowedDomains = ["docs.example.com"]
+deniedDomains = ["bad.example.com"]
+
+[apps.default.groups.oc_clear]
+allowedTools = []
+deniedTools = []
+allowedPaths = []
+deniedPaths = []
+writePaths = []
+allowedDomains = []
+deniedDomains = []
+`)
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cfg.AllowedToolsForChat("oc_group"), ","); got != "grep_files" {
+		t.Fatalf("group allowedTools = %q", got)
+	}
+	if got := strings.Join(cfg.DeniedToolsForChat("oc_group"), ","); got != "web_fetch" {
+		t.Fatalf("group deniedTools = %q", got)
+	}
+	if got := strings.Join(cfg.AllowedPathsForChat("oc_group"), ","); got != "~/project" {
+		t.Fatalf("group allowedPaths = %q", got)
+	}
+	if got := strings.Join(cfg.DeniedPathsForChat("oc_group"), ","); got != "~/project/.env" {
+		t.Fatalf("group deniedPaths = %q", got)
+	}
+	if got := strings.Join(cfg.WritePathsForChat("oc_group"), ","); got != "~/project/docs" {
+		t.Fatalf("group writePaths = %q", got)
+	}
+	if got := strings.Join(cfg.AllowedDomainsForChat("oc_group"), ","); got != "docs.example.com" {
+		t.Fatalf("group allowedDomains = %q", got)
+	}
+	if got := strings.Join(cfg.DeniedDomainsForChat("oc_group"), ","); got != "bad.example.com" {
+		t.Fatalf("group deniedDomains = %q", got)
+	}
+	if got := strings.Join(cfg.AllowedToolsForChat("oc_inherit"), ","); got != "read_file" {
+		t.Fatalf("inherited allowedTools = %q", got)
+	}
+	for name, got := range map[string][]string{
+		"allowedTools":   cfg.AllowedToolsForChat("oc_clear"),
+		"deniedTools":    cfg.DeniedToolsForChat("oc_clear"),
+		"allowedPaths":   cfg.AllowedPathsForChat("oc_clear"),
+		"deniedPaths":    cfg.DeniedPathsForChat("oc_clear"),
+		"writePaths":     cfg.WritePathsForChat("oc_clear"),
+		"allowedDomains": cfg.AllowedDomainsForChat("oc_clear"),
+		"deniedDomains":  cfg.DeniedDomainsForChat("oc_clear"),
+	} {
+		if len(got) != 0 {
+			t.Fatalf("cleared %s = %v", name, got)
+		}
+	}
+}
+
 func TestLoadRejectsInvalidGroupPolicy(t *testing.T) {
 	for _, body := range []string{
 		"permissionMode = \"yolo\"",

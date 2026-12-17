@@ -35,7 +35,9 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 	}
 	for _, key := range []string{
 		"apps", "workspace", "streaming", "reactEmoji", "questionTimeoutSec",
-		"mcp", "skills", "allowedCommands", "deniedCommands", "fxBin", "statePath", "debug",
+		"mcp", "skills", "allowedCommands", "deniedCommands",
+		"allowedTools", "deniedTools", "allowedPaths", "deniedPaths", "writePaths",
+		"allowedDomains", "deniedDomains", "fxBin", "statePath", "debug",
 	} {
 		if _, ok := parsed[key]; !ok {
 			t.Fatalf("template missing top-level field %q:\n%s", key, raw)
@@ -74,6 +76,16 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"groupPolicy    覆盖 app 级 groupPolicy；可取: mention / open",
 		"allowedCommands 覆盖全局 allowedCommands",
 		"deniedCommands  覆盖全局 deniedCommands",
+		"allowedTools / deniedTools 覆盖全局工具策略",
+		"allowedPaths / deniedPaths / writePaths 覆盖全局路径策略",
+		"allowedDomains / deniedDomains 覆盖全局域名策略",
+		"# allowedTools = [\"skill\", \"toolbox\", \"read_file\", \"grep_files\", \"glob_files\"]",
+		"# deniedTools = [\"shell\", \"write_file\", \"edit_file\", \"web_fetch\", \"subagent\"]",
+		"# allowedPaths = [\"~/project\"]",
+		"# deniedPaths = [\"~/.fx\", \"~/.fx-lark\", \"~/.agents\"]",
+		"# writePaths = [\"~/project/src\"]",
+		"# allowedDomains = [\"example.com\", \"*.example.com\"]",
+		"# deniedDomains = [\"localhost\", \"*.internal\"]",
 		"# mcp = \"all\"",
 		"# skills = \"all\"",
 		"# permissionMode = \"auto\"",

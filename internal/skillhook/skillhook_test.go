@@ -203,6 +203,150 @@ func TestCommandPolicy(t *testing.T) {
 	}
 }
 
+func TestToolPolicy(t *testing.T) {
+	env := PolicyEnv{
+		AllowedTools: `["read_file","grep_files","toolbox"]`,
+		DeniedTools:  `["shell"]`,
+	}
+	workspace := t.TempDir()
+	if ok, reason, err := DecideWithPolicy("all", env, fileHookInput("read_file", map[string]any{"path": filepath.Join(workspace, "a.txt")}, workspace)); err != nil || !ok {
+		t.Fatalf("allowed read_file: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, reason, err := DecideWithPolicy("all", env, fileHookInput("web_fetch", map[string]any{"url": "https://example.com"}, workspace)); err != nil || ok || !strings.Contains(reason, "allowedTools") {
+		t.Fatalf("denied web_fetch: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, reason, err := DecideWithPolicy("all", PolicyEnv{AllowedTools: `["shell"]`, DeniedTools: `["bash"]`}, shellHookInput("ls")); err != nil || ok || !strings.Contains(reason, "deniedTools") {
+		t.Fatalf("denied shell alias: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+
+	toolboxRun := func(run string, args map[string]any) []byte {
+		return fileHookInput("toolbox", map[string]any{"run": run, "arguments": args}, workspace)
+	}
+	if ok, reason, err := DecideWithPolicy("all", env, toolboxRun("read_file", map[string]any{"path": filepath.Join(workspace, "a.txt")})); err != nil || !ok {
+		t.Fatalf("allowed toolbox run: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, reason, err := DecideWithPolicy("all", env, toolboxRun("shell", map[string]any{"command": "ls"})); err != nil || ok || !strings.Contains(reason, "工具策略") {
+		t.Fatalf("denied toolbox run shell: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	pathEnv := PolicyEnv{AllowedTools: `["toolbox","read_file"]`, AllowedPaths: `[` + `"` + filepath.Join(workspace, "allowed") + `"` + `]`}
+	if ok, reason, err := DecideWithPolicy("all", pathEnv, toolboxRun("read_file", map[string]any{"path": filepath.Join(workspace, "other.txt")})); err != nil || ok || !strings.Contains(reason, "路径策略") {
+		t.Fatalf("denied toolbox nested path: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	commandEnv := PolicyEnv{AllowedTools: `["toolbox","shell"]`, AllowedCommands: `["git *"]`}
+	if ok, reason, err := DecideWithPolicy("all", commandEnv, toolboxRun("shell", map[string]any{"command": "rm -rf /tmp/x"})); err != nil || ok || !strings.Contains(reason, "允许列表") {
+		t.Fatalf("denied toolbox nested command: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, reason, err := DecideWithPolicy("faceapi", PolicyEnv{AllowedTools: `["toolbox","skill"]`}, toolboxRun("skill", map[string]any{"name": "cms"})); err != nil || ok || !strings.Contains(reason, "cms") {
+		t.Fatalf("denied toolbox nested skill: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+}
+
+func TestPathPolicy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	workspace := t.TempDir()
+	project := filepath.Join(workspace, "project")
+	src := filepath.Join(project, "src")
+	secret := filepath.Join(workspace, "secret.txt")
+	for _, dir := range []string{project, src} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := PolicyEnv{
+		AllowedPaths: `["` + project + `"]`,
+		DeniedPaths:  `["` + secret + `"]`,
+		WritePaths:   `["` + src + `"]`,
+	}
+	check := func(name, tool string, args map[string]any, want bool) {
+		t.Helper()
+		ok, reason, err := DecideWithPolicy("all", env, fileHookInput(tool, args, workspace))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if ok != want {
+			t.Fatalf("%s: ok=%v want=%v reason=%q", name, ok, want, reason)
+		}
+	}
+	check("read inside allowed", "read_file", map[string]any{"path": filepath.Join(project, "a.txt")}, true)
+	check("read outside allowed", "read_file", map[string]any{"path": filepath.Join(workspace, "a.txt")}, false)
+	check("read denied", "read_file", map[string]any{"path": secret}, false)
+	check("grep default outside allowed", "grep_files", map[string]any{"pattern": "x"}, false)
+	check("grep project", "grep_files", map[string]any{"pattern": "x", "path": project}, true)
+	check("grep workspace contains denied", "grep_files", map[string]any{"pattern": "x", "path": workspace}, false)
+	check("write outside writePaths", "write_file", map[string]any{"path": filepath.Join(project, "a.txt"), "content": "x"}, false)
+	check("write inside writePaths", "write_file", map[string]any{"path": filepath.Join(src, "a.txt"), "content": "x"}, true)
+	check("edit denied", "edit_file", map[string]any{"path": secret, "old_string": "a", "new_string": "b"}, false)
+}
+
+func TestDomainPolicy(t *testing.T) {
+	env := PolicyEnv{
+		AllowedDomains: `["example.com","*.example.com"]`,
+		DeniedDomains:  `["bad.example.com","localhost"]`,
+	}
+	cases := []struct {
+		url  string
+		want bool
+	}{
+		{"https://example.com/doc", true},
+		{"https://api.example.com/doc", true},
+		{"https://bad.example.com/doc", false},
+		{"https://other.com/doc", false},
+		{"http://localhost:8080/x", false},
+	}
+	for _, tc := range cases {
+		ok, reason, err := DecideWithPolicy("all", env, fileHookInput("web_fetch", map[string]any{"url": tc.url}, t.TempDir()))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.url, err)
+		}
+		if ok != tc.want {
+			t.Fatalf("%s: ok=%v want=%v reason=%q", tc.url, ok, tc.want, reason)
+		}
+	}
+}
+
+func TestShellPathPolicy(t *testing.T) {
+	workspace := t.TempDir()
+	env := PolicyEnv{
+		AllowedPaths: `["` + workspace + `"]`,
+		DeniedPaths:  `["` + filepath.Join(workspace, "secrets") + `"]`,
+	}
+	cases := []struct {
+		command string
+		want    bool
+	}{
+		{"git status", true},
+		{"cat src/a.txt", true},
+		{"cat /etc/passwd", false},
+		{"cat ../outside.txt", false},
+		{"cat secrets/token", false},
+		{"cat $HOME/.fx-lark/config.toml", false},
+		{"curl file:///etc/passwd", false},
+	}
+	for _, tc := range cases {
+		ok, reason, err := DecideWithPolicy("all", env, fileHookInput("shell", map[string]any{"command": tc.command}, workspace))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.command, err)
+		}
+		if ok != tc.want {
+			t.Fatalf("%q: ok=%v want=%v reason=%q", tc.command, ok, tc.want, reason)
+		}
+	}
+}
+
+func TestRunReadsPolicyEnv(t *testing.T) {
+	var out bytes.Buffer
+	code := Run(bytes.NewReader(fileHookInput("grep_files", map[string]any{"pattern": "x"}, "/tmp/outside")), &out, func(key string) string {
+		if key == EnvAllowedPaths {
+			return `["/tmp/allowed"]`
+		}
+		return ""
+	})
+	if code != 0 || !strings.Contains(out.String(), `"permissionDecision":"deny"`) {
+		t.Fatalf("code=%d output=%q", code, out.String())
+	}
+}
+
 func TestRunWritesDenyJSON(t *testing.T) {
 	var out bytes.Buffer
 	code := Run(bytes.NewReader(makeHookInput("cms", "")), &out, func(key string) string {
@@ -229,7 +373,12 @@ func TestRunWritesDenyJSON(t *testing.T) {
 	}
 
 	out.Reset()
-	code = Run(bytes.NewReader(makeHookInput("cms", "")), &out, func(string) string { return "all" })
+	code = Run(bytes.NewReader(makeHookInput("cms", "")), &out, func(key string) string {
+		if key == EnvFilter {
+			return "all"
+		}
+		return ""
+	})
 	if code != 0 || out.Len() != 0 {
 		t.Fatalf("all output = %q code=%d", out.String(), code)
 	}
