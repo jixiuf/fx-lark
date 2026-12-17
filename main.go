@@ -27,6 +27,7 @@ const rootUsage = `fx-lark — 把飞书机器人接到本机 fx 的桥接程序
   fx-lark <command> [flags]
 
 Commands:
+  init           生成包含所有默认字段的配置文件模板
   serve          启动飞书 ↔ fx 桥接
   list-mcp       列出 MCP servers 及当前启用状态
   list-skills    列出 skills 及当前启用状态
@@ -47,6 +48,7 @@ MCP / Skills 过滤语法（大小写不敏感）:
   all,-a 或 -a        启用除 a 外的全部
 
 示例:
+  fx-lark init
   fx-lark serve
   fx-lark serve --lark-appid default
   fx-lark serve --lark-appid helper --mcp chrome-devtools,feishu --skills lark-im,lark-doc
@@ -76,6 +78,18 @@ MCP / Skills 过滤语法（大小写不敏感）:
   --lark-appid 选择 apps 中的 key（默认 default），也可直接填 appId。
   mcp / skills 字段与 --mcp / --skills 等效；环境变量为 FX_LARK_MCP / FX_LARK_SKILLS。
   FX_LARK_APP_ID / FX_LARK_APP_SECRET 可覆盖所选 app 的凭证。flag 优先级最高。
+`
+
+const initUsage = `用法:
+  fx-lark init [flags]
+
+生成包含所有默认字段（即使为空）的配置文件模板，方便手动编辑。
+默认写入 ~/.fx-lark/config.json；文件已存在时不覆盖。
+
+Flags:
+  --config <path>   目标配置文件路径（默认 ~/.fx-lark/config.json 或 FX_LARK_CONFIG）
+  --force           覆盖已存在的配置文件
+  -h, --help        显示帮助
 `
 
 const serveUsage = `用法:
@@ -128,6 +142,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cmd := args[0]
 	rest := args[1:]
 	switch cmd {
+	case "init":
+		return runInit(rest, stdout, stderr)
 	case "serve":
 		return runServe(rest, stdout, stderr)
 	case "list-mcp":
@@ -169,6 +185,8 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	switch args[0] {
+	case "init":
+		fmt.Fprint(stdout, initUsage)
 	case "serve":
 		fmt.Fprint(stdout, serveUsage)
 	case "list-mcp":
@@ -245,6 +263,34 @@ func wantsHelp(args []string) bool {
 		}
 	}
 	return false
+}
+
+func runInit(args []string, stdout, stderr io.Writer) int {
+	if wantsHelp(args) {
+		fmt.Fprint(stdout, initUsage)
+		return 0
+	}
+	fs := newFlagSet("init", initUsage, stderr)
+	configPath := fs.String("config", "", "配置文件路径")
+	force := fs.Bool("force", false, "覆盖已存在的配置文件")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "参数错误: %v\n", err)
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "参数错误: 多余参数: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	path, err := config.WriteTemplate(*configPath, *force)
+	if err != nil {
+		fmt.Fprintf(stderr, "init: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "已生成配置模板: %s\n请填写 apps.default.appId / appSecret 等字段后运行 fx-lark serve\n", path)
+	return 0
 }
 
 func runServe(args []string, stdout, stderr io.Writer) int {

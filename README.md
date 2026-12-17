@@ -59,7 +59,15 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 
 ### 2. 配置
 
-创建 `~/.fx-lark/config.json`（权限 600）：
+可用 `fx-lark init` 生成包含全部默认字段的配置模板（文件已存在时默认不覆盖，可加 `--force`）：
+
+```bash
+fx-lark init
+# 或指定路径
+fx-lark init --config ~/.fx-lark/config.json
+```
+
+模板生成的 `~/.fx-lark/config.json`（权限 600）结构如下，所有字段即使为空也会显式列出，方便手动编辑：
 
 ```json
 {

@@ -89,6 +89,94 @@ func DefaultStatePath() string {
 	return filepath.Join(HomeDir(), ".fx-lark", "state.json")
 }
 
+type templateGroup struct {
+	SystemPrompt string `json:"system_prompt"`
+}
+
+type templateApp struct {
+	AppID          string                   `json:"appId"`
+	AppSecret      string                   `json:"appSecret"`
+	Domain         string                   `json:"domain"`
+	PermissionMode string                   `json:"permissionMode"`
+	GroupPolicy    string                   `json:"groupPolicy"`
+	SystemPrompt   string                   `json:"system_prompt"`
+	Groups         map[string]templateGroup `json:"groups"`
+}
+
+type templateConfig struct {
+	Apps               map[string]templateApp `json:"apps"`
+	Workspace          string                 `json:"workspace"`
+	Streaming          bool                   `json:"streaming"`
+	ReactEmoji         string                 `json:"reactEmoji"`
+	QuestionTimeoutSec int                    `json:"questionTimeoutSec"`
+	MCP                string                 `json:"mcp"`
+	Skills             string                 `json:"skills"`
+	FXBin              string                 `json:"fxBin"`
+	StatePath          string                 `json:"statePath"`
+	Debug              bool                   `json:"debug"`
+}
+
+// WriteTemplate writes a config.json template that explicitly lists every
+// supported field (including empty values) for easy editing.
+func WriteTemplate(path string, force bool) (string, error) {
+	if path == "" {
+		path = os.Getenv("FX_LARK_CONFIG")
+	}
+	if path == "" {
+		path = DefaultConfigPath()
+	}
+	if !force {
+		if _, err := os.Stat(path); err == nil {
+			return "", fmt.Errorf("%s already exists (use --force to overwrite)", path)
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	tpl := templateConfig{
+		Apps: map[string]templateApp{
+			"default": {
+				AppID:          "",
+				AppSecret:      "",
+				Domain:         DomainFeishu,
+				PermissionMode: "auto",
+				GroupPolicy:    "mention",
+				SystemPrompt:   "",
+				Groups:         map[string]templateGroup{},
+			},
+		},
+		Workspace:          "",
+		Streaming:          true,
+		ReactEmoji:         "Get",
+		QuestionTimeoutSec: 600,
+		MCP:                "all",
+		Skills:             "all",
+		FXBin:              "fx",
+		StatePath:          "~/.fx-lark/state.json",
+		Debug:              false,
+	}
+	raw, err := json.MarshalIndent(tpl, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	raw = append(raw, '\n')
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return path, nil
+}
+
 // Load resolves the effective configuration for the selected app. selector is
 // the --lark-appid value: empty means "default"; it matches an "apps" key or
 // an entry's appId.

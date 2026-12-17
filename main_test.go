@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -30,6 +32,34 @@ func TestHelpAndVersion(t *testing.T) {
 				t.Fatalf("%v: output missing %q:\n%s", tc.args, want, out.String())
 			}
 		}
+	}
+}
+
+func TestInitCommand(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	var out, errOut bytes.Buffer
+	code := run([]string{"init", "--config", path}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut.String())
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("config not created: %v", err)
+	}
+	if !strings.Contains(out.String(), path) {
+		t.Fatalf("output = %q", out.String())
+	}
+	// Existing config is not overwritten unless --force.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"init", "--config", path}, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "already exists") {
+		t.Fatalf("existing code=%d stderr=%q", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"init", "--config", path, "--force"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("force code=%d stderr=%q", code, errOut.String())
 	}
 }
 
