@@ -1,7 +1,6 @@
 // Package mcphttp serves a minimal MCP Streamable HTTP endpoint on loopback for
 // fx acp sessions. Each Feishu conversation gets its own token path so a tool
-// call maps back to the right conversation. It speaks the legacy MCP
-// handshake (2025-11-25) that fx's client falls back to.
+// call maps back to the right conversation.
 package mcphttp
 
 import (
@@ -113,7 +112,8 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, token string
 
 	switch req.Method {
 	case "server/discover":
-		// Tell fx this is a legacy 2025-era server, which then uses initialize.
+		// fx probes server/discover first and uses the initialize handshake
+		// when the endpoint returns 404.
 		w.WriteHeader(http.StatusNotFound)
 	case "notifications/initialized", "notifications/cancelled":
 		w.WriteHeader(http.StatusAccepted)
@@ -124,18 +124,9 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, token string
 		}
 		switch req.Method {
 		case "initialize":
-			version := "2025-11-25"
-			var params struct {
-				ProtocolVersion string `json:"protocolVersion"`
-			}
-			_ = json.Unmarshal(req.Params, &params)
-			switch params.ProtocolVersion {
-			case "2025-11-25", "2025-06-18", "2025-03-26":
-				version = params.ProtocolVersion
-			}
 			w.Header().Set("MCP-Session-Id", "fx-lark-"+token)
 			writeRPCResult(w, req.ID, map[string]any{
-				"protocolVersion": version,
+				"protocolVersion": "2025-11-25",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "fx-lark", "version": "0.1.0"},
 				"instructions":    "Use the ask_user tool to ask the user questions in Feishu with clickable options.",

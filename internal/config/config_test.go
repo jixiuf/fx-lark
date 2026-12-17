@@ -112,6 +112,21 @@ appId = "cli_default"
 	}
 }
 
+func TestLoadRejectsUnknownPermissionMode(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+permissionMode = "yolo"
+`)
+	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "invalid permissionMode") {
+		t.Fatalf("unknown permissionMode err = %v", err)
+	}
+}
+
 func TestLoadSystemPrompts(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

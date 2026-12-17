@@ -19,7 +19,7 @@ func postRPC(t *testing.T, url string, payload map[string]any) *http.Response {
 	return resp
 }
 
-func TestLegacyHandshakeAndToolCall(t *testing.T) {
+func TestInitializeHandshakeAndToolCall(t *testing.T) {
 	srv, err := New()
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +41,7 @@ func TestLegacyHandshakeAndToolCall(t *testing.T) {
 		return "answered:" + in.Questions[0].Question, nil
 	})
 
-	// Modern discover probe gets 404 so fx falls back to legacy initialize.
+	// fx probes server/discover first and uses initialize when it returns 404.
 	disc := postRPC(t, url, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": map[string]any{}})
 	if disc.StatusCode != http.StatusNotFound {
 		t.Fatalf("discover status = %d", disc.StatusCode)

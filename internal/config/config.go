@@ -250,7 +250,7 @@ func Load(path, selector string) (*Config, error) {
 		cfg.PermissionMode = "auto"
 	}
 	switch cfg.PermissionMode {
-	case "auto", "ask", "full-access", "yolo":
+	case "auto", "ask", "full-access":
 	default:
 		return nil, fmt.Errorf("invalid permissionMode %q (want auto, ask, or full-access)", cfg.PermissionMode)
 	}

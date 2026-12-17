@@ -84,7 +84,7 @@ func StartProc(fxBin, workspace, mode string, extraEnv []string, debugf func(str
 	switch mode {
 	case "ask":
 		args = append(args, "--ask")
-	case "full-access", "yolo":
+	case "full-access":
 		args = append(args, "--full-access")
 	default:
 		args = append(args, "--auto")
