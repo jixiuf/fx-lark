@@ -1,0 +1,179 @@
+package feishu
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// Mention is one @mention in an inbound message.
+type Mention struct {
+	Key           string
+	OpenID        string
+	UnionID       string
+	UserID        string
+	Name          string
+	MentionedType string
+}
+
+// Message is the normalized inbound Feishu message used by the bridge.
+type Message struct {
+	MessageID    string
+	ChatID       string
+	ChatType     string
+	ThreadID     string
+	RootID       string
+	ParentID     string
+	SenderOpenID string
+	SenderType   string
+	MsgType      string
+	Content      string
+	Mentions     []Mention
+}
+
+var mentionPlaceholder = regexp.MustCompile(`@_user_\d+`)
+
+// ConversationKey maps a message to the fx session bucket.
+func ConversationKey(m *Message) string {
+	if m.ChatType == "p2p" {
+		return "p2p:" + m.SenderOpenID
+	}
+	thread := m.ThreadID
+	if thread == "" {
+		thread = m.RootID
+	}
+	if thread == "" {
+		thread = m.ParentID
+	}
+	if thread != "" {
+		return fmt.Sprintf("group:%s:thread:%s", m.ChatID, thread)
+	}
+	return "group:" + m.ChatID
+}
+
+// IsMentioned reports whether this message @mentions the bot. When botOpenID
+// is unknown, any mention of a bot (or any mention at all) counts.
+func (m *Message) IsMentioned(botOpenID string) bool {
+	if len(m.Mentions) == 0 {
+		return false
+	}
+	if botOpenID == "" {
+		for _, mention := range m.Mentions {
+			if mention.MentionedType == "bot" || mention.MentionedType == "" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, mention := range m.Mentions {
+		if mention.OpenID == botOpenID || mention.UnionID == botOpenID || mention.UserID == botOpenID {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseContent extracts plain user text from a text or post message. It
+// returns an error for message kinds this bridge does not handle yet.
+func ParseContent(m *Message, botOpenID string) (string, error) {
+	switch m.MsgType {
+	case "text":
+		var body struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal([]byte(m.Content), &body); err != nil {
+			text := m.Content
+			return cleanMentionText(text, botOpenID), nil
+		}
+		return cleanMentionText(body.Text, botOpenID), nil
+	case "post":
+		return parsePost(m.Content, botOpenID)
+	case "interactive":
+		return "[interactive]\n" + truncate(m.Content, 1500), nil
+	default:
+		return "", fmt.Errorf("暂不支持 %s 消息，请发送文本", m.MsgType)
+	}
+}
+
+func cleanMentionText(text, botOpenID string) string {
+	text = mentionPlaceholder.ReplaceAllString(text, "")
+	if botOpenID != "" {
+		text = strings.ReplaceAll(text, "@"+botOpenID, "")
+		text = strings.ReplaceAll(text, botOpenID, "")
+	}
+	return strings.TrimSpace(text)
+}
+
+func parsePost(raw, botOpenID string) (string, error) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &root); err != nil {
+		return "", fmt.Errorf("解析 post 消息失败: %w", err)
+	}
+	// Feishu post content is either {zh_cn: {title, content}, ...} or
+	// {title, content} directly.
+	var body struct {
+		Title   string            `json:"title"`
+		Content [][]postParagraph `json:"content"`
+	}
+	if _, ok := root["content"]; ok {
+		if err := json.Unmarshal([]byte(raw), &body); err != nil {
+			return "", fmt.Errorf("解析 post 消息失败: %w", err)
+		}
+	} else {
+		found := false
+		for _, key := range []string{"zh_cn", "en_us", "ja_jp"} {
+			if rawLocale, ok := root[key]; ok {
+				if err := json.Unmarshal(rawLocale, &body); err == nil {
+					found = true
+				}
+				break
+			}
+		}
+		if !found {
+			for _, rawLocale := range root {
+				if json.Unmarshal(rawLocale, &body) == nil {
+					break
+				}
+			}
+		}
+	}
+	parts := []string{}
+	if title := strings.TrimSpace(body.Title); title != "" {
+		parts = append(parts, title)
+	}
+	for _, paragraph := range body.Content {
+		var b strings.Builder
+		for _, node := range paragraph {
+			switch node.Tag {
+			case "text", "a", "code":
+				b.WriteString(node.Text)
+			case "at":
+				if node.Name != "" {
+					b.WriteString("@" + node.Name)
+				}
+			case "img":
+				b.WriteString("[图片]")
+			case "media":
+				b.WriteString("[媒体]")
+			}
+		}
+		if line := strings.TrimSpace(b.String()); line != "" {
+			parts = append(parts, line)
+		}
+	}
+	return cleanMentionText(strings.Join(parts, "\n"), botOpenID), nil
+}
+
+type postParagraph struct {
+	Tag  string `json:"tag"`
+	Text string `json:"text"`
+	Name string `json:"name"`
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…"
+}

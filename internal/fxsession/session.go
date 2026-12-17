@@ -1,0 +1,362 @@
+package fxsession
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"fx-lark/internal/state"
+)
+
+// PromptResult is the outcome of one ACP session/prompt turn.
+type PromptResult struct {
+	SessionID  string
+	StopReason string
+	Text       string
+}
+
+// Status is a snapshot for /status.
+type Status struct {
+	Workspace string
+	SessionID string
+	Model     string
+	Provider  string
+	Busy      bool
+}
+
+type activeTurn struct {
+	cancelled atomic.Bool
+	onChunk   func(string)
+}
+
+func (t *activeTurn) markCancelled() { t.cancelled.Store(true) }
+
+// Session binds one Feishu conversation to one long-lived `fx acp` process and
+// its persisted fx session id.
+type Session struct {
+	Key       string
+	Workspace string
+	FXBin     string
+	Mode      string
+	store     *state.Store
+	logf      func(format string, args ...any)
+	debugf    func(format string, args ...any)
+
+	promptMu sync.Mutex
+
+	procMu    sync.Mutex
+	proc      *Proc
+	sessionID string
+	model     string
+	provider  string
+
+	turnMu sync.Mutex
+	active *activeTurn
+	text   string // accumulated text of the current turn (for diagnostics)
+}
+
+func New(key, workspace, fxBin, mode string, store *state.Store, logf, debugf func(string, ...any)) *Session {
+	if logf == nil {
+		logf = log.Printf
+	}
+	if debugf == nil {
+		debugf = func(string, ...any) {}
+	}
+	return &Session{
+		Key:       key,
+		Workspace: workspace,
+		FXBin:     fxBin,
+		Mode:      mode,
+		store:     store,
+		logf:      logf,
+		debugf:    debugf,
+	}
+}
+
+type configOption struct {
+	ID           string `json:"id"`
+	CurrentValue string `json:"currentValue"`
+}
+
+type sessionSetupResult struct {
+	SessionID     string         `json:"sessionId"`
+	ConfigOptions []configOption `json:"configOptions"`
+}
+
+func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
+	s.procMu.Lock()
+	defer s.procMu.Unlock()
+
+	if s.proc != nil {
+		return s.proc, nil
+	}
+
+	p, err := StartProc(s.FXBin, s.Workspace, s.Mode, s.debugf)
+	if err != nil {
+		return nil, err
+	}
+	p.SetOnUpdate(s.handleUpdate)
+	p.SetOnExit(func(exitErr error) {
+		s.procMu.Lock()
+		if s.proc == p {
+			s.proc = nil
+		}
+		s.procMu.Unlock()
+		if exitErr != nil {
+			s.debugf("fx acp exited: %v", exitErr)
+		}
+	})
+
+	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, err := p.Request(initCtx, "initialize", map[string]any{
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			// Receive fx notices as their own `notice` updates instead of
+			// having them interleaved into agent_message_chunk text.
+			"session": map[string]any{"notices": map[string]any{}},
+		},
+		"clientInfo": map[string]any{"name": "fx-lark", "version": "0.1.0"},
+		"_meta":      map[string]any{"fx": map[string]any{"terminal": false}},
+	}); err != nil {
+		p.Close()
+		return nil, fmt.Errorf("fx acp initialize: %w", err)
+	}
+
+	conv := s.store.Get(s.Key)
+	if s.sessionID == "" && conv.SessionID != "" {
+		s.sessionID = conv.SessionID
+	}
+	if s.Workspace == "" && conv.Workspace != "" {
+		s.Workspace = conv.Workspace
+	}
+
+	// Try to restore the saved fx session first.
+	if s.sessionID != "" {
+		savedID := s.sessionID
+		loadCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		raw, err := p.Request(loadCtx, "session/load", map[string]any{
+			"sessionId":  savedID,
+			"cwd":        s.Workspace,
+			"mcpServers": []any{},
+		})
+		cancel()
+		if err == nil {
+			s.parseSetupResult(raw, savedID)
+			s.proc = p
+			s.debugf("session %s loaded (%s)", savedID, s.Key)
+			return p, nil
+		}
+		s.logf("load fx session %s failed: %v; starting a new session", savedID, err)
+		s.sessionID = ""
+	}
+
+	newCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	raw, err := p.Request(newCtx, "session/new", map[string]any{
+		"cwd":        s.Workspace,
+		"mcpServers": []any{},
+	})
+	cancel()
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("fx acp session/new: %w", err)
+	}
+	var res sessionSetupResult
+	if err := json.Unmarshal(raw, &res); err != nil || res.SessionID == "" {
+		p.Close()
+		return nil, fmt.Errorf("fx acp session/new: missing sessionId")
+	}
+	s.sessionID = res.SessionID
+	s.parseSetupResult(raw, res.SessionID)
+	s.proc = p
+	if err := s.store.Set(s.Key, state.Conversation{SessionID: s.sessionID, Workspace: s.Workspace}); err != nil {
+		s.logf("save state: %v", err)
+	}
+	s.logf("new fx session %s (%s) workspace=%s", s.sessionID, s.Key, s.Workspace)
+	return p, nil
+}
+
+func (s *Session) parseSetupResult(raw json.RawMessage, sessionID string) {
+	var res sessionSetupResult
+	if json.Unmarshal(raw, &res) != nil {
+		return
+	}
+	if res.SessionID != "" {
+		s.sessionID = res.SessionID
+	} else if sessionID != "" {
+		s.sessionID = sessionID
+	}
+	for _, opt := range res.ConfigOptions {
+		switch opt.ID {
+		case "model":
+			s.model = opt.CurrentValue
+		case "provider":
+			s.provider = opt.CurrentValue
+		}
+	}
+}
+
+func (s *Session) handleUpdate(u SessionUpdate) {
+	switch u.SessionUpdate {
+	case "agent_message_chunk":
+		if u.Content.Text == "" {
+			return
+		}
+		if u.Content.Type != "" && u.Content.Type != "text" {
+			return
+		}
+		s.turnMu.Lock()
+		turn := s.active
+		s.turnMu.Unlock()
+		if turn != nil {
+			turn.onChunk(u.Content.Text)
+		}
+	case "config_option_update":
+		// Model changes made inside fx are not critical here.
+	}
+}
+
+// Connect starts the `fx acp` process and restores or creates an fx session
+// without running a turn.
+func (s *Session) Connect(ctx context.Context) error {
+	_, err := s.ensureProc(ctx)
+	return err
+}
+
+// Prompt runs one turn and returns the final stop reason. onChunk receives
+// streamed assistant text deltas.
+func (s *Session) Prompt(ctx context.Context, text string, onChunk func(string)) (PromptResult, error) {
+	s.promptMu.Lock()
+	defer s.promptMu.Unlock()
+
+	p, err := s.ensureProc(ctx)
+	if err != nil {
+		return PromptResult{}, err
+	}
+	if onChunk == nil {
+		onChunk = func(string) {}
+	}
+	turn := &activeTurn{onChunk: onChunk}
+	s.turnMu.Lock()
+	s.active = turn
+	sessionID := s.sessionID
+	s.text = ""
+	s.turnMu.Unlock()
+
+	defer func() {
+		s.turnMu.Lock()
+		if s.active == turn {
+			s.active = nil
+		}
+		s.turnMu.Unlock()
+	}()
+
+	raw, err := p.Request(ctx, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt": []any{
+			map[string]any{"type": "text", "text": text},
+		},
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			_ = p.Notify("session/cancel", map[string]any{"sessionId": sessionID})
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return PromptResult{SessionID: sessionID, StopReason: "cancelled"}, nil
+		}
+		return PromptResult{SessionID: sessionID}, err
+	}
+	var res struct {
+		StopReason string `json:"stopReason"`
+	}
+	_ = json.Unmarshal(raw, &res)
+	if res.StopReason == "" && turn.cancelled.Load() {
+		res.StopReason = "cancelled"
+	}
+	return PromptResult{SessionID: sessionID, StopReason: res.StopReason}, nil
+}
+
+// Cancel asks the running turn to stop. It returns false when idle.
+func (s *Session) Cancel() bool {
+	s.turnMu.Lock()
+	turn := s.active
+	sessionID := s.sessionID
+	s.turnMu.Unlock()
+	if turn == nil {
+		return false
+	}
+	s.procMu.Lock()
+	p := s.proc
+	s.procMu.Unlock()
+	if p != nil && sessionID != "" {
+		_ = p.Notify("session/cancel", map[string]any{"sessionId": sessionID})
+	}
+	turn.markCancelled()
+	return true
+}
+
+// Reset ends the current fx session and forgets its persisted binding.
+func (s *Session) Reset(ctx context.Context) {
+	s.promptMu.Lock()
+	defer s.promptMu.Unlock()
+
+	s.procMu.Lock()
+	p := s.proc
+	sessionID := s.sessionID
+	s.proc = nil
+	s.sessionID = ""
+	s.model = ""
+	s.provider = ""
+	s.procMu.Unlock()
+
+	if p != nil {
+		if sessionID != "" {
+			closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, _ = p.Request(closeCtx, "session/close", map[string]any{"sessionId": sessionID})
+			cancel()
+		}
+		p.Close()
+	}
+	if err := s.store.DeleteSession(s.Key); err != nil {
+		s.logf("clear session state: %v", err)
+	}
+	s.logf("session reset (%s)", s.Key)
+}
+
+// SetWorkspace changes the workspace used for the next fx session.
+func (s *Session) SetWorkspace(workspace string) {
+	s.procMu.Lock()
+	s.Workspace = workspace
+	s.procMu.Unlock()
+	_ = s.store.Set(s.Key, state.Conversation{Workspace: workspace})
+}
+
+func (s *Session) Status() Status {
+	s.procMu.Lock()
+	st := Status{
+		Workspace: s.Workspace,
+		SessionID: s.sessionID,
+		Model:     s.model,
+		Provider:  s.provider,
+	}
+	s.procMu.Unlock()
+	s.turnMu.Lock()
+	st.Busy = s.active != nil
+	s.turnMu.Unlock()
+	return st
+}
+
+func (s *Session) Close() {
+	s.procMu.Lock()
+	p := s.proc
+	s.proc = nil
+	s.procMu.Unlock()
+	if p != nil {
+		p.Close()
+	}
+}

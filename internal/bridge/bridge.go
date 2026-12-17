@@ -1,0 +1,478 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkdispatcher "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
+
+	"fx-lark/internal/card"
+	"fx-lark/internal/config"
+	"fx-lark/internal/feishu"
+	"fx-lark/internal/fxsession"
+	"fx-lark/internal/reply"
+	"fx-lark/internal/state"
+)
+
+type jobKind int
+
+const (
+	jobPrompt jobKind = iota
+	jobReset
+	jobWorkspace
+)
+
+type job struct {
+	kind      jobKind
+	msg       *feishu.Message
+	text      string
+	workspace string
+}
+
+type conversation struct {
+	key  string
+	sess *fxsession.Session
+	jobs chan job
+}
+
+// Bridge wires Feishu long-connection events to per-conversation fx ACP sessions.
+type Bridge struct {
+	cfg        *config.Config
+	feishu     *feishu.Client
+	store      *state.Store
+	logger     *log.Logger
+	debugf     func(string, ...any)
+	botOpenID  string
+	mu         sync.Mutex
+	convs      map[string]*conversation
+	seen       map[string]int64
+	wg         sync.WaitGroup
+	rootCtx    context.Context
+	cancelRoot context.CancelFunc
+}
+
+func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.Logger) *Bridge {
+	if logger == nil {
+		logger = log.Default()
+	}
+	b := &Bridge{
+		cfg:    cfg,
+		feishu: fc,
+		store:  store,
+		logger: logger,
+		convs:  make(map[string]*conversation),
+		seen:   make(map[string]int64),
+	}
+	if cfg.Debug {
+		b.debugf = func(format string, args ...any) {
+			logger.Printf("debug: "+format, args...)
+		}
+	} else {
+		b.debugf = func(string, ...any) {}
+	}
+	return b
+}
+
+func (b *Bridge) Run(ctx context.Context) error {
+	b.rootCtx, b.cancelRoot = context.WithCancel(ctx)
+	defer b.cancelRoot()
+
+	botCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	if id, err := b.feishu.BotOpenID(botCtx); err != nil {
+		b.logger.Printf("warning: cannot fetch bot open_id (group mention matching falls back): %v", err)
+	} else {
+		b.botOpenID = id
+		b.logger.Printf("bot open_id: %s", id)
+	}
+	cancel()
+
+	dispatcher := larkdispatcher.NewEventDispatcher("", "").
+		OnP2MessageReceiveV1(b.onMessageEvent).
+		OnP2CardActionTrigger(b.onCardAction)
+
+	wsClient := larkws.NewClient(
+		b.cfg.AppID,
+		b.cfg.AppSecret,
+		larkws.WithEventHandler(dispatcher),
+		larkws.WithDomain(b.cfg.BaseURL()),
+		larkws.WithLogLevel(larkcore.LogLevelWarn),
+		larkws.WithOnReady(func() {
+			b.logger.Printf("feishu long connection ready (app=%s domain=%s)", b.cfg.AppID, b.cfg.Domain)
+		}),
+		larkws.WithOnReconnecting(func() { b.logger.Printf("feishu long connection reconnecting") }),
+		larkws.WithOnReconnected(func() { b.logger.Printf("feishu long connection reconnected") }),
+		larkws.WithOnDisconnected(func() { b.logger.Printf("feishu long connection disconnected") }),
+		larkws.WithOnError(func(err error) { b.logger.Printf("feishu long connection error: %v", err) }),
+	)
+	err := wsClient.Start(b.rootCtx)
+	b.shutdown()
+	return err
+}
+
+func (b *Bridge) shutdown() {
+	b.cancelRoot()
+	done := make(chan struct{})
+	go func() {
+		b.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		b.logger.Printf("shutdown: timed out waiting for conversation workers")
+	}
+}
+
+func (b *Bridge) onMessageEvent(ctx context.Context, e *larkim.P2MessageReceiveV1) error {
+	msg := messageFromEvent(e)
+	if msg == nil {
+		return nil
+	}
+	go b.handleMessage(msg)
+	return nil
+}
+
+func (b *Bridge) onCardAction(ctx context.Context, e *larkcallback.CardActionTriggerEvent) (*larkcallback.CardActionTriggerResponse, error) {
+	if e == nil || e.Event == nil || e.Event.Action == nil {
+		return &larkcallback.CardActionTriggerResponse{}, nil
+	}
+	value := e.Event.Action.Value
+	action, _ := value["action"].(string)
+	if action != card.StopAction {
+		return &larkcallback.CardActionTriggerResponse{}, nil
+	}
+	key, _ := value["key"].(string)
+	stopped := false
+	if conv := b.lookupConversation(key); conv != nil {
+		stopped = conv.sess.Cancel()
+	}
+	content := "当前没有进行中的处理。"
+	if stopped {
+		content = "已停止。"
+	}
+	return &larkcallback.CardActionTriggerResponse{
+		Toast: &larkcallback.Toast{Type: "info", Content: content},
+	}, nil
+}
+
+func (b *Bridge) claim(messageID string) bool {
+	if messageID == "" {
+		return true
+	}
+	now := time.Now().UnixMilli()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.seen[messageID]; exists {
+		return false
+	}
+	b.seen[messageID] = now
+	if len(b.seen) > 1000 {
+		for id, ts := range b.seen {
+			if now-ts > 10*60*1000 {
+				delete(b.seen, id)
+			}
+		}
+	}
+	return true
+}
+
+func (b *Bridge) handleMessage(msg *feishu.Message) {
+	if msg.SenderType != "" && msg.SenderType != "user" {
+		b.debugf("ignore %s sender message=%s", msg.SenderType, msg.MessageID)
+		return
+	}
+	if !b.claim(msg.MessageID) {
+		b.debugf("duplicate message ignored: %s", msg.MessageID)
+		return
+	}
+	if msg.ChatType == "group" {
+		mentioned := msg.IsMentioned(b.botOpenID)
+		if b.cfg.GroupPolicy != "open" && !mentioned {
+			b.debugf("group message ignored (not mentioned): %s", msg.MessageID)
+			return
+		}
+	}
+
+	// Acknowledge receipt with one emoji reaction before processing.
+	b.reactReceived(msg.MessageID)
+
+	text, err := feishu.ParseContent(msg, b.botOpenID)
+	if err != nil {
+		b.replyText(msg.MessageID, err.Error())
+		return
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		// A bare @mention in a group with no text: prompt the agent with a
+		// short acknowledgment request rather than dropping the message.
+		text = "你好"
+	}
+	b.debugf("message %s key=%s chat=%s type=%s len=%d", msg.MessageID, feishu.ConversationKey(msg), msg.ChatType, msg.MsgType, len(text))
+
+	key := feishu.ConversationKey(msg)
+
+	// Immediate commands, handled even while a turn runs.
+	if strings.TrimSpace(text) == "/stop" {
+		if conv := b.lookupConversation(key); conv != nil && conv.sess.Cancel() {
+			b.replyText(msg.MessageID, "已发送停止请求。")
+		} else {
+			b.replyText(msg.MessageID, "当前没有进行中的处理。")
+		}
+		return
+	}
+	if strings.TrimSpace(text) == "/status" {
+		b.replyText(msg.MessageID, b.statusText(key))
+		return
+	}
+	if text == "/help" || text == "/commands" {
+		b.replyText(msg.MessageID, helpText)
+		return
+	}
+
+	conv := b.getConversation(key)
+	if strings.TrimSpace(text) == "/new" {
+		conv.sess.Cancel()
+		b.enqueue(conv, job{kind: jobReset, msg: msg})
+		return
+	}
+	if strings.HasPrefix(text, "/workspace") {
+		rest := strings.TrimSpace(strings.TrimPrefix(text, "/workspace"))
+		if rest == "" {
+			b.replyText(msg.MessageID, "当前工作区："+conv.sess.Status().Workspace+"\n用法：/workspace <目录路径>")
+			return
+		}
+		abs, err := filepath.Abs(rest)
+		if err != nil {
+			b.replyText(msg.MessageID, "无效路径："+err.Error())
+			return
+		}
+		if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+			b.replyText(msg.MessageID, "目录不存在："+abs)
+			return
+		}
+		conv.sess.Cancel()
+		b.enqueue(conv, job{kind: jobWorkspace, msg: msg, workspace: abs})
+		return
+	}
+
+	b.enqueue(conv, job{kind: jobPrompt, msg: msg, text: text})
+}
+
+func (b *Bridge) enqueue(conv *conversation, j job) {
+	select {
+	case conv.jobs <- j:
+	default:
+		b.replyText(j.msg.MessageID, "消息排队已满，请稍后再试。")
+	}
+}
+
+func (b *Bridge) lookupConversation(key string) *conversation {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.convs[key]
+}
+
+func (b *Bridge) getConversation(key string) *conversation {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if conv, ok := b.convs[key]; ok {
+		return conv
+	}
+	workspace := b.cfg.Workspace
+	if saved := b.store.Get(key); saved.Workspace != "" {
+		workspace = saved.Workspace
+	}
+	keyForLog := key
+	logf := func(format string, args ...any) {
+		b.logger.Printf("[%s] "+format, append([]any{keyForLog}, args...)...)
+	}
+	debugf := func(format string, args ...any) {
+		if b.cfg.Debug {
+			b.logger.Printf("debug [%s] "+format, append([]any{keyForLog}, args...)...)
+		}
+	}
+	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionMode, b.store, logf, debugf)
+	conv := &conversation{
+		key:  key,
+		sess: sess,
+		jobs: make(chan job, 16),
+	}
+	b.convs[key] = conv
+	b.wg.Add(1)
+	go b.runWorker(conv)
+	return conv
+}
+
+func (b *Bridge) runWorker(conv *conversation) {
+	defer b.wg.Done()
+	defer conv.sess.Close()
+	for {
+		select {
+		case <-b.rootCtx.Done():
+			return
+		case j := <-conv.jobs:
+			switch j.kind {
+			case jobPrompt:
+				b.processPrompt(b.rootCtx, conv, j.msg, j.text)
+			case jobReset:
+				conv.sess.Reset(b.rootCtx)
+				b.replyText(j.msg.MessageID, "已开始新会话。")
+			case jobWorkspace:
+				conv.sess.Reset(b.rootCtx)
+				conv.sess.SetWorkspace(j.workspace)
+				b.replyText(j.msg.MessageID, fmt.Sprintf("已切换工作区：%s\n下一条消息将使用新工作区并创建新会话。", j.workspace))
+			}
+		}
+	}
+}
+
+func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *feishu.Message, text string) {
+	runID := fmt.Sprintf("%d", time.Now().UnixNano())
+	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.logger.Printf)
+	rep.Start(ctx)
+
+	result, err := conv.sess.Prompt(ctx, text, rep.Append)
+	finishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err != nil {
+		if ctx.Err() != nil {
+			rep.Finish(finishCtx, "", card.StatusStopped, "")
+			return
+		}
+		b.logger.Printf("[%s] prompt failed: %v", conv.key, err)
+		rep.Finish(finishCtx, "", card.StatusFailed, err.Error())
+		return
+	}
+	switch result.StopReason {
+	case "cancelled":
+		rep.Finish(finishCtx, "", card.StatusStopped, "")
+	case "end_turn", "max_tokens", "":
+		rep.Finish(finishCtx, "", card.StatusDone, "")
+	default:
+		rep.Finish(finishCtx, "", card.StatusFailed, "停止原因: "+result.StopReason)
+	}
+}
+
+func (b *Bridge) reactReceived(messageID string) {
+	emoji := strings.TrimSpace(b.cfg.ReactEmoji)
+	if emoji == "" || strings.EqualFold(emoji, "none") || strings.EqualFold(emoji, "off") {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := b.feishu.AddReaction(ctx, messageID, emoji); err != nil {
+			b.debugf("add reaction %q to %s failed: %v", emoji, messageID, err)
+		}
+	}()
+}
+
+func (b *Bridge) replyText(messageID, text string) {
+	content, _ := json.Marshal(map[string]string{"text": text})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := b.feishu.Reply(ctx, messageID, "text", string(content)); err != nil {
+		b.logger.Printf("reply text failed: %v", err)
+	}
+}
+
+func (b *Bridge) statusText(key string) string {
+	conv := b.lookupConversation(key)
+	workspace := b.cfg.Workspace
+	sessionID := "-"
+	model := "-"
+	busy := false
+	queued := 0
+	if conv != nil {
+		st := conv.sess.Status()
+		workspace = st.Workspace
+		if st.SessionID != "" {
+			sessionID = st.SessionID
+		}
+		if st.Model != "" {
+			if st.Provider != "" {
+				model = st.Provider + "/" + st.Model
+			} else {
+				model = st.Model
+			}
+		}
+		busy = st.Busy
+		queued = len(conv.jobs)
+	} else if saved := b.store.Get(key); saved.SessionID != "" {
+		sessionID = saved.SessionID
+	}
+	stateText := "空闲"
+	if busy {
+		stateText = "处理中"
+	}
+	return fmt.Sprintf("会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）", key, workspace, sessionID, model, stateText, queued)
+}
+
+const helpText = `/new — 新建会话（清除当前 fx 会话绑定）
+/stop — 停止当前回复
+/status — 查看会话、工作区和模型
+/workspace <目录> — 切换工作区（会重置当前会话）
+/help — 显示帮助
+
+直接发送文字即可与 fx 对话。`
+
+func messageFromEvent(e *larkim.P2MessageReceiveV1) *feishu.Message {
+	if e == nil || e.Event == nil || e.Event.Message == nil {
+		return nil
+	}
+	str := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	m := e.Event.Message
+	msg := &feishu.Message{
+		MessageID: str(m.MessageId),
+		ChatID:    str(m.ChatId),
+		ChatType:  str(m.ChatType),
+		ThreadID:  str(m.ThreadId),
+		RootID:    str(m.RootId),
+		ParentID:  str(m.ParentId),
+		MsgType:   str(m.MessageType),
+		Content:   str(m.Content),
+	}
+	if e.Event.Sender != nil {
+		msg.SenderType = str(e.Event.Sender.SenderType)
+		if e.Event.Sender.SenderId != nil {
+			msg.SenderOpenID = str(e.Event.Sender.SenderId.OpenId)
+		}
+	}
+	for _, item := range m.Mentions {
+		if item == nil {
+			continue
+		}
+		mention := feishu.Mention{
+			Key:           str(item.Key),
+			Name:          str(item.Name),
+			MentionedType: str(item.MentionedType),
+		}
+		if item.Id != nil {
+			mention.OpenID = str(item.Id.OpenId)
+			mention.UnionID = str(item.Id.UnionId)
+			mention.UserID = str(item.Id.UserId)
+		}
+		msg.Mentions = append(msg.Mentions, mention)
+	}
+	if msg.MessageID == "" {
+		return nil
+	}
+	return msg
+}

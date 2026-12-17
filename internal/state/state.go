@@ -1,0 +1,111 @@
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// Conversation is the persisted per-conversation binding.
+type Conversation struct {
+	SessionID string `json:"sessionId,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
+	UpdatedAt int64  `json:"updatedAt,omitempty"`
+}
+
+type fileState struct {
+	Conversations map[string]Conversation `json:"conversations"`
+}
+
+// Store keeps conversation -> fx session bindings on disk.
+type Store struct {
+	path string
+	mu   sync.Mutex
+	data fileState
+}
+
+func Open(path string) (*Store, error) {
+	s := &Store{
+		path: path,
+		data: fileState{Conversations: map[string]Conversation{}},
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s, nil
+		}
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return s, nil
+	}
+	if err := json.Unmarshal(raw, &s.data); err != nil {
+		return nil, err
+	}
+	if s.data.Conversations == nil {
+		s.data.Conversations = map[string]Conversation{}
+	}
+	return s, nil
+}
+
+func (s *Store) Get(key string) Conversation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.data.Conversations[key]
+}
+
+func (s *Store) Set(key string, conv Conversation) error {
+	s.mu.Lock()
+	conv.UpdatedAt = time.Now().UnixMilli()
+	s.data.Conversations[key] = conv
+	err := s.saveLocked()
+	s.mu.Unlock()
+	return err
+}
+
+func (s *Store) DeleteSession(key string) error {
+	s.mu.Lock()
+	conv, ok := s.data.Conversations[key]
+	if ok {
+		conv.SessionID = ""
+		conv.UpdatedAt = time.Now().UnixMilli()
+		s.data.Conversations[key] = conv
+	}
+	err := s.saveLocked()
+	s.mu.Unlock()
+	return err
+}
+
+func (s *Store) saveLocked() error {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(s.data, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".state-*.json")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, s.path)
+}

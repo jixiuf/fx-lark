@@ -1,0 +1,308 @@
+package feishu
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Client is a small raw-HTTP Feishu/Lark OpenAPI client, covering tenant token
+// acquisition, message replies/patches and the CardKit streaming-card API.
+type Client struct {
+	appID     string
+	appSecret string
+	baseURL   string
+	http      *http.Client
+
+	mu        sync.Mutex
+	token     string
+	tokenExp  time.Time
+	botOpenID string
+}
+
+func NewClient(appID, appSecret, baseURL string) *Client {
+	return &Client{
+		appID:     appID,
+		appSecret: appSecret,
+		baseURL:   strings.TrimRight(baseURL, "/"),
+		http:      &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+type apiEnvelope struct {
+	Code int             `json:"code"`
+	Msg  string          `json:"msg"`
+	Data json.RawMessage `json:"data"`
+}
+
+func (c *Client) Token(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	if c.token != "" && time.Now().Before(c.tokenExp.Add(-time.Minute)) {
+		token := c.token
+		c.mu.Unlock()
+		return token, nil
+	}
+	c.mu.Unlock()
+
+	body := map[string]string{"app_id": c.appID, "app_secret": c.appSecret}
+	raw, err := c.postJSON(ctx, http.MethodPost, "/open-apis/auth/v3/tenant_access_token/internal", body, "")
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Code              int    `json:"code"`
+		Msg               string `json:"msg"`
+		TenantAccessToken string `json:"tenant_access_token"`
+		Expire            int    `json:"expire"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("parse token response: %w", err)
+	}
+	if resp.Code != 0 || resp.TenantAccessToken == "" {
+		return "", fmt.Errorf("tenant_access_token failed: code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	expire := resp.Expire
+	if expire <= 0 {
+		expire = 7200
+	}
+	c.mu.Lock()
+	c.token = resp.TenantAccessToken
+	c.tokenExp = time.Now().Add(time.Duration(expire) * time.Second)
+	c.mu.Unlock()
+	return resp.TenantAccessToken, nil
+}
+
+// BotOpenID fetches and caches the bot's own open_id.
+func (c *Client) BotOpenID(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	if c.botOpenID != "" {
+		id := c.botOpenID
+		c.mu.Unlock()
+		return id, nil
+	}
+	c.mu.Unlock()
+
+	raw, err := c.doAPI(ctx, http.MethodGet, "/open-apis/bot/v3/info", nil, true)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Bot struct {
+			OpenID string `json:"open_id"`
+		} `json:"bot"`
+		Data struct {
+			Bot struct {
+				OpenID string `json:"open_id"`
+			} `json:"bot"`
+			OpenID string `json:"open_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("parse bot info: %w", err)
+	}
+	id := resp.Bot.OpenID
+	if id == "" {
+		id = resp.Data.Bot.OpenID
+	}
+	if id == "" {
+		id = resp.Data.OpenID
+	}
+	if id == "" {
+		return "", fmt.Errorf("bot/v3/info missing open_id")
+	}
+	c.mu.Lock()
+	c.botOpenID = id
+	c.mu.Unlock()
+	return id, nil
+}
+
+// AddReaction adds an emoji reaction to a message (used as a "received" ack).
+func (c *Client) AddReaction(ctx context.Context, messageID, emojiType string) error {
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions"
+	body := map[string]any{
+		"reaction_type": map[string]any{"emoji_type": emojiType},
+	}
+	_, err := c.doAPI(ctx, http.MethodPost, path, body, true)
+	return err
+}
+
+// Reply sends a message replying to messageID and returns the new message id.
+func (c *Client) Reply(ctx context.Context, messageID, msgType, content string) (string, error) {
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reply"
+	body := map[string]any{
+		"msg_type": msgType,
+		"content":  content,
+	}
+	raw, err := c.doAPI(ctx, http.MethodPost, path, body, true)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		MessageID string `json:"message_id"`
+	}
+	_ = json.Unmarshal(raw, &resp)
+	return resp.MessageID, nil
+}
+
+// PatchMessage updates the content of a message previously sent by the bot.
+func (c *Client) PatchMessage(ctx context.Context, messageID, content string) error {
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID)
+	body := map[string]any{"content": content}
+	_, err := c.doAPI(ctx, http.MethodPatch, path, body, true)
+	return err
+}
+
+// CreateCard creates a CardKit card and returns its card_id.
+func (c *Client) CreateCard(ctx context.Context, card map[string]any) (string, error) {
+	cardJSON, err := json.Marshal(card)
+	if err != nil {
+		return "", err
+	}
+	body := map[string]any{
+		"type": "card_json",
+		"data": string(cardJSON),
+	}
+	raw, err := c.doAPI(ctx, http.MethodPost, "/open-apis/cardkit/v1/cards", body, true)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		CardID string `json:"card_id"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("parse create card: %w", err)
+	}
+	if resp.CardID == "" {
+		return "", fmt.Errorf("create card: missing card_id")
+	}
+	return resp.CardID, nil
+}
+
+// ReplyCard replies to messageID with an existing CardKit card entity.
+func (c *Client) ReplyCard(ctx context.Context, messageID, cardID string) (string, error) {
+	content, err := json.Marshal(map[string]any{
+		"type": "card",
+		"data": map[string]any{"card_id": cardID},
+	})
+	if err != nil {
+		return "", err
+	}
+	return c.Reply(ctx, messageID, "interactive", string(content))
+}
+
+// PutCardContent pushes the full streaming text of a CardKit card's content element.
+func (c *Client) PutCardContent(ctx context.Context, cardID, text string, seq int) error {
+	path := "/open-apis/cardkit/v1/cards/" + url.PathEscape(cardID) + "/elements/content/content"
+	body := map[string]any{
+		"content":  text,
+		"sequence": seq,
+		"uuid":     fmt.Sprintf("%s_%d", cardID, seq),
+	}
+	_, err := c.doAPI(ctx, http.MethodPut, path, body, true)
+	return err
+}
+
+// CloseCardStreaming disables streaming_mode and sets a summary.
+func (c *Client) CloseCardStreaming(ctx context.Context, cardID, summary string, seq int) error {
+	settings, err := json.Marshal(map[string]any{
+		"config": map[string]any{
+			"streaming_mode": false,
+			"summary":        map[string]any{"content": summary},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	path := "/open-apis/cardkit/v1/cards/" + url.PathEscape(cardID) + "/settings"
+	body := map[string]any{
+		"settings": string(settings),
+		"sequence": seq,
+		"uuid":     fmt.Sprintf("c_%s_%d", cardID, seq),
+	}
+	_, err = c.doAPI(ctx, http.MethodPatch, path, body, true)
+	return err
+}
+
+// UpdateCard replaces the whole CardKit card content.
+func (c *Client) UpdateCard(ctx context.Context, cardID string, card map[string]any, seq int) error {
+	cardJSON, err := json.Marshal(card)
+	if err != nil {
+		return err
+	}
+	body := map[string]any{
+		"card": map[string]any{
+			"type": "card_json",
+			"data": string(cardJSON),
+		},
+		"sequence": seq,
+		"uuid":     fmt.Sprintf("u_%s_%d", cardID, seq),
+	}
+	path := "/open-apis/cardkit/v1/cards/" + url.PathEscape(cardID)
+	_, err = c.doAPI(ctx, http.MethodPut, path, body, true)
+	return err
+}
+
+func (c *Client) doAPI(ctx context.Context, method, path string, body any, auth bool) (json.RawMessage, error) {
+	token := ""
+	if auth {
+		var err error
+		token, err = c.Token(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	raw, err := c.postJSON(ctx, method, path, body, token)
+	if err != nil {
+		return nil, err
+	}
+	var env apiEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("%s %s: parse response: %w", method, path, err)
+	}
+	if env.Code != 0 {
+		return nil, fmt.Errorf("%s %s: code=%d msg=%s", method, path, env.Code, env.Msg)
+	}
+	if len(env.Data) > 0 {
+		return env.Data, nil
+	}
+	return raw, nil
+}
+
+func (c *Client) postJSON(ctx context.Context, method, path string, body any, bearer string) ([]byte, error) {
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d for %s: %s", resp.StatusCode, path, strings.TrimSpace(string(raw)))
+	}
+	return raw, nil
+}

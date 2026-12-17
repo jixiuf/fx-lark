@@ -1,0 +1,69 @@
+package feishu
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestClientCardAndReplyFlow(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "tenant_access_token": "tok", "expire": 7200})
+		case "/open-apis/bot/v3/info":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "bot": map[string]any{"open_id": "ou_bot"}})
+		case "/open-apis/cardkit/v1/cards":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"card_id": "card_1"}})
+		case "/open-apis/im/v1/messages/om_in/reply":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"message_id": "om_out"}})
+		case "/open-apis/im/v1/messages/om_in/reactions":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"reaction_id": "r_1"}})
+		default:
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient("app", "secret", srv.URL)
+	ctx := context.Background()
+
+	botID, err := c.BotOpenID(ctx)
+	if err != nil || botID != "ou_bot" {
+		t.Fatalf("BotOpenID = %q, %v", botID, err)
+	}
+	cardID, err := c.CreateCard(ctx, map[string]any{"schema": "2.0"})
+	if err != nil || cardID != "card_1" {
+		t.Fatalf("CreateCard = %q, %v", cardID, err)
+	}
+	msgID, err := c.ReplyCard(ctx, "om_in", cardID)
+	if err != nil || msgID != "om_out" {
+		t.Fatalf("ReplyCard = %q, %v", msgID, err)
+	}
+	if err := c.AddReaction(ctx, "om_in", "Get"); err != nil {
+		t.Fatalf("AddReaction: %v", err)
+	}
+	if err := c.PutCardContent(ctx, cardID, "hi", 2); err != nil {
+		t.Fatalf("PutCardContent: %v", err)
+	}
+	if err := c.CloseCardStreaming(ctx, cardID, "hi", 3); err != nil {
+		t.Fatalf("CloseCardStreaming: %v", err)
+	}
+	if err := c.UpdateCard(ctx, cardID, map[string]any{"schema": "2.0"}, 4); err != nil {
+		t.Fatalf("UpdateCard: %v", err)
+	}
+	if len(paths) == 0 {
+		t.Fatal("no requests recorded")
+	}
+	t.Logf("paths: %s", strings.Join(paths, ", "))
+}
+
+func io_WriteJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
