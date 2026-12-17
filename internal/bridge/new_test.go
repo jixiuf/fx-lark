@@ -131,6 +131,35 @@ func TestImagePromptAttachments(t *testing.T) {
 	}
 }
 
+func TestMergeForwardQuotedAndDirect(t *testing.T) {
+	b, _, _ := newTestBridge(t)
+	quoted := &feishu.Message{
+		MessageID: "om_q_merge",
+		ParentID:  "om_merge_quote",
+		ChatType:  "p2p",
+		MsgType:   "text",
+		Content:   `{"text":"总结一下"}`,
+	}
+	text, images := b.buildPrompt(context.Background(), quoted, "总结一下")
+	if !strings.Contains(text, "合并转发消息（2 条）") || !strings.Contains(text, "第一条消息") || !strings.Contains(text, "[图片]") || !strings.Contains(text, "总结一下") {
+		t.Fatalf("quoted merge prompt = %q", text)
+	}
+	if len(images) != 1 || images[0].MimeType != "image/png" {
+		t.Fatalf("quoted merge images = %+v", images)
+	}
+
+	direct := &feishu.Message{
+		MessageID: "om_merge_quote",
+		ChatType:  "p2p",
+		MsgType:   "merge_forward",
+		Content:   `{"content":"[Merged and Forwarded Message]"}`,
+	}
+	directText, directImages := b.buildPrompt(context.Background(), direct, "用户发送了一条合并转发消息")
+	if !strings.Contains(directText, "合并转发消息（2 条）") || !strings.Contains(directText, "第一条消息") || len(directImages) != 1 {
+		t.Fatalf("direct merge prompt = %q images=%d", directText, len(directImages))
+	}
+}
+
 func TestGroupNewWithoutMention(t *testing.T) {
 	if _, err := exec.LookPath("fx"); err != nil {
 		t.Skip("fx binary not in PATH")

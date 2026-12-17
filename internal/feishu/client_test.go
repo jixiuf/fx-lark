@@ -32,6 +32,14 @@ func TestClientCardAndReplyFlow(t *testing.T) {
 					"body":       map[string]any{"content": `{"text":"被引用的原文"}`},
 				}},
 			}})
+		case "/open-apis/im/v1/messages/om_merge":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{
+				"items": []any{
+					map[string]any{"message_id": "om_merge", "msg_type": "merge_forward", "body": map[string]any{"content": `{"content":"[Merged and Forwarded Message]"}`}},
+					map[string]any{"message_id": "om_sub1", "upper_message_id": "om_merge", "msg_type": "text", "body": map[string]any{"content": `{"text":"第一条"}`}},
+					map[string]any{"message_id": "om_sub2", "upper_message_id": "om_merge", "msg_type": "image", "body": map[string]any{"content": `{"image_key":"img_sub"}`}},
+				},
+			}})
 		case "/open-apis/im/v1/messages/om_img/resources/img_key":
 			if r.URL.Query().Get("type") != "image" {
 				w.WriteHeader(http.StatusBadRequest)
@@ -70,6 +78,13 @@ func TestClientCardAndReplyFlow(t *testing.T) {
 	imgData, mimeType, err := c.GetMessageResource(ctx, "om_img", "img_key", "image")
 	if err != nil || string(imgData) != "PNGDATA" || mimeType != "image/png" {
 		t.Fatalf("GetMessageResource = %q, %q, %v", imgData, mimeType, err)
+	}
+	merged, err := c.GetMessage(ctx, "om_merge")
+	if err != nil || merged.MsgType != "merge_forward" || len(merged.Children) != 2 {
+		t.Fatalf("GetMessage merge = %+v, %v", merged, err)
+	}
+	if merged.Children[0].MsgType != "text" || merged.Children[1].MsgType != "image" {
+		t.Fatalf("merge children = %+v", merged.Children)
 	}
 	if err := c.PutCardContent(ctx, cardID, "hi", 2); err != nil {
 		t.Fatalf("PutCardContent: %v", err)

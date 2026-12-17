@@ -123,17 +123,22 @@ func (c *Client) BotOpenID(ctx context.Context) (string, error) {
 	return id, nil
 }
 
-// FetchedMessage is a message returned by the get-message API.
+// FetchedMessage is a message returned by the get-message API. For
+// merge_forward messages, the API also returns the nested sub-messages, which
+// are assembled into Children (preserving API order).
 type FetchedMessage struct {
-	MessageID string
-	MsgType   string
-	Content   string
-	Deleted   bool
+	MessageID      string
+	MsgType        string
+	Content        string
+	Deleted        bool
+	UpperMessageID string
+	Children       []FetchedMessage
 }
 
 // GetMessage fetches one message's type and content. It is used to resolve
-// the quoted message referenced by parent_id/root_id, since Feishu message
-// receive events do not include the quoted message body.
+// the quoted message referenced by parent_id/root_id and to expand
+// merge_forward messages, since Feishu message receive events do not include
+// the quoted message body.
 func (c *Client) GetMessage(ctx context.Context, messageID string) (*FetchedMessage, error) {
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID)
 	raw, err := c.doAPI(ctx, http.MethodGet, path, nil, true)
@@ -142,10 +147,11 @@ func (c *Client) GetMessage(ctx context.Context, messageID string) (*FetchedMess
 	}
 	var resp struct {
 		Items []struct {
-			MessageID string `json:"message_id"`
-			MsgType   string `json:"msg_type"`
-			Deleted   bool   `json:"deleted"`
-			Body      struct {
+			MessageID      string `json:"message_id"`
+			MsgType        string `json:"msg_type"`
+			Deleted        bool   `json:"deleted"`
+			UpperMessageID string `json:"upper_message_id"`
+			Body           struct {
 				Content string `json:"content"`
 			} `json:"body"`
 		} `json:"items"`
@@ -156,13 +162,67 @@ func (c *Client) GetMessage(ctx context.Context, messageID string) (*FetchedMess
 	if len(resp.Items) == 0 {
 		return nil, fmt.Errorf("message %s not found", messageID)
 	}
-	item := resp.Items[0]
-	return &FetchedMessage{
-		MessageID: item.MessageID,
-		MsgType:   item.MsgType,
-		Content:   item.Body.Content,
-		Deleted:   item.Deleted,
-	}, nil
+
+	type node struct {
+		msg      FetchedMessage
+		children []*node
+	}
+	nodes := make([]*node, 0, len(resp.Items))
+	byID := make(map[string]*node, len(resp.Items))
+	var requested *node
+	for _, item := range resp.Items {
+		n := &node{msg: FetchedMessage{
+			MessageID:      item.MessageID,
+			MsgType:        item.MsgType,
+			Content:        item.Body.Content,
+			Deleted:        item.Deleted,
+			UpperMessageID: item.UpperMessageID,
+		}}
+		nodes = append(nodes, n)
+		if item.MessageID != "" {
+			byID[item.MessageID] = n
+		}
+		if item.MessageID == messageID {
+			requested = n
+		}
+	}
+	root := requested
+	if root == nil {
+		for _, n := range nodes {
+			if n.msg.MsgType == "merge_forward" {
+				root = n
+				break
+			}
+		}
+	}
+	if root == nil {
+		root = nodes[0]
+	}
+	for _, n := range nodes {
+		if n == root {
+			continue
+		}
+		parent := byID[n.msg.UpperMessageID]
+		if parent == nil || parent == n {
+			parent = root
+		}
+		parent.children = append(parent.children, n)
+	}
+	seen := make(map[*node]bool, len(nodes))
+	var convert func(*node) FetchedMessage
+	convert = func(n *node) FetchedMessage {
+		seen[n] = true
+		out := n.msg
+		for _, child := range n.children {
+			if seen[child] {
+				continue
+			}
+			out.Children = append(out.Children, convert(child))
+		}
+		return out
+	}
+	result := convert(root)
+	return &result, nil
 }
 
 const maxResourceBytes = 20 << 20

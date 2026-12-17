@@ -92,6 +92,9 @@ func ParseContent(m *Message, botOpenID string) (string, error) {
 	case "image":
 		// Image content is attached to the prompt as an image block.
 		return "", nil
+	case "merge_forward":
+		// Content is expanded from the message-detail API at prompt time.
+		return "", nil
 	case "interactive":
 		return "[interactive]\n" + truncate(m.Content, 1500), nil
 	default:

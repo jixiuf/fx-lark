@@ -394,9 +394,12 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	}
 
 	if text == "" {
-		if len(feishu.ExtractImageKeys(msg)) > 0 {
+		switch {
+		case msg.MsgType == "merge_forward":
+			text = "用户发送了一条合并转发消息"
+		case len(feishu.ExtractImageKeys(msg)) > 0:
 			text = "用户发送了一张图片"
-		} else {
+		default:
 			// A bare @mention in a group with no text: prompt the agent with a
 			// short acknowledgment request rather than dropping the message.
 			text = "你好"
@@ -542,11 +545,29 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	}
 }
 
-// buildPrompt resolves quoted messages/images and image attachments into a
-// prompt text plus ACP image blocks. Feishu message receive events carry only
-// parent_id/root_id and image_key, not the content itself.
+// buildPrompt resolves quoted/merge-forward messages and images into prompt
+// text plus ACP image blocks. Feishu message receive events carry only
+// parent_id/root_id, image_key and a merge_forward placeholder, not the
+// content itself.
 func (b *Bridge) buildPrompt(ctx context.Context, msg *feishu.Message, text string) (string, []fxsession.Image) {
 	currentImages := b.fetchMessageImages(ctx, msg.MessageID, feishu.ExtractImageKeys(msg))
+
+	if msg.MsgType == "merge_forward" {
+		fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		info, err := b.feishu.GetMessage(fetchCtx, msg.MessageID)
+		cancel()
+		if err != nil {
+			b.debugf("fetch merge_forward message %s failed: %v", msg.MessageID, err)
+			return text, currentImages
+		}
+		expanded, mergeImages := b.expandQuotedMessage(ctx, info)
+		if expanded != "" {
+			b.debugf("expanded merge_forward message %s text_len=%d images=%d", msg.MessageID, len(expanded), len(mergeImages))
+			return expanded, append(mergeImages, currentImages...)
+		}
+		return text, currentImages
+	}
+
 	promptText := text
 	images := currentImages
 
@@ -555,15 +576,16 @@ func (b *Bridge) buildPrompt(ctx context.Context, msg *feishu.Message, text stri
 		quoteID = msg.RootID
 	}
 	if quoteID != "" && quoteID != msg.MessageID {
-		fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		info, err := b.feishu.GetMessage(fetchCtx, quoteID)
 		cancel()
 		if err != nil {
 			b.debugf("fetch quoted message %s failed: %v", quoteID, err)
 		} else {
-			quoted := quotedMessageText(info)
-			quotedKeys := feishu.ExtractImageKeys(&feishu.Message{MsgType: info.MsgType, Content: info.Content})
-			quoteImages := b.fetchMessageImages(ctx, quoteID, quotedKeys)
+			if info.MessageID == "" {
+				info.MessageID = quoteID
+			}
+			quoted, quoteImages := b.expandQuotedMessage(ctx, info)
 			if quoted != "" || len(quoteImages) > 0 {
 				if quoted == "" {
 					quoted = "用户引用了图片"
@@ -575,6 +597,96 @@ func (b *Bridge) buildPrompt(ctx context.Context, msg *feishu.Message, text stri
 		}
 	}
 	return promptText, images
+}
+
+// expandQuotedMessage renders a fetched message, expanding merge_forward
+// children into readable lines and collecting their images.
+func (b *Bridge) expandQuotedMessage(ctx context.Context, info *feishu.FetchedMessage) (string, []fxsession.Image) {
+	if info == nil {
+		return "", nil
+	}
+	if info.MsgType != "merge_forward" {
+		return b.renderFetchedMessage(ctx, info)
+	}
+	if len(info.Children) == 0 {
+		return "[合并转发消息：无可见内容]", nil
+	}
+	var lines []string
+	var images []fxsession.Image
+	lines = append(lines, fmt.Sprintf("合并转发消息（%d 条）：", countLeafMessages(info.Children)))
+	var walk func(children []feishu.FetchedMessage, depth int)
+	walk = func(children []feishu.FetchedMessage, depth int) {
+		indent := strings.Repeat("  ", depth)
+		for _, child := range children {
+			if child.MsgType == "merge_forward" {
+				lines = append(lines, indent+"- [合并转发消息]")
+				walk(child.Children, depth+1)
+				continue
+			}
+			text, imgs := b.renderFetchedMessage(ctx, &child)
+			if text == "" {
+				text = "[" + child.MsgType + " 消息]"
+			}
+			lines = append(lines, indentMultiline(text, indent+"- ", indent+"  "))
+			images = append(images, imgs...)
+		}
+	}
+	walk(info.Children, 0)
+	return strings.Join(lines, "\n"), images
+}
+
+func countLeafMessages(children []feishu.FetchedMessage) int {
+	count := 0
+	for _, child := range children {
+		if child.MsgType == "merge_forward" {
+			count += countLeafMessages(child.Children)
+		} else {
+			count++
+		}
+	}
+	return count
+}
+
+func indentMultiline(text, firstPrefix, restPrefix string) string {
+	parts := strings.Split(text, "\n")
+	for i := range parts {
+		if i == 0 {
+			parts[i] = firstPrefix + parts[i]
+		} else {
+			parts[i] = restPrefix + parts[i]
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (b *Bridge) renderFetchedMessage(ctx context.Context, m *feishu.FetchedMessage) (string, []fxsession.Image) {
+	if m == nil {
+		return "", nil
+	}
+	if m.Deleted {
+		return "[已撤回消息]", nil
+	}
+	msgLike := &feishu.Message{MessageID: m.MessageID, MsgType: m.MsgType, Content: m.Content}
+	images := b.fetchMessageImages(ctx, m.MessageID, feishu.ExtractImageKeys(msgLike))
+	if m.MsgType == "image" {
+		return "[图片]", images
+	}
+	parsed, err := feishu.ParseContent(msgLike, "")
+	if err == nil {
+		return strings.TrimSpace(parsed), images
+	}
+	switch m.MsgType {
+	case "file":
+		return "[文件]", images
+	case "audio":
+		return "[语音]", images
+	case "media":
+		return "[视频]", images
+	case "sticker":
+		return "[表情]", images
+	default:
+		return "[" + m.MsgType + " 消息]", images
+	}
 }
 
 func (b *Bridge) fetchMessageImages(ctx context.Context, messageID string, keys []string) []fxsession.Image {
@@ -601,34 +713,6 @@ func (b *Bridge) fetchMessageImages(ctx context.Context, messageID string, keys 
 		b.debugf("attached image %s from %s mime=%s bytes=%d", key, messageID, mimeType, len(data))
 	}
 	return images
-}
-
-func quotedMessageText(info *feishu.FetchedMessage) string {
-	if info == nil {
-		return ""
-	}
-	if info.Deleted {
-		return "[引用的消息已撤回]"
-	}
-	if info.MsgType == "image" {
-		return "[图片]"
-	}
-	parsed, err := feishu.ParseContent(&feishu.Message{MsgType: info.MsgType, Content: info.Content}, "")
-	if err == nil {
-		return strings.TrimSpace(parsed)
-	}
-	switch info.MsgType {
-	case "file":
-		return "[文件]"
-	case "audio":
-		return "[语音]"
-	case "media":
-		return "[视频]"
-	case "sticker":
-		return "[表情]"
-	default:
-		return "[" + info.MsgType + " 消息]"
-	}
 }
 
 func (b *Bridge) reactReceived(messageID string) {

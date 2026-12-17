@@ -70,6 +70,14 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 					"body":       map[string]any{"content": `{"text":"被引用的原文"}`},
 				}},
 			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_merge_quote":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []any{
+					map[string]any{"message_id": "om_merge_quote", "msg_type": "merge_forward", "body": map[string]any{"content": `{"content":"[Merged and Forwarded Message]"}`}},
+					map[string]any{"message_id": "om_m1", "upper_message_id": "om_merge_quote", "msg_type": "text", "body": map[string]any{"content": `{"text":"第一条消息"}`}},
+					map[string]any{"message_id": "om_m2", "upper_message_id": "om_merge_quote", "msg_type": "image", "body": map[string]any{"content": `{"image_key":"img_merge"}`}},
+				},
+			}})
 		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_quote_img":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
 				"items": []any{map[string]any{
