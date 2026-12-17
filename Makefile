@@ -1,7 +1,9 @@
-.PHONY: build test live-test run
+.PHONY: build test live-test run install
 
 build:
 	go build -o fx-lark .
+install:build
+	cp -f fx-lark /usr/local/bin/
 
 test:
 	go vet ./...
