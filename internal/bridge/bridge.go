@@ -89,6 +89,9 @@ type Bridge struct {
 	profileMCP   caps.ProfileMCP
 	shadowHome   caps.ShadowHome
 	initErr      error
+
+	chatMu    sync.Mutex
+	chatCache map[string]feishu.ChatInfo
 }
 
 func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.Logger) *Bridge {
@@ -104,6 +107,7 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 		seen:         make(map[string]int64),
 		pendingByID:  make(map[string]*pendingQuestion),
 		pendingByKey: make(map[string]*pendingQuestion),
+		chatCache:    make(map[string]feishu.ChatInfo),
 	}
 	if cfg.Debug {
 		b.debugf = func(format string, args ...any) {
@@ -523,6 +527,9 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 
 	promptText, images := b.buildPrompt(ctx, msg, text)
 	promptText, images, injectedRootID := b.injectTopicRoot(ctx, conv, msg, promptText, images)
+	if meta := b.messageContextBlock(ctx, msg, injectedRootID); meta != "" {
+		promptText = meta + "\n\n" + promptText
+	}
 	result, err := conv.sess.Prompt(ctx, promptText, images, rep.Append)
 	if err == nil {
 		rootID := injectedRootID
@@ -619,6 +626,83 @@ func (b *Bridge) resolveTopicRootID(ctx context.Context, msg *feishu.Message) st
 		return msg.ParentID
 	}
 	return ""
+}
+
+// messageContextBlock gives fx the identifiers it needs to fetch Feishu
+// context itself without guessing the chat/thread/message.
+func (b *Bridge) messageContextBlock(ctx context.Context, msg *feishu.Message, topicRootID string) string {
+	if msg == nil || msg.MessageID == "" {
+		return ""
+	}
+	lines := []string{"[飞书消息上下文]", "message_id=" + msg.MessageID}
+	if msg.ChatID != "" {
+		lines = append(lines, "chat_id="+msg.ChatID)
+		if name, mode := b.chatName(ctx, msg.ChatID); name != "" || mode != "" {
+			if name != "" {
+				lines = append(lines, "chat_name="+name)
+			}
+			if mode != "" {
+				lines = append(lines, "chat_mode="+mode)
+			}
+		}
+	}
+	if msg.ChatType != "" {
+		lines = append(lines, "chat_type="+msg.ChatType)
+	}
+	if msg.SenderOpenID != "" {
+		lines = append(lines, "sender_open_id="+msg.SenderOpenID)
+	}
+	if msg.ThreadID != "" {
+		lines = append(lines, "thread_id="+msg.ThreadID)
+	}
+	if msg.RootID != "" {
+		lines = append(lines, "root_id="+msg.RootID)
+	}
+	if msg.ParentID != "" {
+		lines = append(lines, "parent_id="+msg.ParentID)
+	}
+	quoteID := msg.ParentID
+	if quoteID == "" {
+		quoteID = msg.RootID
+	}
+	if quoteID != "" && quoteID != msg.MessageID {
+		lines = append(lines, "quoted_message_id="+quoteID)
+	}
+	if topicRootID != "" {
+		lines = append(lines, "topic_root_id="+topicRootID)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (b *Bridge) chatName(ctx context.Context, chatID string) (name, mode string) {
+	b.chatMu.Lock()
+	if info, ok := b.chatCache[chatID]; ok {
+		b.chatMu.Unlock()
+		return info.Name, chatModeLabel(info)
+	}
+	b.chatMu.Unlock()
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	info, err := b.feishu.GetChat(fetchCtx, chatID)
+	cancel()
+	if err != nil {
+		b.debugf("fetch chat %s failed: %v", chatID, err)
+		return "", ""
+	}
+	b.chatMu.Lock()
+	b.chatCache[chatID] = *info
+	b.chatMu.Unlock()
+	return info.Name, chatModeLabel(*info)
+}
+
+func chatModeLabel(info feishu.ChatInfo) string {
+	if info.ChatMode == "" && info.GroupMessageType == "" {
+		return ""
+	}
+	if info.GroupMessageType != "" {
+		return info.ChatMode + "/" + info.GroupMessageType
+	}
+	return info.ChatMode
 }
 
 // buildPrompt resolves quoted/merge-forward messages and images into prompt
@@ -741,6 +825,11 @@ func (b *Bridge) renderFetchedMessage(ctx context.Context, m *feishu.FetchedMess
 	}
 	if m.Deleted {
 		return "[已撤回消息]", nil
+	}
+	if m.MsgType == "interactive" {
+		if cached, ok := b.feishu.SentText(m.MessageID); ok {
+			return cached, nil
+		}
 	}
 	msgLike := &feishu.Message{MessageID: m.MessageID, MsgType: m.MsgType, Content: m.Content}
 	images := b.fetchMessageImages(ctx, m.MessageID, feishu.ExtractImageKeys(msgLike))

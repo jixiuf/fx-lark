@@ -42,6 +42,8 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 
 话题根消息注入：话题形式群中，话题根消息的事件可能不带 `thread_id`/`root_id`/`parent_id`（会被归到群会话），而首条回复才带话题/根消息 ID 并创建话题会话。桥接在话题会话首轮会自动根据 `root_id`（或 `thread_id` 查询话题首条消息、`parent_id` 兜底）拉取并注入 `[话题根消息]`，已注入状态记录在 `state.json` 的 `topicRootId`，`/new` 后会重新注入。可通过日志 `inject topic root message ...` 观察。
 
+消息上下文与卡片缓存：每条发给 fx 的 prompt 前会附带 `[飞书消息上下文]`，包含 `message_id`、`chat_id`、`chat_name`、`chat_mode`、`chat_type`、`sender_open_id`、`thread_id`、`root_id`、`parent_id`、`quoted_message_id`、`topic_root_id`，方便 fx 直接用这些 ID 调飞书接口或 lark-cli 拉上下文。桥接还会在内存中缓存自己发送的消息/卡片 `message_id -> 正文`；当用户引用机器人此前的回复卡片时，直接还原缓存的真实正文，而不是消息接口返回的“请升级至最新版本客户端”卡片占位。
+
 合并转发消息：支持直接发送或引用 `merge_forward` 消息。飞书获取消息详情接口会返回 1 条合并转发消息和 N 条子消息，桥接按 `upper_message_id` 组装层级，展开为文本列表（含发送者消息文本、图片占位及图片附件），嵌套合并转发也会继续展开；子消息里的图片通过对应的子消息 ID 下载。
 
 图片消息：支持直接发送 `image` 消息以及富文本 `post` 中的图片。桥接通过 `GET /open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=image` 下载图片，转换成 ACP 的 `image` content block（base64 + MIME）传给 fx。需要机器人具备读取消息资源的权限；下载失败或不是图片会跳过并记录 debug 日志。

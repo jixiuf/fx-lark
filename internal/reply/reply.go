@@ -24,6 +24,7 @@ type Reply struct {
 	mu          sync.Mutex
 	text        strings.Builder
 	cardID      string
+	sentMsgID   string
 	startFailed bool
 
 	streamMu sync.Mutex
@@ -73,6 +74,9 @@ func (r *Reply) Start(ctx context.Context) {
 		r.markStartFailed(err)
 		return
 	}
+	r.mu.Lock()
+	r.sentMsgID = msgID
+	r.mu.Unlock()
 	r.logf("reply card streaming started: card=%s message=%s", cardID, msgID)
 
 	r.tickCtx, r.tickCancel = context.WithCancel(context.Background())
@@ -149,6 +153,12 @@ func (r *Reply) Finish(ctx context.Context, finalText, status, note string) {
 	}
 	if strings.TrimSpace(text) == "" && status == card.StatusDone {
 		text = "（无内容）"
+	}
+	r.mu.Lock()
+	msgID := r.sentMsgID
+	r.mu.Unlock()
+	if msgID != "" {
+		r.client.RememberSentText(msgID, text)
 	}
 
 	// Stop the ticker first so no content PUT races with closing the stream.
@@ -227,9 +237,10 @@ func (r *Reply) finishPlain(ctx context.Context, text, status, note string) {
 	encoded, err := json.Marshal(finalCard)
 	if err == nil {
 		replyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		_, err = r.client.Reply(replyCtx, r.replyTo, "interactive", string(encoded))
+		msgID, replyErr := r.client.Reply(replyCtx, r.replyTo, "interactive", string(encoded))
 		cancel()
-		if err == nil {
+		if replyErr == nil {
+			r.client.RememberSentText(msgID, text)
 			return
 		}
 	}
@@ -249,12 +260,13 @@ func (r *Reply) finishPlain(ctx context.Context, text, status, note string) {
 	for _, chunk := range splitRunes(body, 20000) {
 		content, _ := json.Marshal(map[string]string{"text": chunk})
 		replyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		_, sendErr := r.client.Reply(replyCtx, r.replyTo, "text", string(content))
+		msgID, sendErr := r.client.Reply(replyCtx, r.replyTo, "text", string(content))
 		cancel()
 		if sendErr != nil {
 			r.logf("reply text failed: %v", sendErr)
 			return
 		}
+		r.client.RememberSentText(msgID, chunk)
 	}
 }
 

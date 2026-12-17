@@ -25,6 +25,9 @@ type Client struct {
 	token     string
 	tokenExp  time.Time
 	botOpenID string
+
+	sentMu    sync.RWMutex
+	sentTexts map[string]string
 }
 
 func NewClient(appID, appSecret, baseURL string) *Client {
@@ -33,7 +36,67 @@ func NewClient(appID, appSecret, baseURL string) *Client {
 		appSecret: appSecret,
 		baseURL:   strings.TrimRight(baseURL, "/"),
 		http:      &http.Client{Timeout: 30 * time.Second},
+		sentTexts: make(map[string]string),
 	}
+}
+
+// RememberSentText records the plain text of an interactive card or message
+// sent by this bridge, so quoting that card can resolve its real content
+// instead of the client placeholder returned by the message API.
+func (c *Client) RememberSentText(messageID, text string) {
+	text = strings.TrimSpace(text)
+	if messageID == "" || text == "" {
+		return
+	}
+	c.sentMu.Lock()
+	if len(c.sentTexts) >= 2000 {
+		c.sentTexts = make(map[string]string)
+	}
+	c.sentTexts[messageID] = text
+	c.sentMu.Unlock()
+}
+
+// SentText returns the cached text of a message sent by this bridge.
+func (c *Client) SentText(messageID string) (string, bool) {
+	if messageID == "" {
+		return "", false
+	}
+	c.sentMu.RLock()
+	text, ok := c.sentTexts[messageID]
+	c.sentMu.RUnlock()
+	return text, ok
+}
+
+// ChatInfo is the subset of chat metadata exposed to prompts.
+type ChatInfo struct {
+	ChatID           string
+	Name             string
+	ChatMode         string
+	GroupMessageType string
+}
+
+// GetChat fetches chat metadata such as its display name and message form.
+func (c *Client) GetChat(ctx context.Context, chatID string) (*ChatInfo, error) {
+	path := "/open-apis/im/v1/chats/" + url.PathEscape(chatID)
+	raw, err := c.doAPI(ctx, http.MethodGet, path, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		ChatID           string `json:"chat_id"`
+		Name             string `json:"name"`
+		ChatMode         string `json:"chat_mode"`
+		GroupMessageType string `json:"group_message_type"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("parse chat %s: %w", chatID, err)
+	}
+	return &ChatInfo{
+		ChatID:           chatID,
+		Name:             resp.Name,
+		ChatMode:         resp.ChatMode,
+		GroupMessageType: resp.GroupMessageType,
+	}, nil
 }
 
 type apiEnvelope struct {

@@ -160,6 +160,44 @@ func TestMergeForwardQuotedAndDirect(t *testing.T) {
 	}
 }
 
+func TestMessageContextBlockAndCachedCard(t *testing.T) {
+	b, _, _ := newTestBridge(t)
+	msg := &feishu.Message{
+		MessageID:    "om_meta",
+		ChatID:       "oc_meta",
+		ChatType:     "group",
+		SenderOpenID: "ou_user",
+		ThreadID:     "omt_1",
+		RootID:       "om_root",
+		ParentID:     "om_parent",
+		MsgType:      "text",
+	}
+	block := b.messageContextBlock(context.Background(), msg, "om_root")
+	for _, want := range []string{
+		"[飞书消息上下文]", "message_id=om_meta", "chat_id=oc_meta",
+		"chat_name=Agent Event 3bfadcbd", "chat_mode=group/chat",
+		"sender_open_id=ou_user", "thread_id=omt_1", "root_id=om_root",
+		"parent_id=om_parent", "quoted_message_id=om_parent", "topic_root_id=om_root",
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("context block missing %q:\n%s", want, block)
+		}
+	}
+
+	b.feishu.RememberSentText("om_card", "这是机器人之前的真实回复内容")
+	quoteMsg := &feishu.Message{
+		MessageID: "om_quote_card",
+		ParentID:  "om_card",
+		ChatType:  "p2p",
+		MsgType:   "text",
+		Content:   `{"text":"继续"}`,
+	}
+	got, _ := b.buildPrompt(context.Background(), quoteMsg, "继续")
+	if !strings.Contains(got, "这是机器人之前的真实回复内容") || strings.Contains(got, "请升级至最新版本客户端") {
+		t.Fatalf("cached card prompt = %q", got)
+	}
+}
+
 func TestInjectTopicRootOnce(t *testing.T) {
 	b, _, _ := newTestBridge(t)
 	key := "group:oc_topic:thread:om_topic_root"

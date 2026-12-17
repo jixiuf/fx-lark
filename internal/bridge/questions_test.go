@@ -111,6 +111,21 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 					"body":       map[string]any{"content": `{"image_key":"img_quote"}`},
 				}},
 			}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/chats/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"chat_id":            strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/chats/"),
+				"name":               "Agent Event 3bfadcbd",
+				"chat_mode":          "group",
+				"group_message_type": "chat",
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_card":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []any{map[string]any{
+					"message_id": "om_card",
+					"msg_type":   "interactive",
+					"body":       map[string]any{"content": `{"title":"回复","elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}`},
+				}},
+			}})
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resources/"):
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write([]byte("PNGDATA"))
