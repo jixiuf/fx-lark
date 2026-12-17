@@ -26,6 +26,7 @@ import (
 	"fx-lark/internal/fxsession"
 	"fx-lark/internal/mcphttp"
 	"fx-lark/internal/reply"
+	"fx-lark/internal/skillhook"
 	"fx-lark/internal/state"
 )
 
@@ -59,7 +60,6 @@ type capabilityPlan struct {
 	mcpFilter    caps.Filter
 	skillsFilter caps.Filter
 	profileMCP   caps.ProfileMCP
-	shadowHome   caps.ShadowHome
 }
 
 type promptAttachments struct {
@@ -139,21 +139,7 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 
 	b.chatPlans = make(map[string]capabilityPlan)
 	home := config.HomeDir()
-	shadowCache := make(map[string]caps.ShadowHome)
-	shadowDirs := make(map[string]string)
-	shadowDirFor := func(filter caps.Filter, isDefault bool) string {
-		key := filter.String()
-		if dir, ok := shadowDirs[key]; ok {
-			return dir
-		}
-		dir := caps.ShadowHomeDir(home, filter)
-		if isDefault {
-			dir = caps.DefaultShadowHomeDir(home)
-		}
-		shadowDirs[key] = dir
-		return dir
-	}
-	buildPlan := func(mcpSpec, skillsSpec string, isDefault bool) (capabilityPlan, error) {
+	buildPlan := func(mcpSpec, skillsSpec string) (capabilityPlan, error) {
 		p := capabilityPlan{
 			mcpFilter:    caps.Parse(mcpSpec),
 			skillsFilter: caps.Parse(skillsSpec),
@@ -167,30 +153,17 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 			}
 			p.profileMCP = plan
 		}
-		if !p.skillsFilter.IsAll() {
-			key := p.skillsFilter.String()
-			if shadow, ok := shadowCache[key]; ok {
-				p.shadowHome = shadow
-			} else {
-				shadow, err := caps.BuildShadowHome(home, shadowDirFor(p.skillsFilter, isDefault), p.skillsFilter)
-				if err != nil {
-					return capabilityPlan{}, fmt.Errorf("skills filter: %w", err)
-				}
-				p.shadowHome = shadow
-				shadowCache[key] = shadow
-			}
-		}
 		return p, nil
 	}
 
-	defaultPlan, err := buildPlan(cfg.MCP, cfg.Skills, true)
+	defaultPlan, err := buildPlan(cfg.MCP, cfg.Skills)
 	if err != nil {
 		b.initErr = err
 		return b
 	}
 	b.defaultPlan = defaultPlan
 	for chatID := range cfg.GroupOverrides {
-		plan, err := buildPlan(cfg.MCPForChat(chatID), cfg.SkillsForChat(chatID), false)
+		plan, err := buildPlan(cfg.MCPForChat(chatID), cfg.SkillsForChat(chatID))
 		if err != nil {
 			b.initErr = fmt.Errorf("chat %s: %w", chatID, err)
 			return b
@@ -223,14 +196,11 @@ func (b *Bridge) logCapabilities() {
 	logPlan := func(scope string, plan capabilityPlan) {
 		feishuMCP := plan.mcpFilter.Allows("feishu")
 		profileCount := len(plan.profileMCP.Servers)
-		b.logger.Printf("capabilities[%s]: mcp=%s (feishu=%v profileAll=%v profileSelected=%d) skills=%s (included=%d omitted=%d)",
+		b.logger.Printf("capabilities[%s]: mcp=%s (feishu=%v profileAll=%v profileSelected=%d) skills=%s (hook enforced)",
 			scope, plan.mcpFilter.String(), feishuMCP, plan.profileMCP.UseProfileAll, profileCount,
-			plan.skillsFilter.String(), len(plan.shadowHome.IncludedSkills), len(plan.shadowHome.OmittedSkills))
+			plan.skillsFilter.String())
 		for _, note := range plan.profileMCP.Notes {
 			b.logger.Printf("capabilities[%s]: %s", scope, note)
-		}
-		if len(plan.shadowHome.ExtraEnv) > 0 {
-			b.logger.Printf("capabilities[%s]: skills shadow home=%s included=%v", scope, plan.shadowHome.Dir, plan.shadowHome.IncludedSkills)
 		}
 	}
 	logPlan("default", b.defaultPlan)
@@ -563,7 +533,9 @@ func (b *Bridge) getConversation(key, chatID string) *conversation {
 	sess.ProfileMCPServers = plan.profileMCP.UseProfileAll
 	sess.ExtraMCPServers = plan.profileMCP.Servers
 	sess.SystemPrompt = b.cfg.SystemPromptForChat(chatID)
-	sess.ExtraEnv = append(sess.ExtraEnv, plan.shadowHome.ExtraEnv...)
+	if !plan.skillsFilter.IsAll() {
+		sess.ExtraEnv = append(sess.ExtraEnv, skillhook.EnvFilter+"="+plan.skillsFilter.String())
+	}
 	if plan.mcpFilter.Allows("feishu") {
 		if qSrv, err := b.ensureQuestionServer(); err == nil {
 			token := mcphttp.RandomToken()

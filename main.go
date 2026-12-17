@@ -16,6 +16,8 @@ import (
 	"fx-lark/internal/caps"
 	"fx-lark/internal/config"
 	"fx-lark/internal/feishu"
+	"fx-lark/internal/fxhook"
+	"fx-lark/internal/skillhook"
 	"fx-lark/internal/state"
 )
 
@@ -31,6 +33,7 @@ Commands:
   serve          启动飞书 ↔ fx 桥接
   list-mcp       列出 MCP servers 及当前启用状态
   list-skills    列出 skills 及当前启用状态
+  hooks          安装/卸载 fx skill guard hook
   version        打印版本
   help [command] 显示帮助
 
@@ -58,12 +61,19 @@ MCP / Skills 过滤语法（大小写不敏感）:
   fx-lark list-skills
   fx-lark list-skills --skills all,-dcp
   fx-lark help list-mcp
+  fx-lark hooks install
+  fx-lark hooks uninstall
   fx-lark version
 
 说明:
   MCP 的 "feishu" 是桥接内置的 ask_user 交互卡片 MCP；--mcp none 会一并禁用。
+  skills 过滤通过 fx PreToolUse hook 拦截 skill 工具调用实现：
+    1. 运行 fx-lark hooks install 写入 ~/.fx/hooks.json 并启用 experimental.hooks
+    2. 在运行 fx-lark 的工作区执行 fx hook trust 信任 hook
+    3. 重启 fx-lark serve；已有会话建议发送 /new
+  hook 只拦截 skill 工具调用，不会隐藏 skill 目录/描述，也不能阻止 shell/read_file 直接读文件。
   list-mcp / list-skills 会按当前 --mcp / --skills（或配置/环境变量）显示启用状态。
-  工作区 .mcp.json 和项目级 skills 不受 --mcp / --skills 过滤。
+  工作区 .mcp.json 和项目级 skills 不受 --mcp 过滤；skills 过滤由 hook 对全局和工作区 skill 调用生效。
   修改过滤后请重启 serve 并对已有会话发送 /new。
 
 配置与环境变量:
@@ -136,11 +146,32 @@ const listSkillsUsage = `用法:
   fx-lark list-skills [flags]
 
 列出全局 skill 根及工作区项目 skills，并按当前过滤显示 [x]/[ ] 启用状态。
+skills 过滤由 fx PreToolUse hook 在调用 skill 工具时拦截（见 fx-lark hooks install）。
 
 Flags:
   --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml）
   --lark-appid <name>   选择 apps 中的应用（默认 default）
   --skills <spec>       skills 过滤，用于计算启用状态（all / none / a,b / all,-a）
+  -h, --help            显示帮助
+`
+
+const hooksUsage = `用法:
+  fx-lark hooks install [flags]
+  fx-lark hooks uninstall [flags]
+
+install:
+  把 fx-lark skill guard 合并写入 fx profile 的 hooks.json（默认 ~/.fx/hooks.json，
+  或 $FX_HOME/hooks.json），并在 settings.json 中启用 experimental.hooks。
+  安装后需要在运行 fx-lark 的工作区执行 fx hook trust 信任 hook。
+
+uninstall:
+  只移除 fx-lark skill guard hook，不删除其他 hooks。
+
+skill guard:
+  桥接为每个 fx acp 会话设置环境变量 FX_LARK_SKILLS_FILTER，hook 命令
+  fx-lark hook-skill-guard 在 PreToolUse 阶段拦截 skill 工具调用。
+
+Flags:
   -h, --help            显示帮助
 `
 
@@ -164,6 +195,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runListMCP(rest, stdout, stderr)
 	case "list-skills":
 		return runListSkills(rest, stdout, stderr)
+	case "hooks":
+		return runHooks(rest, stdout, stderr)
+	case "hook-skill-guard":
+		return skillhook.Main()
 	case "version":
 		if code := parseSimpleHelp("version", rest, stdout, stderr, "用法:\n  fx-lark version\n"); code >= 0 {
 			return code
@@ -207,6 +242,8 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, listMCPUsage)
 	case "list-skills":
 		fmt.Fprint(stdout, listSkillsUsage)
+	case "hooks":
+		fmt.Fprint(stdout, hooksUsage)
 	case "version":
 		fmt.Fprint(stdout, "用法:\n  fx-lark version\n")
 	case "help":
@@ -396,6 +433,55 @@ func runListSkills(args []string, stdout, stderr io.Writer) int {
 	}
 	printSkills(stdout, cfg)
 	return 0
+}
+
+func runHooks(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || wantsHelp(args) && (len(args) == 1 || args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprint(stdout, hooksUsage)
+		return 0
+	}
+	sub := args[0]
+	rest := args[1:]
+	if wantsHelp(rest) {
+		fmt.Fprint(stdout, hooksUsage)
+		return 0
+	}
+	if len(rest) > 0 {
+		fmt.Fprintf(stderr, "参数错误: hooks %s 不接受参数: %s\n", sub, strings.Join(rest, " "))
+		return 2
+	}
+	profileDir := fxhook.ProfileDir()
+	switch sub {
+	case "install":
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(stderr, "hooks install: %v\n", err)
+			return 1
+		}
+		hookPath, settingsPath, err := fxhook.Install(profileDir, exe)
+		if err != nil {
+			fmt.Fprintf(stderr, "hooks install: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "已安装 skill guard hook: %s\n已启用 experimental.hooks: %s\n", hookPath, settingsPath)
+		fmt.Fprintln(stdout, "下一步：在运行 fx-lark 的工作区执行 `fx hook trust`，然后重启 fx-lark serve。")
+		return 0
+	case "uninstall":
+		hookPath, changed, err := fxhook.Uninstall(profileDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "hooks uninstall: %v\n", err)
+			return 1
+		}
+		if changed {
+			fmt.Fprintf(stdout, "已移除 skill guard hook: %s\n", hookPath)
+		} else {
+			fmt.Fprintf(stdout, "未找到已安装的 skill guard hook: %s\n", hookPath)
+		}
+		return 0
+	default:
+		fmt.Fprintf(stderr, "未知 hooks 子命令: %s\n\n%s", sub, hooksUsage)
+		return 2
+	}
 }
 
 func printMCP(w io.Writer, cfg *config.Config) {

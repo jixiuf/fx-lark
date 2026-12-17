@@ -140,7 +140,7 @@ system_prompt = ""
 | `reactEmoji` | `Get` | 收到消息后先点的表情回执（`none`/`off` 关闭） |
 | `questionTimeoutSec` | `600` | 交互问题卡片等待回答的超时秒数 |
 | `mcp` | `all` | 可用 MCP 过滤：`all` / `none` / `a,b` / `all,-a`（见下文“能力过滤”） |
-| `skills` | `all` | 可用 skills 过滤：`all` / `none` / `a,b` / `all,-a`（见下文“能力过滤”） |
+| `skills` | `all` | 可用 skills 过滤：`all` / `none` / `a,b` / `all,-a`（通过 fx `PreToolUse` hook 拦截，见下文“能力过滤”） |
 | `fxBin` | `fx` | fx 可执行文件路径 |
 | `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
@@ -225,16 +225,35 @@ fx-lark <command> [flags]
 - 注意：fx 的 ACP 始终会额外加载工作区 `.mcp.json` 的项目级 MCP，不受 `--mcp` 过滤
 - 被跳过的无效 profile server 会在启动日志 `capabilities:` 中说明
 
-### Skills
+### Skills（通过 fx hook 限制）
 
-- 按 skill 的 frontmatter `name` 或目录名匹配
-- fx 没有 ACP 级 skill 过滤参数，因此用**影子 HOME** 实现：过滤生效时在 `~/.fx-lark/home` 生成一个镜像 HOME
-  - `.fx` 是真实目录：复制 `settings.json`、`mcp.json` 等配置文件，会话目录 `~/.fx-lark/home/.fx/sessions` 持久保留
-  - 其他主目录条目符号链接到真实 `$HOME`
-  - `.agents/skills`、`.claude/skills`、`.codex/skills`、`.claw/skills`、`.fx/skills`、`.config/opencode/skills` 只链接允许的 skill，并通过 `FX_SKILL_SYMLINK_AUTHORITIES` 放行
-- 副作用：影子 HOME 下，Agent 执行 shell 时 `$HOME` 指向 `~/.fx-lark/home`；常用隐藏目录已符号链接，但依赖 `$HOME` 的脚本需要留意
-- 未传 `--skills`（`all`）时不创建影子 HOME，行为与原版一致
-- 切换过滤后建议重启桥接并 `/new`（MCP/skills 列表在建会话或加载进程时生效；旧的 fx 会话可能保留旧系统提示，且开启影子 HOME 前的旧会话无法恢复）
+fx 目前没有 ACP 级 skills 过滤参数，桥接改为使用 fx 的 `PreToolUse` hook 拦截 `skill` 工具调用：
+
+1. 安装 hook（合并写入 `~/.fx/hooks.json`，并在 `~/.fx/settings.json` 启用 `experimental.hooks`）：
+   ```bash
+   fx-lark hooks install
+   # 或在自定义 fx profile 下：FX_HOME=/path/to/fx-home fx-lark hooks install
+   ```
+2. 在运行 `fx-lark serve` 的工作区信任 hook（fx 要求人工批准）：
+   ```bash
+   cd <工作区>
+   fx hook trust
+   ```
+3. 重启 `fx-lark serve`；已有会话发送 `/new`。
+
+工作方式：
+
+- 桥接为每个 `fx acp` 会话设置环境变量 `FX_LARK_SKILLS_FILTER=<生效的过滤值>`（`all` 时不设置）
+- hook 命令 `fx-lark hook-skill-guard` 在 `PreToolUse` 阶段匹配 `skill|Skill`，检查 `tool_input.name` 以及 `tool_input.location` 中的目录名（按 frontmatter `name` 或目录名匹配）
+- 不允许时返回 `permissionDecision: deny` 和原因，fx 拒绝该次 skill 调用
+- `fx-lark hooks uninstall` 只移除 `fx-lark-skill-guard`，保留其他 hooks
+
+限制：
+
+- hook 不能隐藏 skill 目录和描述，模型仍能看到 catalog；它只拦截实际调用
+- 不能阻止模型通过 `shell`/`read_file`/`grep_files` 直接读取 `SKILL.md`；需要严格隔离时应给 fx 增加原生 skills filter
+- hook 只对已信任并启用的 fx hooks 生效；`fx hook list` 可确认状态
+- 切换 skills 过滤后需要重启桥接并对已有会话 `/new`（环境变量随新的 `fx acp` 进程生效）
 
 ## 交互式提问（点击/多选）
 
@@ -291,3 +310,4 @@ internal/bridge/              消息路由、去重、命令、待回答问题�
 - 尚未实现 `/model`、`/thinking`、历史会话卡片选择、卡片按钮交互式回调等
 - 长回复写入卡片超过飞书卡片大小上限时会回退为分片文本消息
 - 建议不要把 `~/.fx-lark/config.toml`、`~/.fx-lark/state.json` 提交到仓库
+- skills 过滤依赖 fx profile 中的 `hooks.json`、`settings.json`（`experimental.hooks`）和 `hooks-trust.json`；不要把信任文件随意复制到其他机器

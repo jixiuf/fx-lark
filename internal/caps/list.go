@@ -18,8 +18,7 @@ type SkillInfo struct {
 	Workspace bool
 }
 
-// GlobalSkillRoots returns the profile-level skill roots fx reads, in the
-// order used by the shadow HOME.
+// GlobalSkillRoots returns the profile-level skill roots fx reads.
 func GlobalSkillRoots(home string) []string {
 	return []string{
 		filepath.Join(home, ".fx", "skills"),
@@ -32,7 +31,7 @@ func GlobalSkillRoots(home string) []string {
 }
 
 // WorkspaceSkillRoots returns the project-level skill roots fx scans relative
-// to a workspace. They are not filtered by the shadow HOME.
+// to a workspace.
 func WorkspaceSkillRoots(workspace string) []string {
 	return []string{
 		filepath.Join(workspace, ".fx", "skills"),
