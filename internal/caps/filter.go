@@ -1,6 +1,5 @@
-// Package caps turns the --mcp / --skills filters into per-session ACP
-// parameters: profile MCP servers passed explicitly, and a mirrored HOME whose
-// skill directories hold only the allowed skills.
+// Package caps parses the mcp / skills filters from config and builds the
+// per-session capability settings (profile MCP servers and skill hook filter).
 package caps
 
 import (

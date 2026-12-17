@@ -128,7 +128,7 @@ system_prompt = ""
 
 默认使用 `apps.default`；可用 `--lark-appid helper` 指定 `apps` 中的 key，也可直接填 `appId`（如 `--lark-appid cli_xxxxxxxx`）。`domain`、`permissionMode`、`groupPolicy`、`system_prompt`、`groups` 都在各自 app 配置内。
 
-也可用环境变量覆盖：`FX_LARK_APP_ID`、`FX_LARK_APP_SECRET`、`FX_LARK_DOMAIN`、`FX_LARK_WORKSPACE`、`FX_LARK_PERMISSION_MODE`、`FX_LARK_GROUP_POLICY`、`FX_LARK_FX_BIN`、`FX_LARK_STATE_PATH`、`FX_LARK_REACT_EMOJI`、`FX_LARK_QUESTION_TIMEOUT_SEC`、`FX_LARK_MCP`、`FX_LARK_SKILLS`、`FX_LARK_DEBUG=1`（凭证/domain 环境变量覆盖当前选中 app 的值）。
+也可用环境变量覆盖：`FX_LARK_APP_ID`、`FX_LARK_APP_SECRET`、`FX_LARK_DOMAIN`、`FX_LARK_WORKSPACE`、`FX_LARK_PERMISSION_MODE`、`FX_LARK_GROUP_POLICY`、`FX_LARK_FX_BIN`、`FX_LARK_STATE_PATH`、`FX_LARK_REACT_EMOJI`、`FX_LARK_QUESTION_TIMEOUT_SEC`、`FX_LARK_DEBUG=1`（凭证/domain 环境变量覆盖当前选中 app 的值）。
 
 配置项：
 
@@ -189,8 +189,8 @@ feishu long connection ready (app=cli_xxxxxxxx domain=feishu)
 也可以启动时用 subcommand / flag 覆盖配置：
 
 ```bash
-./fx-lark serve --lark-appid helper --mcp chrome-devtools,feishu --skills lark-im,lark-doc
-./fx-lark serve --mcp all,-cms --skills none
+./fx-lark serve --lark-appid helper
+# MCP / skills 过滤请在 ~/.fx-lark/config.toml 中配置（mcp / skills 字段，可按 group 覆盖）
 ./fx-lark list-mcp     # 列出 MCP servers 和当前启用状态
 ./fx-lark list-skills  # 列出 skills 和当前启用状态
 ./fx-lark help         # 完整用法、过滤语法和示例
@@ -208,7 +208,7 @@ fx-lark <command> [flags]
 
 ## 能力过滤（MCP / Skills）
 
-`--mcp`、`--skills`（或配置 `mcp`/`skills`、环境变量 `FX_LARK_MCP`/`FX_LARK_SKILLS`）使用同一套过滤语法，大小写不敏感：
+`mcp`、`skills`（在 `~/.fx-lark/config.toml` 顶层或 `[apps.<app>.groups.<chat_id>]` 中配置）使用同一套过滤语法，大小写不敏感：
 
 | 写法 | 含义 |
 | --- | --- |
@@ -219,10 +219,10 @@ fx-lark <command> [flags]
 
 ### MCP
 
-- 内置 `feishu` 指桥接自己的 loopback MCP（`ask_user` 交互卡片）；`--mcp none` 会一并禁用，此时 Agent 只能用纯文本提问
+- 内置 `feishu` 指桥接自己的 loopback MCP（`ask_user` 交互卡片）；`mcp = "none"` 会一并禁用，此时 Agent 只能用纯文本提问
 - 对 `~/.fx/mcp.json` 做过滤：未限制时继续让 fx 原生加载；限制时桥接读取并转换选中的 profile server，作为 ACP `mcpServers` 传入（`profileMcpServers=false`）
 - 支持 `stdio`（`command`/`args`/`env`）与 `http`/`sse`（`url`/`headers`），`${VAR}` 会展开
-- 注意：fx 的 ACP 始终会额外加载工作区 `.mcp.json` 的项目级 MCP，不受 `--mcp` 过滤
+- 注意：fx 的 ACP 始终会额外加载工作区 `.mcp.json` 的项目级 MCP，不受 `mcp` 过滤
 - 被跳过的无效 profile server 会在启动日志 `capabilities:` 中说明
 
 ### Skills（通过 fx hook 限制）

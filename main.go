@@ -40,11 +40,9 @@ Commands:
 通用 flags（serve / list-mcp / list-skills）:
   --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
   --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
-  --mcp <spec>          启用的 MCP：all（默认）/ none / a,b / all,-a
-  --skills <spec>       启用的 skills：all（默认）/ none / a,b / all,-a
   -h, --help            显示帮助
 
-MCP / Skills 过滤语法（大小写不敏感）:
+MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，大小写不敏感）:
   all 或留空          全部启用（默认）
   none                全部禁用
   a,b                 只启用 a、b
@@ -54,26 +52,23 @@ MCP / Skills 过滤语法（大小写不敏感）:
   fx-lark init
   fx-lark serve
   fx-lark serve --lark-appid default
-  fx-lark serve --lark-appid helper --mcp chrome-devtools,feishu --skills lark-im,lark-doc
-  fx-lark serve --mcp all,-cms --skills none
+  fx-lark serve --lark-appid helper
   fx-lark list-mcp
-  fx-lark list-mcp --mcp chrome-devtools
   fx-lark list-skills
-  fx-lark list-skills --skills all,-dcp
   fx-lark help list-mcp
   fx-lark hooks install
   fx-lark hooks uninstall
   fx-lark version
 
 说明:
-  MCP 的 "feishu" 是桥接内置的 ask_user 交互卡片 MCP；--mcp none 会一并禁用。
+  MCP 的 "feishu" 是桥接内置的 ask_user 交互卡片 MCP；mcp = "none" 会一并禁用。
   skills 过滤通过 fx PreToolUse hook 拦截 skill 工具调用实现：
     1. 运行 fx-lark hooks install 写入 ~/.fx/hooks.json 并启用 experimental.hooks
     2. 在运行 fx-lark 的工作区执行 fx hook trust 信任 hook
     3. 重启 fx-lark serve；已有会话建议发送 /new
   hook 只拦截 skill 工具调用，不会隐藏 skill 目录/描述，也不能阻止 shell/read_file 直接读文件。
-  list-mcp / list-skills 会按当前 --mcp / --skills（或配置/环境变量）显示启用状态。
-  工作区 .mcp.json 和项目级 skills 不受 --mcp 过滤；skills 过滤由 hook 对全局和工作区 skill 调用生效。
+  list-mcp / list-skills 会按 config.toml 中的 mcp / skills 显示启用状态。
+  工作区 .mcp.json 不受 mcp 过滤；skills 过滤由 hook 对全局和工作区 skill 调用生效。
   修改过滤后请重启 serve 并对已有会话发送 /new。
 
 配置与环境变量:
@@ -96,11 +91,10 @@ MCP / Skills 过滤语法（大小写不敏感）:
   groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
   groups 中留空的字段继承 app / 全局配置；其他未写字段同样继承。
-  mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a。
+  mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a；只能通过 config.toml 配置。
   桥接不再自动附加隐藏的飞书默认提示；system_prompt 为空则不向 fx 追加 client 提示。
   fx 自身内置的系统提示无法通过 config 移除（ACP 仅支持 append）。
   --lark-appid 选择 apps 中的 key（默认 default），也可直接填 appId。
-  mcp / skills 字段与 --mcp / --skills 等效；环境变量为 FX_LARK_MCP / FX_LARK_SKILLS。
   FX_LARK_APP_ID / FX_LARK_APP_SECRET 可覆盖所选 app 的凭证。flag 优先级最高。
 `
 
@@ -124,8 +118,6 @@ const serveUsage = `用法:
 Flags:
   --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
   --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
-  --mcp <spec>          MCP 过滤：all（默认）/ none / a,b / all,-a，如 chrome-devtools,feishu
-  --skills <spec>       skills 过滤：all（默认）/ none / a,b / all,-a，如 lark-im,lark-doc
   -h, --help            显示帮助
 `
 
@@ -138,7 +130,6 @@ const listMCPUsage = `用法:
 Flags:
   --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml）
   --lark-appid <name>   选择 apps 中的应用（默认 default）
-  --mcp <spec>          MCP 过滤，用于计算启用状态（all / none / a,b / all,-a）
   -h, --help            显示帮助
 `
 
@@ -151,7 +142,6 @@ skills 过滤由 fx PreToolUse hook 在调用 skill 工具时拦截（见 fx-lar
 Flags:
   --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml）
   --lark-appid <name>   选择 apps 中的应用（默认 default）
-  --skills <spec>       skills 过滤，用于计算启用状态（all / none / a,b / all,-a）
   -h, --help            显示帮助
 `
 
@@ -258,28 +248,17 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 type commonFlags struct {
 	config    string
 	larkAppID string
-	mcp       string
-	skills    string
-	set       map[string]bool
 }
 
-func (o *commonFlags) register(fs *flag.FlagSet, withMCP, withSkills bool) {
+func (o *commonFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&o.config, "config", "", "配置文件路径")
 	fs.StringVar(&o.larkAppID, "lark-appid", "", "选择 apps 中的应用")
-	if withMCP {
-		fs.StringVar(&o.mcp, "mcp", "", "MCP 过滤")
-	}
-	if withSkills {
-		fs.StringVar(&o.skills, "skills", "", "skills 过滤")
-	}
-	o.set = map[string]bool{}
 }
 
 func (o *commonFlags) parse(fs *flag.FlagSet, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	fs.Visit(func(f *flag.Flag) { o.set[f.Name] = true })
 	if fs.NArg() > 0 {
 		return fmt.Errorf("多余参数: %s", strings.Join(fs.Args(), " "))
 	}
@@ -287,17 +266,7 @@ func (o *commonFlags) parse(fs *flag.FlagSet, args []string) error {
 }
 
 func (o *commonFlags) loadConfig() (*config.Config, error) {
-	cfg, err := config.Load(o.config, o.larkAppID)
-	if err != nil {
-		return nil, err
-	}
-	if o.set["mcp"] {
-		cfg.MCP = o.mcp
-	}
-	if o.set["skills"] {
-		cfg.Skills = o.skills
-	}
-	return cfg, nil
+	return config.Load(o.config, o.larkAppID)
 }
 
 func newFlagSet(name, usage string, stderr io.Writer) *flag.FlagSet {
@@ -351,7 +320,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 	var opts commonFlags
 	fs := newFlagSet("serve", serveUsage, stderr)
-	opts.register(fs, true, true)
+	opts.register(fs)
 	if err := opts.parse(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -394,7 +363,7 @@ func runListMCP(args []string, stdout, stderr io.Writer) int {
 	}
 	var opts commonFlags
 	fs := newFlagSet("list-mcp", listMCPUsage, stderr)
-	opts.register(fs, true, false)
+	opts.register(fs)
 	if err := opts.parse(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -418,7 +387,7 @@ func runListSkills(args []string, stdout, stderr io.Writer) int {
 	}
 	var opts commonFlags
 	fs := newFlagSet("list-skills", listSkillsUsage, stderr)
-	opts.register(fs, false, true)
+	opts.register(fs)
 	if err := opts.parse(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

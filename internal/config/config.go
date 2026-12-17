@@ -414,12 +414,6 @@ func applyEnv(cfg *Config) {
 			cfg.QuestionTimeoutSec = n
 		}
 	}
-	if v := os.Getenv("FX_LARK_MCP"); v != "" {
-		cfg.MCP = v
-	}
-	if v := os.Getenv("FX_LARK_SKILLS"); v != "" {
-		cfg.Skills = v
-	}
 	if v := os.Getenv("FX_LARK_STATE_PATH"); v != "" {
 		cfg.StatePath = v
 	}

@@ -16,9 +16,9 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"--help"}, []string{"Commands:", "serve", "list-mcp", "list-skills", "过滤语法", "--lark-appid"}},
 		{[]string{}, []string{"Commands:", "serve"}},
 		{[]string{"help"}, []string{"Commands:", "list-mcp"}},
-		{[]string{"help", "list-mcp"}, []string{"fx-lark list-mcp", "--mcp"}},
-		{[]string{"serve", "--help"}, []string{"fx-lark serve", "--skills"}},
-		{[]string{"list-skills", "--help"}, []string{"fx-lark list-skills", "--skills"}},
+		{[]string{"help", "list-mcp"}, []string{"fx-lark list-mcp", "--lark-appid"}},
+		{[]string{"serve", "--help"}, []string{"fx-lark serve", "--lark-appid"}},
+		{[]string{"list-skills", "--help"}, []string{"fx-lark list-skills", "--lark-appid"}},
 		{[]string{"version"}, []string{"fx-lark " + version}},
 	}
 	for _, tc := range cases {
