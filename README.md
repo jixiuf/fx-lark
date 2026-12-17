@@ -37,6 +37,8 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 | 群聊（非话题） | `group:<chat_id>` |
 | 群聊话题 / 回复串 | `group:<chat_id>:thread:<thread_id / root_id / parent_id>` |
 
+引用/回复消息：事件本身不包含被引用正文，只有 `parent_id` / `root_id`；桥接收到后调用飞书获取消息接口拉取被引用消息内容，并以 `[引用消息] ... [当前消息] ...` 的形式附在 prompt 前传给 fx（拉取失败时退回原消息文本）。
+
 ## 快速开始
 
 ### 1. 飞书开发者后台确认
@@ -201,7 +203,7 @@ FX_LARK_LIVE_TEST=1 go test ./internal/fxsession -run TestLivePrompt -v
 
 ```text
 main.go                       入口、信号处理
-internal/config/              配置加载（config.json / 环境变量 / pi 回退）
+internal/config/              配置加载（apps 多应用 config.json / 环境变量）
 internal/state/               conversation → fx session 绑定持久化
 internal/feishu/              飞书事件模型、消息解析、开放平台 HTTP 客户端
 internal/card/                飞书 2.0 卡片 JSON（回复卡、问题选择卡）

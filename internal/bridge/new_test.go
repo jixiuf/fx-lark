@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +71,26 @@ func TestNewCommandStartsNewSession(t *testing.T) {
 			t.Fatal("timed out waiting for /new reply")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestQuotedContextFetch(t *testing.T) {
+	b, _, _ := newTestBridge(t)
+	msg := &feishu.Message{
+		MessageID: "om_child",
+		ParentID:  "om_parent",
+		ChatType:  "p2p",
+		MsgType:   "text",
+		Content:   `{"text":"你能看到我 quote 的消息吗"}`,
+	}
+	got := b.withQuotedContext(context.Background(), msg, "你能看到我 quote 的消息吗")
+	if !strings.Contains(got, "[引用消息]") || !strings.Contains(got, "被引用的原文") || !strings.Contains(got, "你能看到我 quote 的消息吗") {
+		t.Fatalf("quoted prompt = %q", got)
+	}
+	// Missing quoted message falls back to the original text.
+	missing := &feishu.Message{MessageID: "om_child2", ParentID: "om_missing", ChatType: "p2p", MsgType: "text"}
+	if got := b.withQuotedContext(context.Background(), missing, "原消息"); got != "原消息" {
+		t.Fatalf("missing quote fallback = %q", got)
 	}
 }
 

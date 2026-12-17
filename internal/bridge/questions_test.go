@@ -62,6 +62,17 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 		case strings.HasSuffix(r.URL.Path, "/reply"):
 			f.replies++
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": fmt.Sprintf("om_out_%d", f.replies)}})
+		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_parent":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []any{map[string]any{
+					"message_id": "om_parent",
+					"msg_type":   "text",
+					"body":       map[string]any{"content": `{"text":"被引用的原文"}`},
+				}},
+			}})
+		case strings.HasSuffix(r.URL.Path, "/reply"):
+			f.replies++
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": fmt.Sprintf("om_out_%d", f.replies)}})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 		}

@@ -24,6 +24,14 @@ func TestClientCardAndReplyFlow(t *testing.T) {
 			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"message_id": "om_out"}})
 		case "/open-apis/im/v1/messages/om_in/reactions":
 			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"reaction_id": "r_1"}})
+		case "/open-apis/im/v1/messages/om_parent":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{
+				"items": []any{map[string]any{
+					"message_id": "om_parent",
+					"msg_type":   "text",
+					"body":       map[string]any{"content": `{"text":"被引用的原文"}`},
+				}},
+			}})
 		default:
 			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{}})
 		}
@@ -47,6 +55,10 @@ func TestClientCardAndReplyFlow(t *testing.T) {
 	}
 	if err := c.AddReaction(ctx, "om_in", "Get"); err != nil {
 		t.Fatalf("AddReaction: %v", err)
+	}
+	fetched, err := c.GetMessage(ctx, "om_parent")
+	if err != nil || fetched.MsgType != "text" || fetched.Content != `{"text":"被引用的原文"}` {
+		t.Fatalf("GetMessage = %+v, %v", fetched, err)
 	}
 	if err := c.PutCardContent(ctx, cardID, "hi", 2); err != nil {
 		t.Fatalf("PutCardContent: %v", err)

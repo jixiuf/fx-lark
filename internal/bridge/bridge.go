@@ -321,7 +321,13 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	// Acknowledge receipt with one emoji reaction before processing.
 	b.reactReceived(msg.MessageID)
 
-	b.debugf("message %s key=%s chat=%s type=%s len=%d", msg.MessageID, feishu.ConversationKey(msg), msg.ChatType, msg.MsgType, len(text))
+	rawPreview := msg.Content
+	if len(rawPreview) > 500 {
+		rawPreview = rawPreview[:500] + "…"
+	}
+	b.debugf("message %s key=%s chat=%s type=%s len=%d parent=%s root=%s thread=%s raw=%q",
+		msg.MessageID, feishu.ConversationKey(msg), msg.ChatType, msg.MsgType, len(text),
+		msg.ParentID, msg.RootID, msg.ThreadID, rawPreview)
 
 	key := feishu.ConversationKey(msg)
 
@@ -507,7 +513,8 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.logger.Printf)
 	rep.Start(ctx)
 
-	result, err := conv.sess.Prompt(ctx, text, rep.Append)
+	promptText := b.withQuotedContext(ctx, msg, text)
+	result, err := conv.sess.Prompt(ctx, promptText, rep.Append)
 	finishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -527,6 +534,59 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 		rep.Finish(finishCtx, "", card.StatusDone, "")
 	default:
 		rep.Finish(finishCtx, "", card.StatusFailed, "停止原因: "+result.StopReason)
+	}
+}
+
+// withQuotedContext resolves the referenced message using parent_id/root_id
+// and prepends its text to the prompt. Feishu message receive events carry
+// only those ids, not the quoted message content.
+func (b *Bridge) withQuotedContext(ctx context.Context, msg *feishu.Message, text string) string {
+	quoteID := msg.ParentID
+	if quoteID == "" {
+		quoteID = msg.RootID
+	}
+	if quoteID == "" || quoteID == msg.MessageID {
+		return text
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	info, err := b.feishu.GetMessage(fetchCtx, quoteID)
+	if err != nil {
+		b.debugf("fetch quoted message %s failed: %v", quoteID, err)
+		return text
+	}
+	quoted := quotedMessageText(info)
+	if quoted == "" {
+		return text
+	}
+	b.debugf("quoted message %s type=%s len=%d", quoteID, info.MsgType, len(quoted))
+	return "[引用消息]\n" + quoted + "\n\n[当前消息]\n" + text
+}
+
+func quotedMessageText(info *feishu.FetchedMessage) string {
+	if info == nil {
+		return ""
+	}
+	if info.Deleted {
+		return "[引用的消息已撤回]"
+	}
+	parsed, err := feishu.ParseContent(&feishu.Message{MsgType: info.MsgType, Content: info.Content}, "")
+	if err == nil {
+		return strings.TrimSpace(parsed)
+	}
+	switch info.MsgType {
+	case "image":
+		return "[图片]"
+	case "file":
+		return "[文件]"
+	case "audio":
+		return "[语音]"
+	case "media":
+		return "[视频]"
+	case "sticker":
+		return "[表情]"
+	default:
+		return "[" + info.MsgType + " 消息]"
 	}
 }
 

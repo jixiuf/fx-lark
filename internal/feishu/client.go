@@ -123,6 +123,48 @@ func (c *Client) BotOpenID(ctx context.Context) (string, error) {
 	return id, nil
 }
 
+// FetchedMessage is a message returned by the get-message API.
+type FetchedMessage struct {
+	MessageID string
+	MsgType   string
+	Content   string
+	Deleted   bool
+}
+
+// GetMessage fetches one message's type and content. It is used to resolve
+// the quoted message referenced by parent_id/root_id, since Feishu message
+// receive events do not include the quoted message body.
+func (c *Client) GetMessage(ctx context.Context, messageID string) (*FetchedMessage, error) {
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID)
+	raw, err := c.doAPI(ctx, http.MethodGet, path, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Items []struct {
+			MessageID string `json:"message_id"`
+			MsgType   string `json:"msg_type"`
+			Deleted   bool   `json:"deleted"`
+			Body      struct {
+				Content string `json:"content"`
+			} `json:"body"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("parse message %s: %w", messageID, err)
+	}
+	if len(resp.Items) == 0 {
+		return nil, fmt.Errorf("message %s not found", messageID)
+	}
+	item := resp.Items[0]
+	return &FetchedMessage{
+		MessageID: item.MessageID,
+		MsgType:   item.MsgType,
+		Content:   item.Body.Content,
+		Deleted:   item.Deleted,
+	}, nil
+}
+
 // AddReaction adds an emoji reaction to a message (used as a "received" ack).
 func (c *Client) AddReaction(ctx context.Context, messageID, emojiType string) error {
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions"
