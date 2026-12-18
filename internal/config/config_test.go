@@ -331,6 +331,76 @@ appSecret = "sec_other"
 	}
 }
 
+func TestStatePathIsolation(t *testing.T) {
+	clearEnv(t)
+	dir := t.TempDir()
+	shared := filepath.Join(dir, "state.json")
+	path := filepath.Join(dir, "config.toml")
+	content := `
+statePath = "` + shared + `"
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec"
+
+[apps.cli]
+appId = "cli_cli"
+appSecret = "sec_cli"
+
+[apps.helper]
+appId = "cli_helper"
+appSecret = "sec_helper"
+statePath = "` + filepath.Join(dir, "custom-helper.json") + `"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FX_LARK_STATE_PATH", "")
+
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// default keeps the configured top-level path (existing bindings).
+	if cfg.StatePath != shared {
+		t.Fatalf("default statePath = %q, want %q", cfg.StatePath, shared)
+	}
+	// Non-default apps get isolated files next to it, unless overridden.
+	cliPath, err := cfg.StatePathFor("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cliPath != filepath.Join(dir, "state-cli.json") {
+		t.Fatalf("cli statePath = %q", cliPath)
+	}
+	helperPath, err := cfg.StatePathFor("helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if helperPath != filepath.Join(dir, "custom-helper.json") {
+		t.Fatalf("helper statePath = %q", helperPath)
+	}
+
+	// Single-app configs keep the explicit top-level path as-is.
+	single := filepath.Join(dir, "single.toml")
+	if err := os.WriteFile(single, []byte(`
+statePath = "`+filepath.Join(dir, "one.json")+`"
+
+[apps.solo]
+appId = "cli_solo"
+appSecret = "sec"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := Load(single, "solo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.StatePath != filepath.Join(dir, "one.json") {
+		t.Fatalf("single-app statePath = %q", cfg2.StatePath)
+	}
+}
+
 func TestLoadRejectsInvalidGroupPolicy(t *testing.T) {
 	for _, body := range []string{
 		"permissionMode = \"yolo\"",

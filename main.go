@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -803,32 +804,17 @@ func runTopics(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "config: %v\n", err)
 		return 1
 	}
-	store, err := state.Open(cfg.StatePath)
-	if err != nil {
-		fmt.Fprintf(stderr, "state: %v\n", err)
-		return 1
-	}
 
-	convs := store.List()
-	keys := make([]string, 0, len(convs))
-	for key := range convs {
-		keys = append(keys, key)
-	}
-	// Newest activity first.
-	sort.Slice(keys, func(i, j int) bool {
-		return convs[keys[i]].UpdatedAt > convs[keys[j]].UpdatedAt
-	})
-
-	header := []string{"话题根 ID", "群/会话", "fx 会话 ID", "最近更新"}
-	rows := make([][]string, 0, len(convs))
-	for _, key := range keys {
-		conv := convs[key]
+	header := []string{"话题根 ID", "群/会话", "fx 会话 ID", "归属应用", "最近更新"}
+	rows := make([][]string, 0)
+	for _, entry := range scanAppStates(cfg) {
+		conv := entry.Conv
 		if !allConv && conv.TopicRootID == "" {
 			continue
 		}
 		// Conversation keys look like group:oc_x[:thread:om_root] or p2p:ou_x.
 		chatID := ""
-		if parts := strings.Split(key, ":"); len(parts) >= 2 {
+		if parts := strings.Split(entry.Key, ":"); len(parts) >= 2 {
 			chatID = parts[1]
 		}
 		if chatFilter != "" && chatID != chatFilter {
@@ -838,7 +824,11 @@ func runTopics(args []string, stdout, stderr io.Writer) int {
 		if conv.UpdatedAt > 0 {
 			updated = time.UnixMilli(conv.UpdatedAt).Format("2006-01-02 15:04:05")
 		}
-		rows = append(rows, []string{conv.TopicRootID, chatID, conv.SessionID, updated})
+		app := conv.App
+		if app == "" {
+			app = entry.App
+		}
+		rows = append(rows, []string{conv.TopicRootID, chatID, conv.SessionID, app, updated})
 	}
 	fmt.Fprint(stdout, renderTable(header, rows))
 	if len(rows) == 0 {
@@ -847,40 +837,25 @@ func runTopics(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runChatAgent injects the text into the fx session bound to the --root topic
+// runChatAgent injects the text into a fresh fx session inside this process
 // (as if the sender had typed it in Feishu) and waits for the turn to finish.
-// The prompt text is first posted into the topic as the selected app's bot so
-// the transcript shows the question; processing and replies are routed to the
-// app that owns the conversation binding (falls back to the selected app).
+// The prompt text is first posted into the topic as the selected app's bot; the
+// agent's response card follows it. The fresh session shares nothing with a
+// running serve, so there is no cross-process state or fx session contention;
+// thread history is fetched and attached to the prompt as background context.
 func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root, text string, stdout, stderr io.Writer) int {
-	store, err := state.Open(cfg.StatePath)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rootInfo, err := fc.GetMessage(ctx, root)
 	if err != nil {
-		fmt.Fprintf(stderr, "state: %v\n", err)
+		fmt.Fprintf(stderr, "获取话题根消息 %s 失败: %v\n", root, err)
 		return 1
 	}
-	key, chatID := findConversationByTopicRoot(store, root)
-	if key == "" {
-		fmt.Fprintf(stderr, "未找到绑定话题 %s 的会话（fx-lark topics 可查看已绑定话题）。若只想以机器人身份发通知，去掉 --agent 即可。\n", root)
+	chatID := rootInfo.ChatID
+	if chatID == "" {
+		fmt.Fprintf(stderr, "无法从根消息确定所属群的 chat_id\n")
 		return 1
 	}
-
-	// Route processing to the app that owns the conversation binding: it
-	// hosts the fx session context, and its bot answers in the topic. The
-	// prompt text keeps the selected app's bot identity.
-	selectedAppName := cfg.AppName
-	selectedFc := fc
-	if binding, ok := store.List()[key]; ok && binding.App != "" && binding.App != selectedAppName {
-		if _, exists := cfg.Apps[binding.App]; !exists {
-			fmt.Fprintf(stderr, "话题归属应用 %s 不在当前配置中，无法路由处理。\n", binding.App)
-			return 1
-		}
-		cfg, err = config.Load(opts.config, binding.App)
-		if err != nil {
-			fmt.Fprintf(stderr, "加载归属应用 %s 配置失败: %v\n", binding.App, err)
-			return 1
-		}
-	}
-
 	sender := strings.TrimSpace(opts.sender)
 	if sender == "" {
 		if admins := cfg.AdminsForChat(chatID); len(admins) > 0 {
@@ -899,12 +874,44 @@ func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root
 		fmt.Fprintf(stderr, "编码消息失败: %v\n", err)
 		return 1
 	}
-	if messageID, err := selectedFc.Reply(postCtx, root, "text", content); err != nil {
+	if messageID, err := fc.Reply(postCtx, root, "text", content); err != nil {
 		fmt.Fprintf(stderr, "外发提问内容到话题失败（继续注入，回复将直接跟随话题根消息）: %v\n", err)
 	} else {
 		anchor = messageID
 	}
 
+	// Thread history as background context for the fresh session.
+	var contextLines []string
+	if rootInfo.ThreadID != "" {
+		if msgs, err := fc.GetThreadMessages(ctx, rootInfo.ThreadID, 20); err == nil {
+			for _, m := range msgs {
+				if m.Deleted || m.MsgType != "text" || m.MessageID == anchor {
+					continue
+				}
+				if t := extractTextContent(m.Content); t != "" {
+					contextLines = append(contextLines, "- "+t)
+				}
+			}
+		}
+	}
+	prompt := text
+	if len(contextLines) > 0 {
+		prompt = "[话题上下文（最近消息）]\n" + strings.Join(contextLines, "\n") + "\n\n" + text
+	}
+
+	// Run the turn in a fresh fx session with a throwaway state store: nothing
+	// is shared with a running serve's sessions or state file.
+	tmpDir, err := os.MkdirTemp("", "fx-lark-chat-agent-")
+	if err != nil {
+		fmt.Fprintf(stderr, "创建临时目录失败: %v\n", err)
+		return 1
+	}
+	defer os.RemoveAll(tmpDir)
+	ephStore, err := state.Open(filepath.Join(tmpDir, "state.json"))
+	if err != nil {
+		fmt.Fprintf(stderr, "state: %v\n", err)
+		return 1
+	}
 	msg := &feishu.Message{
 		MessageID:    anchor,
 		ChatID:       chatID,
@@ -915,29 +922,20 @@ func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root
 		MsgType:      "text",
 		Content:      content,
 	}
-	processFc := selectedFc
-	if cfg.AppName != selectedAppName {
-		processFc = feishu.NewClient(cfg.AppID, cfg.AppSecret, cfg.BaseURL())
-	}
 	logger := log.New(stderr, "fx-lark chat ", log.LstdFlags)
-	b := bridge.New(cfg, processFc, store, logger)
+	b := bridge.New(cfg, fc, ephStore, logger)
 	if err := b.InitErr(); err != nil {
 		fmt.Fprintf(stderr, "bridge: %v\n", err)
 		return 1
 	}
 	b.UseContext(context.Background())
+	key := feishu.ConversationKey(msg)
 	base := b.CompletedTurns(key)
-	msgKey, err := b.InjectUserPrompt(msg, text)
-	if err != nil {
+	if _, err := b.InjectUserPrompt(msg, prompt); err != nil {
 		fmt.Fprintf(stderr, "注入会话失败: %v\n", err)
 		return 1
 	}
-	if msgKey != key {
-		fmt.Fprintf(stderr, "注入会话键不匹配: %s != %s\n", msgKey, key)
-		return 1
-	}
-	fmt.Fprintf(stdout, "已注入话题会话 %s（归属应用 %s，发送者 %s），回复将以 %s 的身份流式发送到话题 %s\n",
-		key, cfg.AppName, sender, cfg.AppName, root)
+	fmt.Fprintf(stdout, "已注入话题会话（全新会话，发送者 %s），回复将以 %s 的机器人身份流式发送到话题 %s\n", sender, cfg.AppName, root)
 	timeout := time.Duration(opts.timeout) * time.Second
 	if opts.timeout <= 0 {
 		timeout = 10 * time.Minute
@@ -948,6 +946,15 @@ func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root
 	}
 	fmt.Fprintln(stdout, "处理完成")
 	return 0
+}
+
+// extractTextContent extracts the text field of a text-message content JSON.
+func extractTextContent(content string) string {
+	var m map[string]string
+	if err := json.Unmarshal([]byte(content), &m); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(m["text"])
 }
 
 // resolveTopicRoot turns a topic root message id (om_) or a thread id (omt_)
@@ -983,6 +990,41 @@ func findConversationByTopicRoot(store *state.Store, rootID string) (string, str
 		}
 	}
 	return "", ""
+}
+
+// appStateRow is one conversation binding from any configured app's state file.
+type appStateRow struct {
+	App  string
+	Key  string
+	Conv state.Conversation
+}
+
+// scanAppStates lists every configured app's conversation bindings, newest
+// activity first. Used by `fx-lark topics` to cover all apps' state files.
+func scanAppStates(cfg *config.Config) []appStateRow {
+	var out []appStateRow
+	names := make([]string, 0, len(cfg.Apps))
+	for name := range cfg.Apps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		path, err := cfg.StatePathFor(name)
+		if err != nil {
+			continue
+		}
+		store, err := state.Open(path)
+		if err != nil {
+			continue
+		}
+		for key, conv := range store.List() {
+			out = append(out, appStateRow{App: name, Key: key, Conv: conv})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Conv.UpdatedAt > out[j].Conv.UpdatedAt
+	})
+	return out
 }
 
 func runListMCP(args []string, stdout, stderr io.Writer) int {

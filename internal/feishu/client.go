@@ -191,6 +191,10 @@ func (c *Client) BotOpenID(ctx context.Context) (string, error) {
 // are assembled into Children (preserving API order).
 type FetchedMessage struct {
 	MessageID      string
+	ChatID         string
+	ThreadID       string
+	RootID         string
+	ParentID       string
 	MsgType        string
 	Content        string
 	Deleted        bool
@@ -200,10 +204,13 @@ type FetchedMessage struct {
 
 type rawMessageItem struct {
 	MessageID      string `json:"message_id"`
+	ChatID         string `json:"chat_id"`
+	ThreadID       string `json:"thread_id"`
+	RootID         string `json:"root_id"`
+	ParentID       string `json:"parent_id"`
 	MsgType        string `json:"msg_type"`
 	Deleted        bool   `json:"deleted"`
 	UpperMessageID string `json:"upper_message_id"`
-	ThreadID       string `json:"thread_id"`
 	Body           struct {
 		Content string `json:"content"`
 	} `json:"body"`
@@ -212,6 +219,10 @@ type rawMessageItem struct {
 func (item rawMessageItem) fetched() FetchedMessage {
 	return FetchedMessage{
 		MessageID:      item.MessageID,
+		ChatID:         item.ChatID,
+		ThreadID:       item.ThreadID,
+		RootID:         item.RootID,
+		ParentID:       item.ParentID,
 		MsgType:        item.MsgType,
 		Content:        item.Body.Content,
 		Deleted:        item.Deleted,
@@ -317,6 +328,34 @@ func (c *Client) GetThreadRootMessage(ctx context.Context, threadID string) (*Fe
 	}
 	info := resp.Items[0].fetched()
 	return &info, nil
+}
+
+// GetThreadMessages fetches up to pageSize messages of one thread, oldest
+// first. threadID is the thread's omt_ id.
+func (c *Client) GetThreadMessages(ctx context.Context, threadID string, pageSize int) ([]FetchedMessage, error) {
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	query := url.Values{}
+	query.Set("container_id_type", "thread")
+	query.Set("container_id", threadID)
+	query.Set("sort_type", "ByCreateTimeAsc")
+	query.Set("page_size", fmt.Sprintf("%d", pageSize))
+	raw, err := c.doAPI(ctx, http.MethodGet, "/open-apis/im/v1/messages?"+query.Encode(), nil, true)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Items []rawMessageItem `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("parse thread %s messages: %w", threadID, err)
+	}
+	out := make([]FetchedMessage, 0, len(resp.Items))
+	for _, item := range resp.Items {
+		out = append(out, item.fetched())
+	}
+	return out, nil
 }
 
 const maxResourceBytes = 20 << 20

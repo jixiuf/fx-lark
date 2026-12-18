@@ -225,26 +225,16 @@ func TestChatAgentInjection(t *testing.T) {
 	t.Setenv("FX_LARK_APP_ID", "")
 	t.Setenv("FX_LARK_APP_SECRET", "")
 	dir := t.TempDir()
-	statePath := filepath.Join(dir, "state.json")
 	configPath := filepath.Join(dir, "config.toml")
 	cfgContent := `
-statePath = "` + statePath + `"
 admins = ["ou_admin"]
 fxBin = "` + filepath.Join(dir, "no-such-fx") + `"
 
 [apps.default]
 appId = "cli_default_app"
 appSecret = "sec_default"
-
-[apps.cli]
-appId = "cli_cli_app"
-appSecret = "sec_cli"
 `
 	if err := os.WriteFile(configPath, []byte(cfgContent), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	stateJSON := `{"conversations":{"group:oc_g1:thread:om_root9":{"sessionId":"s1","topicRootId":"om_root9","app":"default","updatedAt":1}}}`
-	if err := os.WriteFile(statePath, []byte(stateJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -262,6 +252,16 @@ appSecret = "sec_cli"
 		case strings.HasSuffix(r.URL.Path, "/reply"):
 			replies = append(replies, r.URL.Path)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": "om_reply"}})
+		case strings.HasSuffix(r.URL.Path, "/im/v1/messages/om_root9"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{map[string]any{
+				"message_id": "om_root9", "chat_id": "oc_g1", "thread_id": "omt_t1", "msg_type": "text",
+				"body": map[string]any{"content": `{"text":"告警详情"}`},
+			}}}})
+		case r.URL.Query().Get("container_id_type") == "thread":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{
+				map[string]any{"message_id": "om_root9", "msg_type": "text", "body": map[string]any{"content": `{"text":"告警详情"}`}},
+				map[string]any{"message_id": "om_m2", "msg_type": "text", "body": map[string]any{"content": `{"text":"已定位"}`}},
+			}}})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 		}
@@ -271,29 +271,29 @@ appSecret = "sec_cli"
 
 	var out, errOut bytes.Buffer
 	code := run([]string{
-		"chat", "--config", configPath, "--lark-appid", "cli",
+		"chat", "--config", configPath,
 		"--root", "om_root9", "--agent", "--text", "分析刚才的告警",
 	}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "已注入话题会话 group:oc_g1:thread:om_root9") ||
-		!strings.Contains(out.String(), "归属应用 default") ||
+	if !strings.Contains(out.String(), "已注入话题会话") ||
 		!strings.Contains(out.String(), "处理完成") {
 		t.Fatalf("output = %q stderr = %q", out.String(), errOut.String())
 	}
+	// The prompt is posted first, then the response card follows it.
 	if len(replies) != 2 ||
 		!strings.HasSuffix(replies[0], "/im/v1/messages/om_root9/reply") ||
 		!strings.HasSuffix(replies[1], "/im/v1/messages/om_reply/reply") {
 		t.Fatalf("agent should post the prompt then stream the reply card into the thread: %v", replies)
 	}
 
-	// A topic that no conversation is bound to fails clearly.
+	// A root message the API cannot resolve fails clearly.
 	out.Reset()
 	errOut.Reset()
 	code = run([]string{"chat", "--config", configPath, "--root", "om_unbound", "--agent", "--text", "hi"}, &out, &errOut)
-	if code != 1 || !strings.Contains(errOut.String(), "未找到绑定话题") {
-		t.Fatalf("unbound topic code=%d stderr=%q", code, errOut.String())
+	if code != 1 || !strings.Contains(errOut.String(), "获取话题根消息") {
+		t.Fatalf("unresolvable root code=%d stderr=%q", code, errOut.String())
 	}
 }
 

@@ -41,6 +41,7 @@ type AppConfig struct {
 	PermissionMode string   `toml:"permissionMode,omitempty"`
 	GroupPolicy    string   `toml:"groupPolicy,omitempty"`
 	Admins         []string `toml:"admins,omitempty"`
+	StatePath      string   `toml:"statePath,omitempty"`
 	SystemPrompt   string   `toml:"system_prompt,omitempty"`
 	// Groups is keyed by chat_id (oc_...): group chat or p2p chat with the bot.
 	Groups map[string]GroupConfig `toml:"groups,omitempty"`
@@ -528,6 +529,7 @@ func Load(path, selector string) (*Config, error) {
 	cfg := &Config{
 		FXBin: "fx",
 	}
+	perAppStatePath := false
 
 	if path == "" {
 		path = os.Getenv("FX_LARK_CONFIG")
@@ -573,6 +575,11 @@ func Load(path, selector string) (*Config, error) {
 		return nil, fmt.Errorf("app %s: %w", appName, err)
 	}
 	cfg.Apps[appName] = app
+	// Per-app state file: the top-level FX_LARK_STATE_PATH env keeps priority.
+	if os.Getenv("FX_LARK_STATE_PATH") == "" && strings.TrimSpace(app.StatePath) != "" {
+		cfg.StatePath = app.StatePath
+		perAppStatePath = true
+	}
 	cfg.GroupOverrides = make(map[string]GroupConfig, len(app.Groups))
 	for chatID, group := range app.Groups {
 		normalized, err := normalizeGroupPolicy(group)
@@ -670,13 +677,23 @@ func Load(path, selector string) (*Config, error) {
 	if cfg.FXBin == "" {
 		cfg.FXBin = "fx"
 	}
-	if cfg.StatePath == "" {
+	// State file isolation: with multiple configured apps every non-default
+	// app gets its own state file, so two serve processes never rewrite the
+	// same file. An explicit per-app [apps.<name>].statePath (applied above)
+	// always wins; the app named "default" keeps the configured top-level
+	// path for backward compatibility with existing bindings.
+	baseStatePath := cfg.StatePath
+	if baseStatePath == "" {
 		if cfg.AppName == "default" {
-			cfg.StatePath = DefaultStatePath()
+			baseStatePath = DefaultStatePath()
 		} else {
-			cfg.StatePath = filepath.Join(filepath.Dir(DefaultStatePath()), "state-"+safeAppName(cfg.AppName)+".json")
+			baseStatePath = filepath.Join(filepath.Dir(DefaultStatePath()), "state-"+safeAppName(cfg.AppName)+".json")
 		}
 	}
+	if !perAppStatePath && len(cfg.Apps) > 1 && cfg.AppName != "default" {
+		baseStatePath = filepath.Join(filepath.Dir(baseStatePath), "state-"+safeAppName(cfg.AppName)+".json")
+	}
+	cfg.StatePath = baseStatePath
 	if strings.HasPrefix(cfg.StatePath, "~") {
 		cfg.StatePath = filepath.Join(HomeDir(), strings.TrimPrefix(cfg.StatePath, "~"))
 	}
@@ -684,6 +701,34 @@ func Load(path, selector string) (*Config, error) {
 		return nil, fmt.Errorf("app %q: appId/appSecret not configured in %s (or FX_LARK_APP_ID/FX_LARK_APP_SECRET)", cfg.AppName, path)
 	}
 	return cfg, nil
+}
+
+// StatePathFor resolves the state file path of any configured app without
+// selecting it, for tools that need to scan every app's bindings.
+func (c *Config) StatePathFor(appName string) (string, error) {
+	app, ok := c.Apps[appName]
+	if !ok {
+		return "", fmt.Errorf("app %q not found", appName)
+	}
+	if strings.TrimSpace(app.StatePath) != "" {
+		return expandTilde(app.StatePath), nil
+	}
+	if appName == "default" || len(c.Apps) == 1 {
+		return expandTilde(c.StatePath), nil
+	}
+	return expandTilde(filepath.Join(filepath.Dir(c.StatePath), "state-"+safeAppName(appName)+".json")), nil
+}
+
+// SafeAppName sanitizes an app name for file name use.
+func SafeAppName(name string) string {
+	return safeAppName(name)
+}
+
+func expandTilde(p string) string {
+	if strings.HasPrefix(p, "~") {
+		return filepath.Join(HomeDir(), strings.TrimPrefix(p, "~"))
+	}
+	return p
 }
 
 func selectApp(apps map[string]AppConfig, selector string) (string, AppConfig, error) {
