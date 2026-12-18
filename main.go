@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -35,6 +36,7 @@ Commands:
   init           生成包含所有默认字段的配置文件模板
   serve          启动飞书 ↔ fx 桥接
   chat           用所选应用（appId）的机器人主动发消息
+  bot-info       查看机器人（appId）的 open_id，--all 列出全部应用
   list-mcp       列出 MCP servers 及当前启用状态
   list-skills    列出 skills 及当前启用状态
   hooks          安装/卸载 fx skill guard hook
@@ -181,6 +183,20 @@ Flags:
   echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
 `
 
+const botInfoUsage = `用法:
+  fx-lark bot-info [flags]
+
+查看机器人的 open_id（bot/v3/info）。
+机器人的 open_id 可用于 <at user_id="..."></at> 在群里 @ 机器人、
+以及区分多台机器人。输出格式: 应用名 <TAB> appId <TAB> open_id。
+
+Flags:
+  --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
+  --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
+  --all                 遍历配置中的所有应用，逐一列出
+  -h, --help            显示帮助
+`
+
 const serveUsage = `用法:
   fx-lark serve [flags]
 
@@ -258,6 +274,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runServe(rest, stdout, stderr)
 	case "chat":
 		return runChat(rest, stdout, stderr)
+	case "bot-info":
+		return runBotInfo(rest, stdout, stderr)
 	case "list-mcp":
 		return runListMCP(rest, stdout, stderr)
 	case "list-skills":
@@ -307,6 +325,8 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, serveUsage)
 	case "chat":
 		fmt.Fprint(stdout, chatUsage)
+	case "bot-info":
+		fmt.Fprint(stdout, botInfoUsage)
 	case "list-mcp":
 		fmt.Fprint(stdout, listMCPUsage)
 	case "list-skills":
@@ -575,6 +595,72 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
+}
+
+// runBotInfo implements `fx-lark bot-info`: print the bot open_id of the
+// selected app, or of every configured app with --all.
+func runBotInfo(args []string, stdout, stderr io.Writer) int {
+	if wantsHelp(args) {
+		fmt.Fprint(stdout, botInfoUsage)
+		return 0
+	}
+	fs := newFlagSet("bot-info", botInfoUsage, stderr)
+	var configPath, larkAppID string
+	var all bool
+	fs.StringVar(&configPath, "config", "", "配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）")
+	fs.StringVar(&larkAppID, "lark-appid", "", "选择 apps 中的应用（默认 default；也可填 appId）")
+	fs.BoolVar(&all, "all", false, "遍历配置中的所有应用，逐一列出")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "参数错误: %v\n", err)
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "参数错误: 多余参数: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	cfg, err := config.Load(configPath, larkAppID)
+	if err != nil {
+		fmt.Fprintf(stderr, "config: %v\n", err)
+		return 1
+	}
+
+	type appEntry struct {
+		name   string
+		appID  string
+		secret string
+	}
+	entries := make([]appEntry, 0, 1)
+	if all {
+		names := make([]string, 0, len(cfg.Apps))
+		for name := range cfg.Apps {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			app := cfg.Apps[name]
+			entries = append(entries, appEntry{name: name, appID: app.AppID, secret: app.AppSecret})
+		}
+	} else {
+		entries = append(entries, appEntry{name: cfg.AppName, appID: cfg.AppID, secret: cfg.AppSecret})
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	code := 0
+	for _, entry := range entries {
+		fc := feishu.NewClient(entry.appID, entry.secret, cfg.BaseURL())
+		openID, err := fc.BotOpenID(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s (%s): 获取 open_id 失败: %v\n", entry.name, entry.appID, err)
+			code = 1
+			continue
+		}
+		fmt.Fprintf(stdout, "%s\t%s\t%s\n", entry.name, entry.appID, openID)
+	}
+	return code
 }
 
 func runListMCP(args []string, stdout, stderr io.Writer) int {

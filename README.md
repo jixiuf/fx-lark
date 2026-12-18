@@ -389,6 +389,15 @@ allowedCommands = ["curl *"]
 - `ask_user` / `request_bypass` 两个元工具不受工具策略和 skills 过滤拦截（否则无法发起审批）；`mcp = "none"` 的群里 `ask_user` 仍不可用，但 `request_bypass` 保持可达，因此仍可发起审批。
 - 未配置 `admins` 的聊天无法发起审批（没有人能批准）。
 
+### 如何获取 open_id
+
+- **机器人自己的 open_id**：`fx-lark bot-info`（当前应用）或 `fx-lark bot-info --all`（列出配置中的所有应用，输出 `应用名 <TAB> appId <TAB> open_id`）；`fx-lark serve` 启动日志也会打印当前应用的 bot open_id。机器人的 open_id 可用于群里 `<at user_id="..."></at>` @ 机器人本身，或区分多台机器人。
+- **用户（成员）的 open_id**：
+  - 让成员给机器人发一条消息，消息的 `[飞书消息上下文]` 块里 `sender_open_id` 即其 open_id（`debug = true` 时桥接日志同样可见）
+  - `request_bypass` 审批卡片上会显示请求者的 open_id
+  - 飞书管理后台（成员详情）或通讯录 API
+- open_id 的用途：`admins` 配置、`fx-lark chat --to ou_xxx`、群内 `<at user_id="..."></at>`。
+
 ## 交互式提问（点击/多选）
 
 fx 内置的 `ask_user_question` 在 ACP 模式下不可用，因此桥接在进程内启动了一个仅监听 `127.0.0.1` 的 loopback MCP server（每个飞书会话独立随机路径），通过 `session/new` 的 `mcpServers` 提供给 `fx acp`，并追加系统提示让 Agent 优先调用 `ask_user` 工具：

@@ -67,6 +67,79 @@ func TestInitCommand(t *testing.T) {
 	}
 }
 
+func TestBotInfoCommand(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := `
+[apps.default]
+appId = "cli_bot_a"
+appSecret = "sec_a"
+
+[apps.helper]
+appId = "cli_bot_b"
+appSecret = "sec_b"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	tokenToApp := make(map[string]string)
+	infoCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
+			var body struct {
+				AppID string `json:"app_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			token := "tok_" + body.AppID
+			tokenToApp[token] = body.AppID
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": token, "expire": 7200})
+		case strings.HasSuffix(r.URL.Path, "/bot/v3/info"):
+			infoCalls++
+			bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			appID := tokenToApp[bearer]
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "bot": map[string]any{"open_id": "ou_bot_of_" + appID}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("FX_LARK_BASE_URL", srv.URL)
+	t.Setenv("FX_LARK_CONFIG", "")
+
+	// Default: only the selected app.
+	var out, errOut bytes.Buffer
+	code := run([]string{"bot-info", "--config", path}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "default\tcli_bot_a\tou_bot_of_cli_bot_a") {
+		t.Fatalf("output = %q", out.String())
+	}
+	if strings.Contains(out.String(), "helper") {
+		t.Fatalf("without --all only the selected app should print: %q", out.String())
+	}
+
+	// --all: every configured app, sorted.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"bot-info", "--config", path, "--all"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("all code=%d stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "default\tcli_bot_a\tou_bot_of_cli_bot_a") ||
+		!strings.Contains(out.String(), "helper\tcli_bot_b\tou_bot_of_cli_bot_b") {
+		t.Fatalf("all output = %q", out.String())
+	}
+	if infoCalls != 3 { // 1 + 2
+		t.Fatalf("info calls = %d", infoCalls)
+	}
+}
+
 func TestUnknownCommand(t *testing.T) {
 	var out, errOut bytes.Buffer
 	code := run([]string{"nope"}, &out, &errOut)

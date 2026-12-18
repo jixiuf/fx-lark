@@ -1,6 +1,6 @@
 ---
 name: fx-lark-config
-description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/config.toml。当用户要求修改 fx-lark 配置、新增/修改飞书应用或群聊策略、配置 mcp/skills 过滤、设置工具/路径/域名/shell 命令白名单或黑名单、选择 workspace、配置 permissionMode/groupPolicy/system_prompt、生成默认配置、安装或信任 fx hook、检查某群可用能力、用 fx-lark chat 发消息时使用。覆盖关键词：fx-lark、fx-lark serve、fx-lark init、fx-lark chat、config.toml、apps.default、groups、chat_id、oc_、allowedCommands、deniedCommands、allowedTools、deniedTools、allowedPaths、deniedPaths、writePaths、allowedDomains、deniedDomains、mcp、skills、permissionMode、groupPolicy、workspace、hooks install、fx hook trust。
+description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/config.toml。当用户要求修改 fx-lark 配置、新增/修改飞书应用或群聊策略、配置 mcp/skills 过滤、设置工具/路径/域名/shell 命令白名单或黑名单、选择 workspace、配置 permissionMode/groupPolicy/system_prompt、生成默认配置、安装或信任 fx hook、检查某群可用能力、用 fx-lark chat 发消息时使用。覆盖关键词：fx-lark、fx-lark serve、fx-lark init、fx-lark chat、fx-lark bot-info、config.toml、apps.default、groups、chat_id、oc_、allowedCommands、deniedCommands、allowedTools、deniedTools、allowedPaths、deniedPaths、writePaths、allowedDomains、deniedDomains、mcp、skills、permissionMode、groupPolicy、workspace、hooks install、fx hook trust。
 ---
 
 # fx-lark-config — 配置 fx-lark
@@ -196,6 +196,17 @@ echo 内容 | fx-lark chat --to ou_xxx            # stdin 输入
 - 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。
 - 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
+
+### 获取 open_id
+
+```bash
+fx-lark bot-info            # 当前应用的机器人 open_id
+fx-lark bot-info --all      # 配置中所有应用的机器人 open_id（应用名 <TAB> appId <TAB> open_id）
+```
+
+- 机器人 open_id：用于群里 `<at user_id="..."></at>` @ 机器人、区分多台机器人；`serve` 启动日志也会打印当前应用的。
+- 用户 open_id：成员给机器人发一条消息，`[飞书消息上下文]` 的 `sender_open_id` 即是；`request_bypass` 卡片也会显示请求者 open_id；或查飞书管理后台。
+- 用途：`admins` 配置、`fx-lark chat --to ou_xxx`、群内 `<at>` 标签。
 
 ## 管理的文件
 
