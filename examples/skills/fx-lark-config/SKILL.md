@@ -197,7 +197,7 @@ fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --root 的
 - 内容：`--text "<内容>"`；省略或为 `-` 时从 stdin 读取（适合管道多行）。
 - `--lark-appid <名称或 appId>` 选择用哪个应用的机器人发。
 - 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。
-- **`--agent` 注入话题会话**：`--root` 不带 `--agent` 仅是机器人通知（飞书不回推机器人自己的消息，助手收不到）；带 `--agent` 则先把内容以机器人身份发到话题内作为提问记录，再注入该话题绑定的 fx 会话并触发助手，回复流式跟随该消息。`--sender` 指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 默认 600 秒，超时退出会中断本轮；命令阻塞到处理完成。
+- **`--agent` 注入话题会话**：`--root` 不带 `--agent` 仅是机器人通知（飞书不回推机器人自己的消息，助手收不到）；带 `--agent` 则先把内容以 `--lark-appid` 应用的机器人身份发到话题内作为提问记录，再注入该话题绑定的 fx 会话并触发助手，回复流式跟随该消息。**归属应用路由**：绑定记录 `app`（创建会话的应用），处理与回复自动路由到归属应用的机器人；`--sender` 指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 默认 600 秒，超时退出会中断本轮；命令阻塞到处理完成。
 - 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
 
@@ -290,5 +290,7 @@ system_prompt = ""
 6. **workspace 不对**：`workspace = ""` 取启动 `serve` 时的当前目录；`/status` 查看当前会话工作区；`/workspace <目录>` 切换并重置会话。
 7. **发消息失败（fx-lark chat）**：目标前缀（`ou_`/`oc_`/`om_`）是否正确；机器人是否在目标群里；开放平台是否开通消息发送权限（如 `im:message:send_as_bot`、群内 @所有人 权限）；`FX_LARK_BASE_URL` 是否指向了错误的地址。
 8. **绕过授权不生效**：`scope=topic` 重启后失效（内存记录）；`scope=group` 查看 `~/.fx-lark/bypasses.toml` 是否有对应 `[[grant]]`（chat_id/type/open_id 匹配发送者）；授权从批准后的下一条消息开始应用；未配置 `admins` 时无法发起审批。
+9. **@ 机器人只回应表情没回复**：确认该应用对应的 `fx-lark serve` 正在运行；查该 serve 的 stderr 日志（卡片/回复失败会逐级降级并记录原因）；检查开放平台是否开通 `im:message:send_as_bot`、cardkit 等权限；群聊确认 `groupPolicy` 与 @ 的机器人匹配。
+10. **`chat --agent` 回复身份不对**：state.json 绑定的 `app` 字段决定归属应用（回复与 fx 会话上下文用归属应用）；旧绑定无 `app` 字段时回落到 `--lark-appid` 应用，`/new` 重新绑定即可记录。
 
 完整文档见仓库 `README.md`。

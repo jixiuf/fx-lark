@@ -46,6 +46,9 @@ type Session struct {
 	FXBin     string
 	Mode      string
 	MCPURL    string
+	// AppName is the fx-lark app that owns this session; it is persisted with
+	// the binding so `fx-lark chat --agent` can route to the owning app.
+	AppName         string
 	// ExtraMCPServers are explicit ACP mcpServers entries (filtered profile
 	// servers) passed alongside the bridge's own feishu server.
 	ExtraMCPServers   []map[string]any
@@ -212,7 +215,15 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 	s.sessionID = res.SessionID
 	s.parseSetupResult(raw, res.SessionID)
 	s.proc = p
-	if err := s.store.Set(s.Key, state.Conversation{SessionID: s.sessionID, Workspace: s.Workspace}); err != nil {
+	// Merge into the existing binding so TopicRootID and App survive a
+	// session/new within the same conversation.
+	binding := s.store.Get(s.Key)
+	binding.SessionID = s.sessionID
+	binding.Workspace = s.Workspace
+	if s.AppName != "" {
+		binding.App = s.AppName
+	}
+	if err := s.store.Set(s.Key, binding); err != nil {
 		s.logf("save state: %v", err)
 	}
 	s.logf("new fx session %s (%s) workspace=%s", s.sessionID, s.Key, s.Workspace)
@@ -463,7 +474,12 @@ func (s *Session) SetWorkspace(workspace string) {
 	s.procMu.Lock()
 	s.Workspace = workspace
 	s.procMu.Unlock()
-	_ = s.store.Set(s.Key, state.Conversation{Workspace: workspace})
+	conv := s.store.Get(s.Key)
+	conv.Workspace = workspace
+	if s.AppName != "" {
+		conv.App = s.AppName
+	}
+	_ = s.store.Set(s.Key, conv)
 }
 
 func (s *Session) Status() Status {

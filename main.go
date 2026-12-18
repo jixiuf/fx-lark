@@ -849,8 +849,9 @@ func runTopics(args []string, stdout, stderr io.Writer) int {
 
 // runChatAgent injects the text into the fx session bound to the --root topic
 // (as if the sender had typed it in Feishu) and waits for the turn to finish.
-// The prompt text is first posted into the topic as the bot (unless disabled)
-// so the transcript shows the question; the agent's response card follows it.
+// The prompt text is first posted into the topic as the selected app's bot so
+// the transcript shows the question; processing and replies are routed to the
+// app that owns the conversation binding (falls back to the selected app).
 func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root, text string, stdout, stderr io.Writer) int {
 	store, err := state.Open(cfg.StatePath)
 	if err != nil {
@@ -862,6 +863,24 @@ func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root
 		fmt.Fprintf(stderr, "未找到绑定话题 %s 的会话（fx-lark topics 可查看已绑定话题）。若只想以机器人身份发通知，去掉 --agent 即可。\n", root)
 		return 1
 	}
+
+	// Route processing to the app that owns the conversation binding: it
+	// hosts the fx session context, and its bot answers in the topic. The
+	// prompt text keeps the selected app's bot identity.
+	selectedAppName := cfg.AppName
+	selectedFc := fc
+	if binding, ok := store.List()[key]; ok && binding.App != "" && binding.App != selectedAppName {
+		if _, exists := cfg.Apps[binding.App]; !exists {
+			fmt.Fprintf(stderr, "话题归属应用 %s 不在当前配置中，无法路由处理。\n", binding.App)
+			return 1
+		}
+		cfg, err = config.Load(opts.config, binding.App)
+		if err != nil {
+			fmt.Fprintf(stderr, "加载归属应用 %s 配置失败: %v\n", binding.App, err)
+			return 1
+		}
+	}
+
 	sender := strings.TrimSpace(opts.sender)
 	if sender == "" {
 		if admins := cfg.AdminsForChat(chatID); len(admins) > 0 {
@@ -869,9 +888,9 @@ func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root
 		}
 	}
 
-	// Post the prompt text into the thread as a visible record; the agent's
-	// response card anchors on this message. On failure fall back to anchoring
-	// on the topic root.
+	// Post the prompt text into the thread as the selected app's bot; the
+	// agent's response card anchors on this message. On failure fall back to
+	// anchoring on the topic root.
 	anchor := root
 	postCtx, cancelPost := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelPost()
@@ -880,7 +899,7 @@ func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root
 		fmt.Fprintf(stderr, "编码消息失败: %v\n", err)
 		return 1
 	}
-	if messageID, err := fc.Reply(postCtx, root, "text", content); err != nil {
+	if messageID, err := selectedFc.Reply(postCtx, root, "text", content); err != nil {
 		fmt.Fprintf(stderr, "外发提问内容到话题失败（继续注入，回复将直接跟随话题根消息）: %v\n", err)
 	} else {
 		anchor = messageID
@@ -896,8 +915,12 @@ func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root
 		MsgType:      "text",
 		Content:      content,
 	}
+	processFc := selectedFc
+	if cfg.AppName != selectedAppName {
+		processFc = feishu.NewClient(cfg.AppID, cfg.AppSecret, cfg.BaseURL())
+	}
 	logger := log.New(stderr, "fx-lark chat ", log.LstdFlags)
-	b := bridge.New(cfg, fc, store, logger)
+	b := bridge.New(cfg, processFc, store, logger)
 	if err := b.InitErr(); err != nil {
 		fmt.Fprintf(stderr, "bridge: %v\n", err)
 		return 1
@@ -913,7 +936,8 @@ func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root
 		fmt.Fprintf(stderr, "注入会话键不匹配: %s != %s\n", msgKey, key)
 		return 1
 	}
-	fmt.Fprintf(stdout, "已注入话题会话 %s（发送者 %s），回复将流式发送到话题 %s\n", key, sender, root)
+	fmt.Fprintf(stdout, "已注入话题会话 %s（归属应用 %s，发送者 %s），回复将以 %s 的身份流式发送到话题 %s\n",
+		key, cfg.AppName, sender, cfg.AppName, root)
 	timeout := time.Duration(opts.timeout) * time.Second
 	if opts.timeout <= 0 {
 		timeout = 10 * time.Minute

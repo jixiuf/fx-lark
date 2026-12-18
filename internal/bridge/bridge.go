@@ -896,6 +896,7 @@ func (c *conversation) currentSender() string {
 // environment, so a plan change requires a new fx acp process.
 func (b *Bridge) newSession(key, chatID string, plan capabilityPlan, workspace string, logf, debugf func(string, ...any)) *fxsession.Session {
 	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionModeForChat(chatID), b.store, logf, debugf)
+	sess.AppName = b.cfg.AppName
 	sess.ProfileMCPServers = plan.profileMCP.UseProfileAll
 	sess.ExtraMCPServers = plan.profileMCP.Servers
 	sess.SystemPrompt = b.cfg.SystemPromptForChat(chatID)

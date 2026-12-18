@@ -14,6 +14,7 @@ type Conversation struct {
 	SessionID   string `json:"sessionId,omitempty"`
 	Workspace   string `json:"workspace,omitempty"`
 	TopicRootID string `json:"topicRootId,omitempty"`
+	App         string `json:"app,omitempty"`
 	UpdatedAt   int64  `json:"updatedAt,omitempty"`
 }
 
