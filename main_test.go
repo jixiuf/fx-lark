@@ -117,8 +117,13 @@ appSecret = "sec_b"
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "default\tcli_bot_a\tou_bot_of_cli_bot_a") {
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "应用") {
 		t.Fatalf("output = %q", out.String())
+	}
+	row := strings.Fields(lines[1])
+	if len(row) != 3 || row[0] != "default" || row[1] != "cli_bot_a" || row[2] != "ou_bot_of_cli_bot_a" {
+		t.Fatalf("row = %v", row)
 	}
 	if strings.Contains(out.String(), "helper") {
 		t.Fatalf("without --all only the selected app should print: %q", out.String())
@@ -131,9 +136,17 @@ appSecret = "sec_b"
 	if code != 0 {
 		t.Fatalf("all code=%d stderr=%q", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "default\tcli_bot_a\tou_bot_of_cli_bot_a") ||
-		!strings.Contains(out.String(), "helper\tcli_bot_b\tou_bot_of_cli_bot_b") {
-		t.Fatalf("all output = %q", out.String())
+	lines = strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("all lines = %d: %q", len(lines), out.String())
+	}
+	r1 := strings.Fields(lines[1])
+	r2 := strings.Fields(lines[2])
+	if len(r1) != 3 || r1[0] != "default" || r1[2] != "ou_bot_of_cli_bot_a" {
+		t.Fatalf("row1 = %v", r1)
+	}
+	if len(r2) != 3 || r2[0] != "helper" || r2[1] != "cli_bot_b" || r2[2] != "ou_bot_of_cli_bot_b" {
+		t.Fatalf("row2 = %v", r2)
 	}
 	if infoCalls != 3 { // 1 + 2
 		t.Fatalf("info calls = %d", infoCalls)
@@ -173,31 +186,36 @@ appSecret = "sec"
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "话题根 ID") {
-		t.Fatalf("output missing header: %q", out.String())
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("lines = %d: %q", len(lines), out.String())
+	}
+	if !strings.HasPrefix(lines[0], "话题根 ID") {
+		t.Fatalf("missing header: %q", lines[0])
 	}
 	// Only conversations with a topic root; newest first.
-	if !strings.Contains(out.String(), "om_root2\toc_g1\ts2") || !strings.Contains(out.String(), "om_root1\toc_g1\ts1") {
-		t.Fatalf("output = %q", out.String())
+	if !strings.HasPrefix(lines[1], "om_root2") || !strings.Contains(lines[1], "oc_g1") ||
+		!strings.Contains(lines[1], "s2") {
+		t.Fatalf("row1 = %q", lines[1])
 	}
-	if strings.Contains(out.String(), "p2p:ou_x") || strings.Contains(out.String(), "s3\t") {
-		t.Fatalf("conversations without topic root must be hidden by default: %q", out.String())
-	}
-	if strings.Index(out.String(), "om_root2") > strings.Index(out.String(), "om_root1") {
-		t.Fatalf("rows must be newest first: %q", out.String())
+	if !strings.HasPrefix(lines[2], "om_root1") || !strings.Contains(lines[2], "oc_g1") ||
+		!strings.Contains(lines[2], "s1") {
+		t.Fatalf("row2 = %q", lines[2])
 	}
 
 	// --chat filters by chat id.
 	out.Reset()
 	code = run([]string{"topics", "--config", configPath, "--chat", "oc_g1"}, &out, &errOut)
-	if code != 0 || strings.Count(out.String(), "\n") != 3 {
+	lines = strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if code != 0 || len(lines) != 3 {
 		t.Fatalf("chat filter code=%d output=%q", code, out.String())
 	}
 
 	// --all-conv shows everything.
 	out.Reset()
 	code = run([]string{"topics", "--config", configPath, "--all-conv"}, &out, &errOut)
-	if code != 0 || strings.Count(out.String(), "\n") != 5 {
+	lines = strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if code != 0 || len(lines) != 5 {
 		t.Fatalf("all-conv code=%d output=%q", code, out.String())
 	}
 }
@@ -268,6 +286,42 @@ appSecret = "sec"
 	code = run([]string{"chat", "--config", configPath, "--root", "om_unbound", "--agent", "--text", "hi"}, &out, &errOut)
 	if code != 1 || !strings.Contains(errOut.String(), "未找到绑定话题") {
 		t.Fatalf("unbound topic code=%d stderr=%q", code, errOut.String())
+	}
+}
+
+func TestRenderTable(t *testing.T) {
+	header := []string{"话题根 ID", "群/会话", "fx 会话 ID"}
+	rows := [][]string{
+		{"om_root2", "oc_g1", "s2"},
+		{"om_root1", "oc_g1", "s1"},
+	}
+	out := renderTable(header, rows)
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("lines = %d: %q", len(lines), out)
+	}
+	// Columns must start at the same terminal position in every data row, and
+	// the header must name the columns; no trailing spaces anywhere.
+	pos := func(line, sub string) int {
+		i := strings.Index(line, sub)
+		if i < 0 {
+			return -1
+		}
+		return displayWidth(line[:i])
+	}
+	col2 := pos(lines[0], "群/会话")
+	col3 := pos(lines[0], "fx 会话 ID")
+	if col2 < 0 || col3 < 0 {
+		t.Fatalf("header missing columns: %q", lines[0])
+	}
+	for i, row := range rows {
+		line := lines[i+1]
+		if strings.HasSuffix(line, " ") {
+			t.Fatalf("line %d has trailing spaces: %q", i+1, line)
+		}
+		if got2, got3 := pos(line, row[1]), pos(line, row[2]); got2 != col2 || got3 != col3 {
+			t.Fatalf("line %d columns not aligned: %q (want col2=%d col3=%d, got %d/%d)", i+1, line, col2, col3, got2, got3)
+		}
 	}
 }
 

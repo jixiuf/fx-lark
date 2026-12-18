@@ -711,6 +711,7 @@ func runBotInfo(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	code := 0
+	rows := make([][]string, 0, len(entries))
 	for _, entry := range entries {
 		fc := feishu.NewClient(entry.appID, entry.secret, cfg.BaseURL())
 		openID, err := fc.BotOpenID(ctx)
@@ -719,9 +720,53 @@ func runBotInfo(args []string, stdout, stderr io.Writer) int {
 			code = 1
 			continue
 		}
-		fmt.Fprintf(stdout, "%s\t%s\t%s\n", entry.name, entry.appID, openID)
+		rows = append(rows, []string{entry.name, entry.appID, openID})
 	}
+	fmt.Fprint(stdout, renderTable([]string{"应用", "appId", "open_id"}, rows))
 	return code
+}
+
+// displayWidth returns the terminal column width of s: CJK and other wide
+// runes count as two columns.
+func displayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		if r > 0x2E7F {
+			w += 2
+		} else {
+			w++
+		}
+	}
+	return w
+}
+
+// renderTable renders a header and rows as space-aligned columns sized by
+// display width, separated by two spaces.
+func renderTable(header []string, rows [][]string) string {
+	cols := make([][]string, 0, len(rows)+1)
+	cols = append(cols, header)
+	cols = append(cols, rows...)
+	widths := make([]int, len(header))
+	for _, row := range cols {
+		for i, cell := range row {
+			if i < len(widths) && displayWidth(cell) > widths[i] {
+				widths[i] = displayWidth(cell)
+			}
+		}
+	}
+	var b strings.Builder
+	for _, row := range cols {
+		var line strings.Builder
+		for i, cell := range row {
+			line.WriteString(cell)
+			if i < len(widths) {
+				line.WriteString(strings.Repeat(" ", widths[i]-displayWidth(cell)+2))
+			}
+		}
+		b.WriteString(strings.TrimRight(line.String(), " "))
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 // runTopics implements `fx-lark topics`: list conversation bindings and their
@@ -774,8 +819,8 @@ func runTopics(args []string, stdout, stderr io.Writer) int {
 		return convs[keys[i]].UpdatedAt > convs[keys[j]].UpdatedAt
 	})
 
-	shown := 0
-	fmt.Fprintln(stdout, "话题根 ID\t群/会话\tfx 会话 ID\t最近更新")
+	header := []string{"话题根 ID", "群/会话", "fx 会话 ID", "最近更新"}
+	rows := make([][]string, 0, len(convs))
 	for _, key := range keys {
 		conv := convs[key]
 		if !allConv && conv.TopicRootID == "" {
@@ -793,10 +838,10 @@ func runTopics(args []string, stdout, stderr io.Writer) int {
 		if conv.UpdatedAt > 0 {
 			updated = time.UnixMilli(conv.UpdatedAt).Format("2006-01-02 15:04:05")
 		}
-		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", conv.TopicRootID, chatID, conv.SessionID, updated)
-		shown++
+		rows = append(rows, []string{conv.TopicRootID, chatID, conv.SessionID, updated})
 	}
-	if shown == 0 {
+	fmt.Fprint(stdout, renderTable(header, rows))
+	if len(rows) == 0 {
 		fmt.Fprintln(stdout, "（无匹配会话）")
 	}
 	return 0
