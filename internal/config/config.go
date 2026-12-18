@@ -50,25 +50,26 @@ type AppConfig struct {
 // --lark-appid) supplies AppID, AppSecret, Domain, PermissionMode and
 // GroupPolicy.
 type Config struct {
-	Apps               map[string]AppConfig `toml:"apps"`
-	Workspace          string               `toml:"workspace"`
-	Streaming          *bool                `toml:"streaming,omitempty"`
-	ReactEmoji         string               `toml:"reactEmoji,omitempty"`
-	QuestionTimeoutSec int                  `toml:"questionTimeoutSec,omitempty"`
-	MCP                string               `toml:"mcp,omitempty"`
-	Skills             string               `toml:"skills,omitempty"`
-	AllowedCommands    []string             `toml:"allowedCommands,omitempty"`
-	DeniedCommands     []string             `toml:"deniedCommands,omitempty"`
-	AllowedTools       []string             `toml:"allowedTools,omitempty"`
-	DeniedTools        []string             `toml:"deniedTools,omitempty"`
-	AllowedPaths       []string             `toml:"allowedPaths,omitempty"`
-	DeniedPaths        []string             `toml:"deniedPaths,omitempty"`
-	WritePaths         []string             `toml:"writePaths,omitempty"`
-	AllowedDomains     []string             `toml:"allowedDomains,omitempty"`
-	DeniedDomains      []string             `toml:"deniedDomains,omitempty"`
-	FXBin              string               `toml:"fxBin"`
-	StatePath          string               `toml:"statePath"`
-	Debug              bool                 `toml:"debug,omitempty"`
+	Apps                  map[string]AppConfig `toml:"apps"`
+	Workspace             string               `toml:"workspace"`
+	Streaming             *bool                `toml:"streaming,omitempty"`
+	ReactEmoji            string               `toml:"reactEmoji,omitempty"`
+	QuestionTimeoutSec    int                  `toml:"questionTimeoutSec,omitempty"`
+	MCP                   string               `toml:"mcp,omitempty"`
+	Skills                string               `toml:"skills,omitempty"`
+	AllowedCommands       []string             `toml:"allowedCommands,omitempty"`
+	DeniedCommands        []string             `toml:"deniedCommands,omitempty"`
+	AllowedTools          []string             `toml:"allowedTools,omitempty"`
+	DeniedTools           []string             `toml:"deniedTools,omitempty"`
+	AllowedPaths          []string             `toml:"allowedPaths,omitempty"`
+	DeniedPaths           []string             `toml:"deniedPaths,omitempty"`
+	WritePaths            []string             `toml:"writePaths,omitempty"`
+	AllowedDomains        []string             `toml:"allowedDomains,omitempty"`
+	DeniedDomains         []string             `toml:"deniedDomains,omitempty"`
+	SessionIdleTimeoutSec *int                 `toml:"sessionIdleTimeoutSec,omitempty"`
+	FXBin                 string               `toml:"fxBin"`
+	StatePath             string               `toml:"statePath"`
+	Debug                 bool                 `toml:"debug,omitempty"`
 
 	// Resolved from Apps + selector/env; never read from TOML directly.
 	AppName         string                 `toml:"-"`
@@ -223,6 +224,16 @@ func (c *Config) DeniedDomainsForChat(chatID string) []string {
 	return c.DeniedDomains
 }
 
+// SessionIdleTimeout returns the effective fx acp idle timeout in seconds.
+// Unset falls back to two days; zero or negative disables reaping.
+func (c *Config) SessionIdleTimeout() int {
+	const defaultIdleSec = 172800 // 2 days
+	if c.SessionIdleTimeoutSec == nil {
+		return defaultIdleSec
+	}
+	return *c.SessionIdleTimeoutSec
+}
+
 const (
 	DomainFeishu = "feishu"
 	DomainLark   = "lark"
@@ -332,6 +343,12 @@ allowedDomains = []
 # 默认 [] = 不拒绝；命中即拒绝，优先于 allowedDomains。
 # 例: ["localhost", "127.0.0.1", "*.internal"]
 deniedDomains = []
+
+# fx acp 会话空闲回收秒数:
+# 会话超过该秒数无活动时自动关闭其 fx acp 进程（内存释放）；
+# 下一条消息自动创建新会话（不保留旧上下文）。
+# 默认 172800（2 天）；0 或负数 = 关闭自动回收；也可用环境变量 FX_LARK_SESSION_IDLE_TIMEOUT_SEC。
+sessionIdleTimeoutSec = 172800
 
 # fx 可执行文件路径；默认 "fx"。
 fxBin = "fx"
@@ -744,6 +761,11 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("FX_LARK_STATE_PATH"); v != "" {
 		cfg.StatePath = v
+	}
+	if v := os.Getenv("FX_LARK_SESSION_IDLE_TIMEOUT_SEC"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.SessionIdleTimeoutSec = &n
+		}
 	}
 	if v := os.Getenv("FX_LARK_DEBUG"); v == "1" || strings.EqualFold(v, "true") {
 		cfg.Debug = true

@@ -89,6 +89,7 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     writePaths = ["~/project/src"]              # 可选；写文件进一步限制
     allowedDomains = ["example.com", "*.example.com"] # 可选；web_fetch 域名白名单
     deniedDomains = ["localhost", "*.internal"]
+    sessionIdleTimeoutSec = 172800   # 可选；fx acp 空闲回收秒数，默认 2 天，0 关闭
 
     [apps.default]
     appId = "cli_xxx"

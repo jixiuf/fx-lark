@@ -36,6 +36,7 @@ const (
 	jobPrompt jobKind = iota
 	jobReset
 	jobWorkspace
+	jobIdleReap
 )
 
 type job struct {
@@ -51,6 +52,10 @@ type conversation struct {
 	plan   capabilityPlan
 	sess   *fxsession.Session
 	jobs   chan job
+
+	// lastActivity is the time of the last user-driven job (prompt, /new,
+	// /workspace). Guarded by the bridge mutex; idle reaping uses it.
+	lastActivity time.Time
 
 	replyMu sync.RWMutex
 	replyTo string
@@ -267,6 +272,10 @@ func (b *Bridge) Run(ctx context.Context) error {
 	b.logCapabilities()
 	b.rootCtx, b.cancelRoot = context.WithCancel(ctx)
 	defer b.cancelRoot()
+
+	if b.idleTimeout() > 0 {
+		go b.idleReaper(b.rootCtx)
+	}
 
 	if b.anyFeishuMCPEnabled() {
 		if _, err := b.ensureQuestionServer(); err != nil {
@@ -549,6 +558,106 @@ func (b *Bridge) enqueue(conv *conversation, j job) {
 	}
 }
 
+// tryEnqueue enqueues without blocking or user feedback; used by the idle
+// reaper, which can simply retry on the next tick when the queue is full.
+func (b *Bridge) tryEnqueue(conv *conversation, j job) {
+	select {
+	case conv.jobs <- j:
+	default:
+	}
+}
+
+// idleTimeout returns the configured idle timeout for fx acp sessions; 0
+// disables reaping.
+func (b *Bridge) idleTimeout() time.Duration {
+	if b.cfg == nil {
+		return 0
+	}
+	sec := b.cfg.SessionIdleTimeout()
+	if sec <= 0 {
+		return 0
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// touchActivity records user-driven activity for the idle reaper.
+func (b *Bridge) touchActivity(conv *conversation) {
+	b.mu.Lock()
+	conv.lastActivity = time.Now()
+	b.mu.Unlock()
+}
+
+// idleExpired reports whether a conversation idle since last exceeds timeout.
+func idleExpired(last, now time.Time, timeout time.Duration) bool {
+	if timeout <= 0 {
+		return false
+	}
+	if last.IsZero() {
+		last = now
+	}
+	return now.Sub(last) >= timeout
+}
+
+// idleReaper periodically enqueues a reaping check to every conversation; the
+// check runs on the conversation's own worker so it never races a running
+// turn.
+func (b *Bridge) idleReaper(ctx context.Context) {
+	timeout := b.idleTimeout()
+	tick := timeout / 4
+	if tick < 30*time.Second {
+		tick = 30 * time.Second
+	}
+	if tick > time.Minute {
+		tick = time.Minute
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			b.mu.Lock()
+			convs := make([]*conversation, 0, len(b.convs))
+			for _, conv := range b.convs {
+				convs = append(convs, conv)
+			}
+			b.mu.Unlock()
+			for _, conv := range convs {
+				if conv.sess.ProcActive() {
+					b.tryEnqueue(conv, job{kind: jobIdleReap})
+				}
+			}
+		}
+	}
+}
+
+// reapIfIdle closes the fx acp process of a conversation that has been idle
+// longer than sessionIdleTimeoutSec. After reaping, the next message starts a
+// fresh fx session; workspace and capability plan are untouched.
+func (b *Bridge) reapIfIdle(conv *conversation) {
+	timeout := b.idleTimeout()
+	if timeout <= 0 {
+		return
+	}
+	b.mu.Lock()
+	last := conv.lastActivity
+	b.mu.Unlock()
+	if !idleExpired(last, time.Now(), timeout) {
+		return
+	}
+	st := conv.sess.Status()
+	if st.Busy {
+		// A running turn is not idle; the next tick rechecks after it ends.
+		return
+	}
+	if !conv.sess.ProcActive() {
+		return
+	}
+	b.logger.Printf("session idle over %s, closing fx acp: %s", timeout, conv.key)
+	conv.sess.Reset(b.rootCtx)
+}
+
 func (b *Bridge) lookupConversation(key string) *conversation {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -595,11 +704,12 @@ func (b *Bridge) getConversation(key, chatID string) *conversation {
 		}
 	}
 	conv := &conversation{
-		key:    key,
-		chatID: chatID,
-		plan:   plan,
-		sess:   sess,
-		jobs:   make(chan job, 16),
+		key:          key,
+		chatID:       chatID,
+		plan:         plan,
+		sess:         sess,
+		jobs:         make(chan job, 16),
+		lastActivity: time.Now(),
 	}
 	b.convs[key] = conv
 	b.wg.Add(1)
@@ -617,8 +727,10 @@ func (b *Bridge) runWorker(conv *conversation) {
 		case j := <-conv.jobs:
 			switch j.kind {
 			case jobPrompt:
+				b.touchActivity(conv)
 				b.processPrompt(b.rootCtx, conv, j.msg, j.text)
 			case jobReset:
+				b.touchActivity(conv)
 				// /new is a full reset: fall back to the configured global
 				// workspace, so changing workspace in config.toml applies to
 				// existing conversations with /new instead of being pinned to
@@ -627,7 +739,7 @@ func (b *Bridge) runWorker(conv *conversation) {
 					conv.sess.SetWorkspace(b.cfg.Workspace)
 				}
 				conv.sess.Reset(b.rootCtx)
-				ctx, cancel := context.WithTimeout(b.rootCtx, 30*time.Second)
+				ctx, cancel := context.WithTimeout(b.rootCtx, 90*time.Second)
 				err := conv.sess.Connect(ctx)
 				cancel()
 				if err != nil {
@@ -641,9 +753,12 @@ func (b *Bridge) runWorker(conv *conversation) {
 					b.replyText(j.msg.MessageID, "已开始新会话。")
 				}
 			case jobWorkspace:
+				b.touchActivity(conv)
 				conv.sess.Reset(b.rootCtx)
 				conv.sess.SetWorkspace(j.workspace)
 				b.replyText(j.msg.MessageID, fmt.Sprintf("已切换工作区：%s\n下一条消息将使用新工作区并创建新会话。", j.workspace))
+			case jobIdleReap:
+				b.reapIfIdle(conv)
 			}
 		}
 	}

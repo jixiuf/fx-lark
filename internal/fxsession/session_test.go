@@ -47,7 +47,7 @@ func TestConnectCreatesAndResetsSession(t *testing.T) {
 	sess := New("p2p:ou_test", workspace, fxBin, "auto", store, t.Logf, t.Logf)
 	defer sess.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	if err := sess.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)

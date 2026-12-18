@@ -157,6 +157,7 @@ system_prompt = ""
 | `writePaths` | `[]` | 可选写路径允许列表；非空时 `write_file` / `edit_file` 只能写这些路径（仍需满足 `allowedPaths`） |
 | `allowedDomains` | `[]` | 可选 `web_fetch` 域名允许列表，支持 `*.example.com` |
 | `deniedDomains` | `[]` | 可选 `web_fetch` 域名拒绝列表；命中即拒绝，优先于 `allowedDomains` |
+| `sessionIdleTimeoutSec` | `172800` | fx acp 会话空闲回收秒数（默认 2 天）；超时自动关闭进程，下次消息新建会话；`0` 关闭；可用环境变量 `FX_LARK_SESSION_IDLE_TIMEOUT_SEC` |
 | `fxBin` | `fx` | fx 可执行文件路径 |
 | `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |

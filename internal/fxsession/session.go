@@ -168,7 +168,7 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 	// Try to restore the saved fx session first.
 	if s.sessionID != "" {
 		savedID := s.sessionID
-		loadCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		loadCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		raw, err := p.Request(loadCtx, "session/load", map[string]any{
 			"sessionId":  savedID,
 			"cwd":        s.Workspace,
@@ -197,7 +197,7 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 		}
 		newParams["systemPromptMode"] = "append"
 	}
-	newCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	newCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	raw, err := p.Request(newCtx, "session/new", newParams)
 	cancel()
 	if err != nil {
@@ -444,6 +444,15 @@ func (s *Session) Status() Status {
 	st.Busy = s.active != nil
 	s.turnMu.Unlock()
 	return st
+}
+
+// ProcActive reports whether the session currently holds a live fx acp
+// process. A session without a process costs nothing and is (re)spawned
+// lazily on the next prompt.
+func (s *Session) ProcActive() bool {
+	s.procMu.Lock()
+	defer s.procMu.Unlock()
+	return s.proc != nil
 }
 
 func (s *Session) Close() {

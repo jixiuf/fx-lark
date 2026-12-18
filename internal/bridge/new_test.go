@@ -103,7 +103,7 @@ func TestNewCommandStartsNewSession(t *testing.T) {
 
 	key := "p2p:ou_new"
 	conv := b.getConversation(key, "oc_test")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	if err := conv.sess.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -123,7 +123,7 @@ func TestNewCommandStartsNewSession(t *testing.T) {
 	}
 	b.handleMessage(msg)
 
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(90 * time.Second)
 	var newID string
 	for {
 		st := conv.sess.Status()
@@ -378,7 +378,7 @@ func TestGroupNewWithoutMention(t *testing.T) {
 	b.handleMessage(msg)
 
 	key := "group:oc_group"
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(90 * time.Second)
 	for {
 		if saved := b.store.Get(key); saved.SessionID != "" {
 			break
@@ -402,3 +402,44 @@ func TestGroupNewWithoutMention(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestIdleExpired(t *testing.T) {
+	now := time.Now()
+	if idleExpired(now, now, 0) {
+		t.Fatal("timeout 0 disables reaping")
+	}
+	if idleExpired(now, now, time.Hour) {
+		t.Fatal("fresh activity should not expire")
+	}
+	if !idleExpired(now.Add(-2*time.Hour), now, time.Hour) {
+		t.Fatal("stale activity should expire")
+	}
+	if idleExpired(time.Time{}, now, time.Hour) {
+		t.Fatal("zero last activity (fresh conversation) should not expire")
+	}
+}
+
+func TestIdleReapConfig(t *testing.T) {
+	cfg := &config.Config{
+		MCP:                   "none",
+		Skills:                "all",
+		PermissionMode:        "auto",
+		GroupPolicy:           "mention",
+		SessionIdleTimeoutSec: ptrInt(3600),
+		GroupOverrides:        map[string]config.GroupConfig{},
+	}
+	b := New(cfg, nil, nil, nil)
+	if b.initErr != nil {
+		t.Fatal(b.initErr)
+	}
+	if b.idleTimeout() != time.Hour {
+		t.Fatalf("idleTimeout = %v", b.idleTimeout())
+	}
+	disabled := &config.Config{SessionIdleTimeoutSec: ptrInt(0)}
+	b2 := New(disabled, nil, nil, nil)
+	if b2.idleTimeout() != 0 {
+		t.Fatalf("disabled idleTimeout = %v", b2.idleTimeout())
+	}
+}
+
+func ptrInt(v int) *int { return &v }

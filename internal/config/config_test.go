@@ -373,3 +373,46 @@ appSecret = "sec_default"
 		t.Fatalf("env override = %+v", cfg)
 	}
 }
+
+func TestSessionIdleTimeoutDefaultAndOverride(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+`)
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.SessionIdleTimeout(); got != 172800 {
+		t.Fatalf("default sessionIdleTimeout = %d, want 172800", got)
+	}
+
+	t.Setenv("FX_LARK_SESSION_IDLE_TIMEOUT_SEC", "0")
+	cfg, err = Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.SessionIdleTimeout(); got != 0 {
+		t.Fatalf("env disabled sessionIdleTimeout = %d", got)
+	}
+
+	os.Unsetenv("FX_LARK_SESSION_IDLE_TIMEOUT_SEC")
+	path = writeConfig(t, home, `
+sessionIdleTimeoutSec = 3600
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+`)
+	cfg, err = Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.SessionIdleTimeout(); got != 3600 {
+		t.Fatalf("config sessionIdleTimeout = %d", got)
+	}
+}
