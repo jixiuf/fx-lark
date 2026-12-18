@@ -48,7 +48,7 @@ type Session struct {
 	MCPURL    string
 	// AppName is the fx-lark app that owns this session; it is persisted with
 	// the binding so `fx-lark chat --agent` can route to the owning app.
-	AppName         string
+	AppName string
 	// ExtraMCPServers are explicit ACP mcpServers entries (filtered profile
 	// servers) passed alongside the bridge's own feishu server.
 	ExtraMCPServers   []map[string]any
