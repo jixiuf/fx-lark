@@ -4,6 +4,7 @@ package skillhook
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -52,6 +53,7 @@ type toolInput struct {
 	Path      string          `json:"path"`
 	Paths     []string        `json:"paths"`
 	Pattern   string          `json:"pattern"`
+	Include   string          `json:"include"`
 	Command   string          `json:"command"`
 	Cwd       string          `json:"cwd"`
 	URL       string          `json:"url"`
@@ -98,35 +100,14 @@ func DecideWithPolicy(filterSpec string, env PolicyEnv, inputJSON []byte) (bool,
 			return false, "无法解析工具参数", err
 		}
 	}
+	home := config.HomeDir()
 
 	if ok, reason := checkCallPolicy(policy, tool, args, workspace); !ok {
 		return false, reason, nil
 	}
 	if tool == "toolbox" {
-		if run := strings.ToLower(strings.TrimSpace(args.Run)); run != "" {
-			if ok, reason := checkToolPolicy(policy, run); !ok {
-				return false, reason, nil
-			}
-			var nested toolInput
-			if len(args.Arguments) > 0 && strings.TrimSpace(string(args.Arguments)) != "null" {
-				if err := json.Unmarshal(args.Arguments, &nested); err != nil {
-					return false, "无法解析 toolbox 参数", err
-				}
-			}
-			if ok, reason := checkCallPolicy(policy, run, nested, workspace); !ok {
-				return false, reason, nil
-			}
-			if run == "shell" {
-				if ok, reason := checkShellCommand(nested.Command, policy.allowedCommands, policy.deniedCommands); !ok {
-					return false, reason, nil
-				}
-			}
-			if run == "skill" {
-				candidates := skillCandidates(nested.Name, nested.Location)
-				if len(candidates) > 0 && !filter.AllowsAny(candidates...) {
-					return false, denyReason(filter, candidates...), nil
-				}
-			}
+		if err := checkToolboxRun(filter, policy, args, home, workspace); err != nil {
+			return false, err.Error(), nil
 		}
 	}
 	if tool == "shell" {
@@ -138,7 +119,6 @@ func DecideWithPolicy(filterSpec string, env PolicyEnv, inputJSON []byte) (bool,
 		return true, "", nil
 	}
 
-	home := config.HomeDir()
 	deniedSkillList := deniedSkills(filter, home, workspace)
 
 	switch tool {
@@ -156,23 +136,10 @@ func DecideWithPolicy(filterSpec string, env PolicyEnv, inputJSON []byte) (bool,
 			// toolbox search / run do not load skill instructions.
 			return true, "", nil
 		}
-		kind := strings.ToLower(strings.TrimSpace(args.Kind))
-		if kind == "tool" || kind == "mcp_server" {
+		if !skillTargetIsSkill(args.Kind, args.Open, home, workspace) {
 			return true, "", nil
 		}
 		target := strings.TrimSpace(args.Open)
-		isSkill := kind == "skill" || strings.HasPrefix(target, "skill:") || filepath.IsAbs(target)
-		if !isSkill {
-			for _, skill := range caps.DiscoverSkills(home, workspace) {
-				if strings.EqualFold(skill.Name, target) || strings.EqualFold(skill.DirName, target) {
-					isSkill = true
-					break
-				}
-			}
-		}
-		if !isSkill {
-			return true, "", nil
-		}
 		candidates := skillCandidates("", target)
 		if len(candidates) == 0 {
 			candidates = append(candidates, target)
@@ -201,6 +168,84 @@ func DecideWithPolicy(filterSpec string, env PolicyEnv, inputJSON []byte) (bool,
 		}
 	}
 	return true, "", nil
+}
+
+// maxToolboxRunDepth bounds the nested `toolbox run toolbox ...` chains the
+// hook inspects; deeper chains are denied instead of skipped.
+const maxToolboxRunDepth = 5
+
+// skillTargetIsSkill reports whether a toolbox `open` target loads a skill's
+// instructions: an explicit kind/location, or a name matching a discovered
+// skill.
+func skillTargetIsSkill(kind, target, home, workspace string) bool {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "tool" || kind == "mcp_server" {
+		return false
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	if kind == "skill" || strings.HasPrefix(target, "skill:") || filepath.IsAbs(target) {
+		return true
+	}
+	for _, skill := range caps.DiscoverSkills(home, workspace) {
+		if strings.EqualFold(skill.Name, target) || strings.EqualFold(skill.DirName, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkToolboxRun inspects `toolbox run` chains: the called tool passes the
+// same tool/path/domain/command/skill policies, and a nested toolbox run is
+// followed recursively up to maxToolboxRunDepth.
+func checkToolboxRun(filter caps.Filter, policy parsedPolicy, args toolInput, home, workspace string) error {
+	current := args
+	for depth := 0; ; depth++ {
+		run := strings.ToLower(strings.TrimSpace(current.Run))
+		if run == "" {
+			return nil
+		}
+		if depth >= maxToolboxRunDepth {
+			return fmt.Errorf("toolbox run 嵌套超过 %d 层，策略拒绝", maxToolboxRunDepth)
+		}
+		var nested toolInput
+		if len(current.Arguments) > 0 && strings.TrimSpace(string(current.Arguments)) != "null" {
+			if err := json.Unmarshal(current.Arguments, &nested); err != nil {
+				return fmt.Errorf("无法解析 toolbox 参数: %w", err)
+			}
+		}
+		if ok, reason := checkCallPolicy(policy, run, nested, workspace); !ok {
+			return errors.New(reason)
+		}
+		if run == "shell" {
+			if ok, reason := checkShellCommand(nested.Command, policy.allowedCommands, policy.deniedCommands); !ok {
+				return errors.New(reason)
+			}
+		}
+		if run == "skill" {
+			candidates := skillCandidates(nested.Name, nested.Location)
+			if len(candidates) > 0 && !filter.AllowsAny(candidates...) {
+				return errors.New(denyReason(filter, candidates...))
+			}
+		}
+		if run != "toolbox" {
+			return nil
+		}
+		// A nested toolbox run may itself open a skill; the top-level skills
+		// check only sees the outer arguments.
+		if nested.Open != "" && skillTargetIsSkill(nested.Kind, nested.Open, home, workspace) {
+			candidates := skillCandidates("", nested.Open)
+			if len(candidates) == 0 {
+				candidates = append(candidates, strings.TrimSpace(nested.Open))
+			}
+			if !filter.AllowsAny(candidates...) {
+				return errors.New(denyReason(filter, candidates...))
+			}
+		}
+		current = nested
+	}
 }
 
 func checkShellCommand(command string, allowed, denied []string) (bool, string) {

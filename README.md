@@ -327,9 +327,10 @@ allowedCommands = ["curl *"]
 规则：
 
 - 工具策略：`deniedTools` 优先；`allowedTools` 非空时，未列出的工具全部拒绝；支持 `*` / `?` 和常见别名（`bash` = `shell`、`read` = `read_file`、`edit` = `edit_file`、`grep`、`glob`、`webfetch`）。
-- 路径策略：作用于 `read_file`、`write_file`、`edit_file`、`grep_files`、`glob_files`、`vision` 和 `shell`（cwd + 命令中的明显路径）；路径会做 `~` 展开、相对 workspace 解析和软链规范化。`grep_files` / `glob_files` 搜索目录包含任一 `deniedPaths` 时也会拒绝，防止从父目录间接搜索到被禁路径。
+- 路径策略：作用于 `read_file`、`write_file`、`edit_file`、`grep_files`、`glob_files`、`vision` 和 `shell`（cwd + 命令中的明显路径）；路径会做 `~` 展开、相对 workspace 解析和软链规范化。`grep_files` / `glob_files` 搜索目录包含任一 `deniedPaths` 时也会拒绝，防止从父目录间接搜索到被禁路径；glob 模式包含 `..` 逃逸会被拒绝。
+- shell 路径检查为尽力而为：绝对路径、`~`、含 `/` 的相对路径、相对 cwd 存在的裸文件/目录名、`file://` URL、`--opt=/path`、`-o/path` 短选项内嵌值、重定向目标都会检查；路径策略模式下禁止 `$` / 反引号展开。不带 `/` 且不存在的裸词（如 `git status`）不视为路径。
 - 域名策略：作用于 `web_fetch`，只校验初始 URL 的 host；`*.example.com` 匹配任意子域名，不匹配裸域 `example.com`。
-- `toolbox` 本身也受工具策略控制；`toolbox run <tool>` 会继续用同一套策略检查被调用的目标工具及其 `arguments`，不能通过 toolbox 绕过。
+- `toolbox` 本身也受工具策略控制；`toolbox run <tool>` 会递归（最多 5 层，超过即拒绝）用同一套策略检查被调用的目标工具及其 `arguments`，嵌套的 `toolbox run toolbox` 与嵌套 `open` skill 同样被检查，不能通过 toolbox 绕过。
 - 所有策略依赖已安装并信任 hook（`fx-lark hooks install` + `fx hook trust`）；修改后需重启 `fx-lark serve` 并对已有会话执行 `/new`。
 - 这仍是策略门而非 OS 沙箱：shell 命令解析是尽力而为，重定向、脚本内部调用、子进程、网络重定向和已进入上下文的旧内容无法完全隔离；强隔离请配合独立工作区、低权限用户、容器/沙箱和 fx 原生 `permission` 规则。
 

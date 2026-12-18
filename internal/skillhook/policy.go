@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -306,6 +307,13 @@ func checkToolPaths(p parsedPolicy, tool string, args toolInput, workspace strin
 				return false, fmt.Sprintf("路径策略禁止搜索包含 %s 的目录（deniedPaths 匹配: %s）", resolved, rule)
 			}
 		}
+		// A glob whose pattern climbs out with ".." could reach outside the
+		// declared search root.
+		for _, pattern := range []string{args.Pattern, args.Include} {
+			if globEscapesPath(pattern) {
+				return false, fmt.Sprintf("路径策略禁止 glob 模式包含 .. 逃逸（pattern: %s）", pattern)
+			}
+		}
 		return true, ""
 	case "vision":
 		for _, path := range args.Paths {
@@ -317,6 +325,20 @@ func checkToolPaths(p parsedPolicy, tool string, args toolInput, workspace strin
 		return checkShellPathPolicy(p, workspace, args)
 	}
 	return true, ""
+}
+
+// globEscapesPath reports whether a glob pattern climbs above its search root
+// with a ".." path segment.
+func globEscapesPath(pattern string) bool {
+	if strings.TrimSpace(pattern) == "" {
+		return false
+	}
+	for _, segment := range strings.Split(filepath.ToSlash(pattern), "/") {
+		if segment == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func hasShellVariable(command string) bool {
@@ -388,9 +410,9 @@ func shellTokens(command string) []string {
 	return out
 }
 
-func shellTokenPathRef(token string) string {
+func shellTokenPathRef(token, cwd string) string {
 	token = strings.TrimSpace(token)
-	if token == "" || strings.HasPrefix(token, "-") {
+	if token == "" {
 		return ""
 	}
 	lower := strings.ToLower(token)
@@ -398,6 +420,22 @@ func shellTokenPathRef(token string) string {
 		token = token[len("file://"):]
 	} else if strings.Contains(token, "://") {
 		return ""
+	}
+	// Options may embed their value: --output=/etc/x or -o/etc/x. A long
+	// option without "=" takes its value as a separate token, and bare flags
+	// name no path.
+	if strings.HasPrefix(token, "--") {
+		idx := strings.Index(token, "=")
+		if idx < 0 {
+			return ""
+		}
+		token = token[idx+1:]
+	} else if strings.HasPrefix(token, "-") {
+		if len(token) >= 3 && token[1] != '-' && token[2] == '/' {
+			token = token[2:]
+		} else {
+			return ""
+		}
 	}
 	if idx := strings.Index(token, "="); idx >= 0 && !strings.HasPrefix(token, "/") {
 		token = token[idx+1:]
@@ -412,7 +450,15 @@ func shellTokenPathRef(token string) string {
 		strings.HasPrefix(token, "./") || strings.HasPrefix(token, "../") ||
 		token == "." || token == ".." || strings.Contains(token, "/")
 	if !pathLike {
-		return ""
+		// A bare word is a path only when it exists relative to the command's
+		// cwd, so `cd secrets && cat token` is caught while `git status` is not.
+		if cwd == "" {
+			return ""
+		}
+		if _, err := os.Stat(filepath.Join(cwd, token)); err != nil {
+			return ""
+		}
+		return token
 	}
 	if idx := strings.IndexAny(token, "*?["); idx >= 0 {
 		token = token[:idx]
@@ -445,7 +491,7 @@ func checkShellPathPolicy(p parsedPolicy, workspace string, args toolInput) (boo
 		return true, ""
 	}
 	for _, token := range shellTokens(args.Command) {
-		ref := shellTokenPathRef(token)
+		ref := shellTokenPathRef(token, cwd)
 		if ref == "" {
 			continue
 		}

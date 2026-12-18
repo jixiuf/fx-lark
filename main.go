@@ -71,8 +71,10 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     allowedCommands 非空时命令的每个命令段都必须匹配任一模式；deniedCommands 命中任一模式即拒绝（优先）。
     策略模式禁止 $()、反引号、进程替换；; && || | 会拆成多个命令段分别校验。
   allowedTools / deniedTools：工具级允许/拒绝列表，支持通配符和常见别名（如 bash/read/grep/glob/webfetch）。
-  allowedPaths / deniedPaths / writePaths：文件类工具路径限制；支持相对 workspace、~、软链规范化；grep/glob 搜索目录内包含 deniedPath 时拒绝。
+  allowedPaths / deniedPaths / writePaths：文件类工具路径限制；支持相对 workspace、~、软链规范化；grep/glob 搜索目录内包含 deniedPath 时拒绝；glob 模式的 .. 逃逸会被拒绝；
+    shell 检查 cwd、绝对路径、含 / 的相对路径、相对 cwd 存在的裸名字、file://、--opt=/path、-o/path 与重定向目标；路径策略下禁止 $ 与反引号展开。
   allowedDomains / deniedDomains：web_fetch 域名限制（支持 *.example.com）。
+  toolbox run 会递归（最多 5 层）检查嵌套调用的工具、参数、命令与 skill。
   所有策略均通过 PreToolUse hook 执行，需要 fx-lark hooks install 和 fx hook trust。
   list-mcp / list-skills 会按 config.toml 中的 mcp / skills 显示启用状态。
   工作区 .mcp.json 不受 mcp 过滤；skills 过滤由 hook 对全局和工作区 skill 调用生效。

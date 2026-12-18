@@ -239,6 +239,84 @@ func TestToolPolicy(t *testing.T) {
 	if ok, reason, err := DecideWithPolicy("faceapi", PolicyEnv{AllowedTools: `["toolbox","skill"]`}, toolboxRun("skill", map[string]any{"name": "cms"})); err != nil || ok || !strings.Contains(reason, "cms") {
 		t.Fatalf("denied toolbox nested skill: ok=%v reason=%q err=%v", ok, reason, err)
 	}
+	// A nested toolbox run must not bypass the tool policy.
+	deep := toolboxRun("toolbox", map[string]any{
+		"run":       "toolbox",
+		"arguments": map[string]any{"run": "shell", "arguments": map[string]any{"command": "ls"}},
+	})
+	if ok, reason, err := DecideWithPolicy("all", env, deep); err != nil || ok || !strings.Contains(reason, "工具策略") {
+		t.Fatalf("denied nested toolbox run shell: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+}
+
+func TestNestedToolboxOpenSkillFilter(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	skillDir := filepath.Join(home, ".agents", "skills", "code-search")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: code-search\ndescription: test\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nested := fileHookInput("toolbox", map[string]any{
+		"run":       "toolbox",
+		"arguments": map[string]any{"open": "code-search"},
+	}, t.TempDir())
+	if ok, reason, err := Decide("faceapi", nested); err != nil || ok || !strings.Contains(reason, "code-search") {
+		t.Fatalf("denied nested toolbox open skill: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+}
+
+func TestShellBarePathAndOptionValues(t *testing.T) {
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "secrets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := PolicyEnv{
+		AllowedPaths: `["` + workspace + `"]`,
+		DeniedPaths:  `["` + filepath.Join(workspace, "secrets") + `"]`,
+	}
+	cases := []struct {
+		command string
+		want    bool
+	}{
+		{"git status", true},
+		{"echo hi", true},
+		{"cat secrets/token", false},
+		{"cd secrets && cat token", false},
+		{"ls secrets", false},
+		{"curl --output=/etc/x http://example.com", false},
+		{"curl -o/etc/x http://example.com", false},
+		{"curl -o /etc/x http://example.com", false},
+		{"cp a.txt /etc/x", false},
+	}
+	for _, tc := range cases {
+		ok, reason, err := DecideWithPolicy("all", env, fileHookInput("shell", map[string]any{"command": tc.command}, workspace))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.command, err)
+		}
+		if ok != tc.want {
+			t.Fatalf("%q: ok=%v want=%v reason=%q", tc.command, ok, tc.want, reason)
+		}
+	}
+}
+
+func TestGlobPatternDotDotEscape(t *testing.T) {
+	workspace := t.TempDir()
+	env := PolicyEnv{AllowedPaths: `["` + workspace + `"]`}
+	if ok, _, err := DecideWithPolicy("all", env, fileHookInput("glob_files", map[string]any{"pattern": "**/*.md", "path": workspace}, workspace)); err != nil || !ok {
+		t.Fatalf("normal glob: ok=%v err=%v", ok, err)
+	}
+	if ok, reason, err := DecideWithPolicy("all", env, fileHookInput("glob_files", map[string]any{"pattern": "../.fx/**", "path": workspace}, workspace)); err != nil || ok || !strings.Contains(reason, "..") {
+		t.Fatalf("glob .. escape: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, reason, err := DecideWithPolicy("all", env, fileHookInput("grep_files", map[string]any{"pattern": "x", "include": "a..b.txt", "path": workspace}, workspace)); err != nil || !ok {
+		t.Fatalf("grep include with .. inside filename: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, _, err := DecideWithPolicy("all", env, fileHookInput("grep_files", map[string]any{"pattern": "x", "include": "../x.txt", "path": workspace}, workspace)); err != nil || ok {
+		t.Fatalf("grep include .. escape should deny: ok=%v err=%v", ok, err)
+	}
 }
 
 func TestPathPolicy(t *testing.T) {
