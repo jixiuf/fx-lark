@@ -95,6 +95,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 | `writePaths` | `[]` | 路径数组 | 非空时 `write_file`/`edit_file` 只能写这些路径（同时仍满足 `allowedPaths`） |
 | `allowedDomains` | `[]` | 域名数组 | `web_fetch` 域名白名单，支持 `*.example.com` |
 | `deniedDomains` | `[]` | 域名数组 | `web_fetch` 域名黑名单；优先于白名单 |
+| `admins` | `[]` | open_id 数组 | 管理员（`ou_` 开头）；其消息绕过全部 per-chat 限制 |
 | `fxBin` | `"fx"` | 可执行文件路径 | fx 可执行文件 |
 | `statePath` | `"~/.fx-lark/state.json"` | 路径 | 会话绑定持久化；多 app 默认 `state-<app>.json` |
 | `debug` | `false` | `true` / `false` | 打印 ACP/fx stderr 调试日志 |
@@ -141,6 +142,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 | `domain` | `"feishu"` | `"feishu"` / `"lark"` | 国内 / 国际 |
 | `permissionMode` | `"auto"` | `"auto"` / `"ask"` / `"full-access"` | 传给 fx acp；`full-access` 关闭 fx 权限检查但不绕过本配置的 hook 策略 |
 | `groupPolicy` | `"mention"` | `"mention"` / `"open"` | 群聊必须 @ / 处理所有消息（`open` 需飞书后台权限） |
+| `admins` | 继承全局 | open_id 数组 | 应用级管理员；留空继承全局 `admins`，写 `[]` 关闭 |
 | `system_prompt` | 默认飞书提示 | 多行 `"""..."""` | 传给 fx 的完整 client system prompt；清空则不加；fx 内置提示无法移除 |
 
 ### 群级字段 `[apps.<app>.groups.<chat_id>]`
@@ -150,7 +152,17 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 - `system_prompt`：**追加**到 app 级 `system_prompt` 之后，不是覆盖。
 - `mcp`、`skills`、`permissionMode`、`groupPolicy`：覆盖 app/全局。
 - `allowedCommands`、`deniedCommands`、`allowedTools`、`deniedTools`、`allowedPaths`、`deniedPaths`、`writePaths`、`allowedDomains`、`deniedDomains`：覆盖全局同名数组；**不写 = 继承，写 `[]` = 清空全局规则**。
+- `admins`：覆盖 app/全局管理员；**不写 = 继承，写 `[]` = 该群关闭管理员绕过**（即使发送者是全局管理员，也按该群的受限能力运行）。
 - `chat_id` 是 `oc_` 开头；群聊和与机器人的单聊（p2p）都适用。
+
+### 管理员绕过 `admins`
+
+- 配置在全局、`[apps.<name>]` 或 `[apps.<app>.groups.<chat_id>]`；值为飞书 open_id（`ou_` 开头）数组。
+- 管理者发送的消息（群聊/单聊均可）绕过 skills / 工具 / 路径 / 域名 / shell 命令策略，并按 `mcp = "all"` 加载 MCP（含 ask_user 卡片）。
+- `sender_open_id` 来自飞书服务端事件，发送者无法伪造；群内其他成员不受影响。
+- 能力切换发生在下一条消息开始处理时：同一会话里发送者身份变化会重置 fx 会话（上下文清空，工作区保留），避免受限/不受限上下文互相泄漏；期间 `/status` 的「管理员模式」显示当前状态。
+- 严格群（如告警群）建议显式 `admins = []` 关闭绕过。
+- 也可用环境变量 `FX_LARK_ADMINS`（逗号分隔）覆盖应用级管理员。
 
 ## 常用配置模板
 

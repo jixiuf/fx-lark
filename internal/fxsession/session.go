@@ -423,6 +423,21 @@ func (s *Session) Reset(ctx context.Context) {
 	s.logf("session reset (%s)", s.Key)
 }
 
+// Reconfigure replaces the capability settings used for the next fx session:
+// policy environment, MCP servers, client system prompt and ask_user MCP URL.
+// The live fx acp process and its fx session are ended so the next prompt
+// starts a fresh process with the new settings; the workspace is preserved.
+func (s *Session) Reconfigure(profileAll bool, extraServers []map[string]any, systemPrompt, mcpURL string, extraEnv []string) {
+	s.Reset(context.Background())
+	s.procMu.Lock()
+	s.ProfileMCPServers = profileAll
+	s.ExtraMCPServers = extraServers
+	s.SystemPrompt = systemPrompt
+	s.MCPURL = mcpURL
+	s.ExtraEnv = extraEnv
+	s.procMu.Unlock()
+}
+
 // SetWorkspace changes the workspace used for the next fx session.
 func (s *Session) SetWorkspace(workspace string) {
 	s.procMu.Lock()

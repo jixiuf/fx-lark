@@ -74,6 +74,8 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
   allowedPaths / deniedPaths / writePaths：文件类工具路径限制；支持相对 workspace、~、软链规范化；grep/glob 搜索目录内包含 deniedPath 时拒绝；glob 模式的 .. 逃逸会被拒绝；
     shell 检查 cwd、绝对路径、含 / 的相对路径、相对 cwd 存在的裸名字、file://、--opt=/path、-o/path 与重定向目标；路径策略下禁止 $ 与反引号展开。
   allowedDomains / deniedDomains：web_fetch 域名限制（支持 *.example.com）。
+  admins：管理员 open_id（ou_ 开头）列表；其消息绕过 skills/工具/路径/域名/命令策略并按 mcp=all 加载 MCP。
+    可在 app / 群级覆盖；群级 [] 关闭该群绕过。切换身份时会重置 fx 会话（上下文清空，工作区保留）。
   toolbox run 会递归（最多 5 层）检查嵌套调用的工具、参数、命令与 skill。
   所有策略均通过 PreToolUse hook 执行，需要 fx-lark hooks install 和 fx hook trust。
   list-mcp / list-skills 会按 config.toml 中的 mcp / skills 显示启用状态。
@@ -91,6 +93,7 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     writePaths = ["~/project/src"]              # 可选；写文件进一步限制
     allowedDomains = ["example.com", "*.example.com"] # 可选；web_fetch 域名白名单
     deniedDomains = ["localhost", "*.internal"]
+    admins = ["ou_your_open_id"]               # 可选；管理员消息绕过限制
     sessionIdleTimeoutSec = 172800   # 可选；fx acp 空闲回收秒数，默认 2 天，0 关闭
 
     [apps.default]
@@ -116,8 +119,9 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     writePaths = ["~/project/src"]
     allowedDomains = ["docs.example.com"]
     deniedDomains = ["bad.example.com"]
+    admins = ["ou_your_open_id"]      # 覆盖 app/全局 admins；[] 关闭该群绕过
   permissionMode / groupPolicy / domain / system_prompt / groups 跟随各自 app 配置。
-  groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略，并追加 system_prompt。
+  groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略 / admins，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
   groups 中留空的字段继承 app / 全局配置；其他未写字段同样继承。
   mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a；只能通过 config.toml 配置。

@@ -157,6 +157,7 @@ system_prompt = ""
 | `writePaths` | `[]` | 可选写路径允许列表；非空时 `write_file` / `edit_file` 只能写这些路径（仍需满足 `allowedPaths`） |
 | `allowedDomains` | `[]` | 可选 `web_fetch` 域名允许列表，支持 `*.example.com` |
 | `deniedDomains` | `[]` | 可选 `web_fetch` 域名拒绝列表；命中即拒绝，优先于 `allowedDomains` |
+| `admins` | `[]` | 管理员 open_id（`ou_` 开头）列表；其消息绕过 skills / 工具 / 路径 / 域名 / 命令策略并按 `mcp = "all"` 加载 MCP；可在 app / 群级覆盖，群级 `[]` 关闭 |
 | `sessionIdleTimeoutSec` | `172800` | fx acp 会话空闲回收秒数（默认 2 天）；超时自动关闭进程，下次消息新建会话；`0` 关闭；可用环境变量 `FX_LARK_SESSION_IDLE_TIMEOUT_SEC` |
 | `fxBin` | `fx` | fx 可执行文件路径 |
 | `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
@@ -181,6 +182,7 @@ system_prompt = ""
 | `allowedTools` / `deniedTools` | 字符串数组 / `[]` | 覆盖全局工具策略；未写继承全局，显式 `[]` 清空 |
 | `allowedPaths` / `deniedPaths` / `writePaths` | 字符串数组 / `[]` | 覆盖全局路径策略；未写继承全局，显式 `[]` 清空 |
 | `allowedDomains` / `deniedDomains` | 字符串数组 / `[]` | 覆盖全局 `web_fetch` 域名策略；未写继承全局，显式 `[]` 清空 |
+| `admins` | open_id 数组 / `[]` | 覆盖 app/全局管理员；未写继承，显式 `[]` 关闭该群的管理员绕过 |
 
 关于“两层”系统提示词：
 
@@ -333,6 +335,16 @@ allowedCommands = ["curl *"]
 - `toolbox` 本身也受工具策略控制；`toolbox run <tool>` 会递归（最多 5 层，超过即拒绝）用同一套策略检查被调用的目标工具及其 `arguments`，嵌套的 `toolbox run toolbox` 与嵌套 `open` skill 同样被检查，不能通过 toolbox 绕过。
 - 所有策略依赖已安装并信任 hook（`fx-lark hooks install` + `fx hook trust`）；修改后需重启 `fx-lark serve` 并对已有会话执行 `/new`。
 - 这仍是策略门而非 OS 沙箱：shell 命令解析是尽力而为，重定向、脚本内部调用、子进程、网络重定向和已进入上下文的旧内容无法完全隔离；强隔离请配合独立工作区、低权限用户、容器/沙箱和 fx 原生 `permission` 规则。
+
+### 管理员绕过（admins）
+
+在全局、app 或群级配置 `admins = ["ou_xxx"]`（飞书 open_id）。管理者的消息即使在受限群里也会绕过上述 skills / 工具 / 路径 / 域名 / shell 命令策略，并按 `mcp = "all"` 加载 MCP（含 ask_user 卡片）；群内其他成员照常受限。
+
+- 身份依据消息事件里的 `sender_open_id`（飞书服务端填充，发送者不可伪造），不是消息文本。
+- 同一会话中发送者能力不同（管理员 ↔ 普通成员）时，下一条消息开始处理前会重置 fx 会话：上下文清空、工作区保留，避免受限/不受限上下文互相泄漏；`/status` 中「管理员模式」显示当前状态。
+- 群级 `admins = []` 可对个别群（如严格告警群）关闭绕过；未写的群继承 app / 全局列表。
+- `FX_LARK_ADMINS` 环境变量（逗号分隔）可覆盖应用级管理员。
+- 修改 `admins` 后需重启 `fx-lark serve`。
 
 ## 交互式提问（点击/多选）
 

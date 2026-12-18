@@ -37,7 +37,7 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"apps", "workspace", "streaming", "reactEmoji", "questionTimeoutSec",
 		"mcp", "skills", "allowedCommands", "deniedCommands",
 		"allowedTools", "deniedTools", "allowedPaths", "deniedPaths", "writePaths",
-		"allowedDomains", "deniedDomains", "fxBin", "statePath", "debug",
+		"allowedDomains", "deniedDomains", "admins", "fxBin", "statePath", "debug",
 	} {
 		if _, ok := parsed[key]; !ok {
 			t.Fatalf("template missing top-level field %q:\n%s", key, raw)
@@ -79,6 +79,8 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"writePaths = []",
 		"allowedDomains = []",
 		"deniedDomains = []",
+		"admins = []",
+		"# admins = [\"ou_xxxxxxxx\"]       # 覆盖 app/全局 admins；[] 关闭该群的管理员绕过",
 		"[apps.default.groups]",
 		"该群/单聊的追加系统提示（追加到 app 级 system_prompt 之后，不是覆盖）",
 		"# mcp = \"all\"                    # 覆盖全局 mcp；可取: all / none / a,b / all,-a",

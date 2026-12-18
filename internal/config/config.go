@@ -30,16 +30,18 @@ type GroupConfig struct {
 	WritePaths      []string `toml:"writePaths,omitempty"`
 	AllowedDomains  []string `toml:"allowedDomains,omitempty"`
 	DeniedDomains   []string `toml:"deniedDomains,omitempty"`
+	Admins          []string `toml:"admins,omitempty"`
 }
 
 // AppConfig is one Feishu/Lark application entry under "apps" in config.toml.
 type AppConfig struct {
-	AppID          string `toml:"appId"`
-	AppSecret      string `toml:"appSecret"`
-	Domain         string `toml:"domain,omitempty"`
-	PermissionMode string `toml:"permissionMode,omitempty"`
-	GroupPolicy    string `toml:"groupPolicy,omitempty"`
-	SystemPrompt   string `toml:"system_prompt,omitempty"`
+	AppID          string   `toml:"appId"`
+	AppSecret      string   `toml:"appSecret"`
+	Domain         string   `toml:"domain,omitempty"`
+	PermissionMode string   `toml:"permissionMode,omitempty"`
+	GroupPolicy    string   `toml:"groupPolicy,omitempty"`
+	Admins         []string `toml:"admins,omitempty"`
+	SystemPrompt   string   `toml:"system_prompt,omitempty"`
 	// Groups is keyed by chat_id (oc_...): group chat or p2p chat with the bot.
 	Groups map[string]GroupConfig `toml:"groups,omitempty"`
 }
@@ -66,6 +68,7 @@ type Config struct {
 	WritePaths            []string             `toml:"writePaths,omitempty"`
 	AllowedDomains        []string             `toml:"allowedDomains,omitempty"`
 	DeniedDomains         []string             `toml:"deniedDomains,omitempty"`
+	Admins                []string             `toml:"admins,omitempty"`
 	SessionIdleTimeoutSec *int                 `toml:"sessionIdleTimeoutSec,omitempty"`
 	FXBin                 string               `toml:"fxBin"`
 	StatePath             string               `toml:"statePath"`
@@ -224,6 +227,37 @@ func (c *Config) DeniedDomainsForChat(chatID string) []string {
 	return c.DeniedDomains
 }
 
+// AdminsForChat returns the effective admin open_id list for chatID: a group
+// list overrides the app list, which overrides the global list. An explicit
+// empty group list disables admin bypass in that chat.
+func (c *Config) AdminsForChat(chatID string) []string {
+	if app := c.Apps[c.AppName]; app.Admins != nil {
+		if group := c.GroupConfigForChat(chatID); group.Admins != nil {
+			return group.Admins
+		}
+		return app.Admins
+	}
+	if group := c.GroupConfigForChat(chatID); group.Admins != nil {
+		return group.Admins
+	}
+	return c.Admins
+}
+
+// IsAdminForChat reports whether senderOpenID is an admin in chatID. Admin
+// messages bypass the per-chat skills/tool/path/domain/command policies.
+func (c *Config) IsAdminForChat(chatID, senderOpenID string) bool {
+	sender := strings.TrimSpace(senderOpenID)
+	if sender == "" {
+		return false
+	}
+	for _, admin := range c.AdminsForChat(chatID) {
+		if strings.TrimSpace(admin) == sender {
+			return true
+		}
+	}
+	return false
+}
+
 // SessionIdleTimeout returns the effective fx acp idle timeout in seconds.
 // Unset falls back to two days; zero or negative disables reaping.
 func (c *Config) SessionIdleTimeout() int {
@@ -344,6 +378,13 @@ allowedDomains = []
 # 例: ["localhost", "127.0.0.1", "*.internal"]
 deniedDomains = []
 
+# 管理员 open_id 列表（ou_ 开头）:
+# 管理者发送的消息（群聊/单聊均可）绕过 skills / 工具 / 路径 / 域名 / shell 命令限制，
+# 并按全局 mcp 配置加载 MCP。sender_open_id 来自飞书服务端事件，不可由发送者伪造。
+# 可在 [apps.<名称>] 或 [apps.<名称>.groups.<chat_id>] 中覆盖；群级显式 [] = 该群关闭管理员绕过。
+# 例: ["ou_xxxxxxxx"]
+admins = []
+
 # fx acp 会话空闲回收秒数:
 # 会话超过该秒数无活动时自动关闭其 fx acp 进程（内存释放）；
 # 下一条消息自动创建新会话（不保留旧上下文）。
@@ -385,6 +426,11 @@ permissionMode = "auto"
 #   "open"    处理群内所有消息（需飞书后台“获取群组中所有消息”权限）
 groupPolicy = "mention"
 
+# 管理员 open_id 列表（ou_ 开头）:
+# 管理者发送的消息绕过 skills / 工具 / 路径 / 域名 / shell 命令限制（群聊和单聊均生效）。
+# 留空继承全局 admins；显式 [] 表示本应用关闭管理员绕过。
+# admins = ["ou_xxxxxxxx"]
+
 # 传给 fx 的客户端系统提示词（完整内容，不是追加）；可自由修改或清空。
 # 清空后桥接不会附加任何默认客户端提示；fx 内置系统提示无法通过这里移除。
 # 多行使用 TOML 多行字符串。
@@ -419,6 +465,7 @@ __SYSTEM_PROMPT__
 # writePaths = ["~/project/src"] # 覆盖全局 writePaths；[] 清空
 # allowedDomains = ["example.com"] # 覆盖全局 allowedDomains；[] 清空
 # deniedDomains = ["localhost"]  # 覆盖全局 deniedDomains；[] 清空
+# admins = ["ou_xxxxxxxx"]       # 覆盖 app/全局 admins；[] 关闭该群的管理员绕过
 #
 # 严格隔离示例:
 # [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
@@ -517,6 +564,11 @@ func Load(path, selector string) (*Config, error) {
 	cfg.PermissionMode = app.PermissionMode
 	cfg.GroupPolicy = app.GroupPolicy
 	cfg.AppSystemPrompt = app.SystemPrompt
+	app.Admins, err = normalizeList("admins", app.Admins)
+	if err != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, err)
+	}
+	cfg.Apps[appName] = app
 	cfg.GroupOverrides = make(map[string]GroupConfig, len(app.Groups))
 	for chatID, group := range app.Groups {
 		normalized, err := normalizeGroupPolicy(group)
@@ -566,6 +618,9 @@ func Load(path, selector string) (*Config, error) {
 		return nil, errPattern
 	}
 	if cfg.DeniedDomains, errPattern = normalizeList("deniedDomains", cfg.DeniedDomains); errPattern != nil {
+		return nil, errPattern
+	}
+	if cfg.Admins, errPattern = normalizeList("admins", cfg.Admins); errPattern != nil {
 		return nil, errPattern
 	}
 
@@ -711,6 +766,10 @@ func normalizeGroupPolicy(group GroupConfig) (GroupConfig, error) {
 	if err != nil {
 		return GroupConfig{}, err
 	}
+	admins, err := normalizeList("admins", group.Admins)
+	if err != nil {
+		return GroupConfig{}, err
+	}
 	return GroupConfig{
 		SystemPrompt:    group.SystemPrompt,
 		MCP:             strings.TrimSpace(group.MCP),
@@ -726,6 +785,7 @@ func normalizeGroupPolicy(group GroupConfig) (GroupConfig, error) {
 		WritePaths:      writePaths,
 		AllowedDomains:  allowedDomains,
 		DeniedDomains:   deniedDomains,
+		Admins:          admins,
 	}, nil
 }
 
@@ -765,6 +825,19 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("FX_LARK_SESSION_IDLE_TIMEOUT_SEC"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.SessionIdleTimeoutSec = &n
+		}
+	}
+	if v := os.Getenv("FX_LARK_ADMINS"); v != "" {
+		var admins []string
+		for _, item := range strings.Split(v, ",") {
+			if item = strings.TrimSpace(item); item != "" {
+				admins = append(admins, item)
+			}
+		}
+		if admins != nil {
+			app := cfg.Apps[cfg.AppName]
+			app.Admins = admins
+			cfg.Apps[cfg.AppName] = app
 		}
 	}
 	if v := os.Getenv("FX_LARK_DEBUG"); v == "1" || strings.EqualFold(v, "true") {

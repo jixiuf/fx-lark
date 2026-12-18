@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -36,6 +37,7 @@ const (
 	jobPrompt jobKind = iota
 	jobReset
 	jobWorkspace
+	jobCapabilities
 	jobIdleReap
 )
 
@@ -44,14 +46,21 @@ type job struct {
 	msg       *feishu.Message
 	text      string
 	workspace string
+	admin     bool
 }
 
 type conversation struct {
 	key    string
 	chatID string
-	plan   capabilityPlan
-	sess   *fxsession.Session
-	jobs   chan job
+	// admin tracks whether the conversation's fx session runs with the
+	// unrestricted admin capability plan. It is only touched by the serialized
+	// worker (applyCapabilities) and read by message handlers; atomic avoids a
+	// data race between them.
+	admin atomic.Bool
+	// mcpToken is the ask_user MCP endpoint token of the current session.
+	mcpToken string
+	sess     *fxsession.Session
+	jobs     chan job
 
 	// lastActivity is the time of the last user-driven job (prompt, /new,
 	// /workspace). Guarded by the bridge mutex; idle reaping uses it.
@@ -136,6 +145,7 @@ type Bridge struct {
 
 	defaultPlan capabilityPlan
 	chatPlans   map[string]capabilityPlan
+	adminPlan   capabilityPlan
 	initErr     error
 
 	chatMu    sync.Mutex
@@ -219,6 +229,15 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 		}
 		b.chatPlans[chatID] = plan
 	}
+	// Admin messages bypass the per-chat skills/tool/path/domain/command
+	// policies and load MCP without chat filters (fx native profile loading,
+	// which includes the built-in feishu ask_user MCP).
+	adminPlan, err := buildPlan("all", "all", nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		b.initErr = err
+		return b
+	}
+	b.adminPlan = adminPlan
 	return b
 }
 
@@ -489,9 +508,11 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		return
 	}
 
-	conv := b.getConversation(key, msg.ChatID)
+	admin := b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID)
+	conv := b.getConversation(key, msg.ChatID, admin)
 	if cmd == "/new" {
 		b.cancelPendingForConversation(key, "已开始新会话")
+		b.enqueueCapabilities(conv, admin, msg)
 		conv.sess.Cancel()
 		b.enqueue(conv, job{kind: jobReset, msg: msg})
 		return
@@ -512,13 +533,15 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 			return
 		}
 		b.cancelPendingForConversation(key, "已切换工作区")
+		b.enqueueCapabilities(conv, admin, msg)
 		conv.sess.Cancel()
 		b.enqueue(conv, job{kind: jobWorkspace, msg: msg, workspace: abs})
 		return
 	}
 
 	// A text reply while a question card is pending answers that question
-	// instead of starting a new agent turn.
+	// instead of starting a new agent turn. It runs in the session that asked,
+	// so the sender's capability plan is not switched here.
 	if pending := b.pendingForKey(key); pending != nil {
 		if text == "" {
 			return
@@ -552,7 +575,18 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		}
 	}
 
+	b.enqueueCapabilities(conv, admin, msg)
 	b.enqueue(conv, job{kind: jobPrompt, msg: msg, text: text})
+}
+
+// enqueueCapabilities queues a capability-plan switch when the message sender
+// runs under a different plan than the conversation's current session. The
+// switch runs in the serialized worker, so it never interrupts an active turn.
+func (b *Bridge) enqueueCapabilities(conv *conversation, admin bool, msg *feishu.Message) {
+	if conv.admin.Load() == admin {
+		return
+	}
+	b.enqueue(conv, job{kind: jobCapabilities, msg: msg, admin: admin})
 }
 
 func isSlashCommand(text string) bool {
@@ -678,7 +712,9 @@ func (b *Bridge) lookupConversation(key string) *conversation {
 	return b.convs[key]
 }
 
-func (b *Bridge) getConversation(key, chatID string) *conversation {
+// getConversation returns the conversation for key, creating it (and its
+// worker) with the sender's capability plan when missing.
+func (b *Bridge) getConversation(key, chatID string, admin bool) *conversation {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if conv, ok := b.convs[key]; ok {
@@ -697,7 +733,43 @@ func (b *Bridge) getConversation(key, chatID string) *conversation {
 			b.logger.Printf("debug [%s] "+format, append([]any{keyForLog}, args...)...)
 		}
 	}
-	plan := b.planForChat(chatID)
+	plan := b.planForSender(chatID, admin)
+	sess := b.newSession(key, chatID, plan, workspace, logf, debugf)
+	conv := &conversation{
+		key:          key,
+		chatID:       chatID,
+		sess:         sess,
+		jobs:         make(chan job, 16),
+		lastActivity: time.Now(),
+	}
+	conv.admin.Store(admin)
+	if plan.mcpFilter.Allows("feishu") {
+		if url, token := b.registerFeishuMCP(key); url != "" {
+			sess.MCPURL = url
+			conv.mcpToken = token
+		} else {
+			b.logger.Printf("[%s] question MCP server unavailable", key)
+		}
+	}
+	b.convs[key] = conv
+	b.wg.Add(1)
+	go b.runWorker(conv)
+	return conv
+}
+
+// planForSender returns the capability plan for a message sender: admins get
+// the unrestricted plan, everyone else the per-chat plan.
+func (b *Bridge) planForSender(chatID string, admin bool) capabilityPlan {
+	if admin {
+		return b.adminPlan
+	}
+	return b.planForChat(chatID)
+}
+
+// newSession builds an fx session for one capability plan. The skills filter
+// and policy lists reach the fx PreToolUse hook through the process
+// environment, so a plan change requires a new fx acp process.
+func (b *Bridge) newSession(key, chatID string, plan capabilityPlan, workspace string, logf, debugf func(string, ...any)) *fxsession.Session {
 	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionModeForChat(chatID), b.store, logf, debugf)
 	sess.ProfileMCPServers = plan.profileMCP.UseProfileAll
 	sess.ExtraMCPServers = plan.profileMCP.Servers
@@ -706,29 +778,21 @@ func (b *Bridge) getConversation(key, chatID string) *conversation {
 		sess.ExtraEnv = append(sess.ExtraEnv, skillhook.EnvFilter+"="+plan.skillsFilter.String())
 	}
 	sess.ExtraEnv = append(sess.ExtraEnv, plan.policy().Env()...)
-	if plan.mcpFilter.Allows("feishu") {
-		if qSrv, err := b.ensureQuestionServer(); err == nil {
-			token := mcphttp.RandomToken()
-			qSrv.Register(token, func(ctx context.Context, name string, args json.RawMessage) (string, error) {
-				return b.handleAskTool(ctx, key, args)
-			})
-			sess.MCPURL = qSrv.URL(token)
-		} else {
-			b.logger.Printf("[%s] question MCP server unavailable: %v", key, err)
-		}
+	return sess
+}
+
+// registerFeishuMCP attaches a fresh ask_user MCP endpoint for one
+// conversation key. It returns the endpoint URL and its token.
+func (b *Bridge) registerFeishuMCP(key string) (string, string) {
+	qSrv, err := b.ensureQuestionServer()
+	if err != nil {
+		return "", ""
 	}
-	conv := &conversation{
-		key:          key,
-		chatID:       chatID,
-		plan:         plan,
-		sess:         sess,
-		jobs:         make(chan job, 16),
-		lastActivity: time.Now(),
-	}
-	b.convs[key] = conv
-	b.wg.Add(1)
-	go b.runWorker(conv)
-	return conv
+	token := mcphttp.RandomToken()
+	qSrv.Register(token, func(ctx context.Context, name string, args json.RawMessage) (string, error) {
+		return b.handleAskTool(ctx, key, args)
+	})
+	return qSrv.URL(token), token
 }
 
 func (b *Bridge) runWorker(conv *conversation) {
@@ -779,6 +843,9 @@ func (b *Bridge) runWorker(conv *conversation) {
 					reply += "\n" + hint
 				}
 				b.replyTextAuto(b.rootCtx, j.msg, reply)
+			case jobCapabilities:
+				b.touchActivity(conv)
+				b.applyCapabilities(conv, j.admin)
 			case jobIdleReap:
 				b.reapIfIdle(conv)
 			}
@@ -805,6 +872,51 @@ func topicHint(msg *feishu.Message) string {
 // topic (reply_in_thread=true). Only bare top-level group mentions qualify;
 // p2p chats have one shared session, replies and threads already carry their
 // topic, and topic-form groups make every message a topic by itself.
+// applyCapabilities switches a conversation's fx session between the
+// restricted per-chat plan and the unrestricted admin plan. The current fx
+// session (and its context) is discarded: capabilities are enforced through
+// process environment variables, and keeping the old context would leak
+// unrestricted-session content into a restricted session or vice versa.
+func (b *Bridge) applyCapabilities(conv *conversation, admin bool) {
+	if conv.admin.Load() == admin {
+		return
+	}
+	plan := b.planForSender(conv.chatID, admin)
+	env := plan.policy().Env()
+	if !plan.skillsFilter.IsAll() {
+		env = append([]string{skillhook.EnvFilter + "=" + plan.skillsFilter.String()}, env...)
+	}
+	oldToken := conv.mcpToken
+	mcpURL := ""
+	if plan.mcpFilter.Allows("feishu") {
+		if url, token := b.registerFeishuMCP(conv.key); url != "" {
+			mcpURL = url
+			conv.mcpToken = token
+		} else {
+			conv.mcpToken = ""
+		}
+	} else {
+		conv.mcpToken = ""
+	}
+	conv.sess.Reconfigure(
+		plan.profileMCP.UseProfileAll,
+		plan.profileMCP.Servers,
+		b.cfg.SystemPromptForChat(conv.chatID),
+		mcpURL,
+		env,
+	)
+	if oldToken != "" && oldToken != conv.mcpToken {
+		b.qMu.Lock()
+		if b.qServer != nil {
+			b.qServer.Unregister(oldToken)
+		}
+		b.qMu.Unlock()
+	}
+	conv.admin.Store(admin)
+	b.logger.Printf("[%s] capabilities switched: admin=%v mcp=%s skills=%s", conv.key, admin,
+		plan.mcpFilter.String(), plan.skillsFilter.String())
+}
+
 func (b *Bridge) replyInThread(ctx context.Context, msg *feishu.Message) bool {
 	if msg == nil || msg.ChatType != "group" {
 		return false
@@ -1288,7 +1400,11 @@ func (b *Bridge) statusText(key, chatID string) string {
 	queued := 0
 	plan := b.planForChat(chatID)
 	if conv != nil {
-		plan = conv.plan
+		if conv.admin.Load() {
+			plan = b.adminPlan
+		} else {
+			plan = b.planForChat(chatID)
+		}
 		if conv.chatID != "" {
 			chatID = conv.chatID
 		}
@@ -1313,9 +1429,13 @@ func (b *Bridge) statusText(key, chatID string) string {
 	if busy {
 		stateText = "处理中"
 	}
-	return fmt.Sprintf("应用: %s（%s）\n会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）\n权限模式: %s\n群策略: %s\nMCP: %s\nSkills: %s\nAllowedCommands: %s\nDeniedCommands: %s",
+	adminMode := "关闭"
+	if conv != nil && conv.admin.Load() {
+		adminMode = "开启（绕过 skills/工具/路径/域名/命令限制）"
+	}
+	return fmt.Sprintf("应用: %s（%s）\n会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）\n权限模式: %s\n群策略: %s\n管理员模式: %s\nMCP: %s\nSkills: %s\nAllowedCommands: %s\nDeniedCommands: %s",
 		b.cfg.AppName, b.cfg.AppID, key, workspace, sessionID, model, stateText, queued,
-		b.cfg.PermissionModeForChat(chatID), b.cfg.GroupPolicyForChat(chatID),
+		b.cfg.PermissionModeForChat(chatID), b.cfg.GroupPolicyForChat(chatID), adminMode,
 		plan.mcpFilter.String(), plan.skillsFilter.String(),
 		strings.Join(plan.allowedCommands, ", "), strings.Join(plan.deniedCommands, ", "))
 }

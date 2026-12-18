@@ -25,7 +25,7 @@ func clearEnv(t *testing.T) {
 		"FX_LARK_CONFIG", "FX_LARK_APP_ID", "FX_LARK_APP_SECRET", "FX_LARK_DOMAIN",
 		"FX_LARK_WORKSPACE", "FX_LARK_PERMISSION_MODE", "FX_LARK_GROUP_POLICY",
 		"FX_LARK_FX_BIN", "FX_LARK_REACT_EMOJI", "FX_LARK_QUESTION_TIMEOUT_SEC",
-		"FX_LARK_STATE_PATH", "FX_LARK_DEBUG",
+		"FX_LARK_STATE_PATH", "FX_LARK_DEBUG", "FX_LARK_ADMINS",
 	} {
 		t.Setenv(key, "")
 	}
@@ -268,6 +268,66 @@ deniedDomains = []
 		if len(got) != 0 {
 			t.Fatalf("cleared %s = %v", name, got)
 		}
+	}
+}
+
+func TestLoadAdmins(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `
+admins = ["ou_global"]
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+admins = ["ou_app"]
+
+[apps.default.groups.oc_group]
+admins = ["ou_group"]
+
+[apps.default.groups.oc_clear]
+admins = []
+
+[apps.other]
+appId = "cli_other"
+appSecret = "sec_other"
+`)
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.AdminsForChat("oc_group"); len(got) != 1 || got[0] != "ou_group" {
+		t.Fatalf("group admins = %v", got)
+	}
+	if got := cfg.AdminsForChat("oc_clear"); len(got) != 0 {
+		t.Fatalf("cleared admins = %v", got)
+	}
+	if got := cfg.AdminsForChat("oc_inherit"); len(got) != 1 || got[0] != "ou_app" {
+		t.Fatalf("app admins = %v", got)
+	}
+	if !cfg.IsAdminForChat("oc_group", "ou_group") || cfg.IsAdminForChat("oc_group", "ou_app") {
+		t.Fatal("admin check should use the group list only")
+	}
+	if !cfg.IsAdminForChat("oc_inherit", "ou_app") {
+		t.Fatal("app admins should apply outside groups")
+	}
+
+	other, err := Load(path, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := other.AdminsForChat("oc_any"); len(got) != 1 || got[0] != "ou_global" {
+		t.Fatalf("global admins fallback = %v", got)
+	}
+
+	t.Setenv("FX_LARK_ADMINS", " ou_env1 , ou_env2 ,")
+	cfg, err = Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.AdminsForChat("oc_inherit"); len(got) != 2 || got[0] != "ou_env1" || got[1] != "ou_env2" {
+		t.Fatalf("env admins = %v", got)
 	}
 }
 
