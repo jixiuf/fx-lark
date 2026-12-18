@@ -58,6 +58,17 @@ func (s *Store) Get(key string) Conversation {
 	return s.data.Conversations[key]
 }
 
+// List returns a snapshot of every conversation binding.
+func (s *Store) List() map[string]Conversation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]Conversation, len(s.data.Conversations))
+	for key, conv := range s.data.Conversations {
+		out[key] = conv
+	}
+	return out
+}
+
 func (s *Store) Set(key string, conv Conversation) error {
 	s.mu.Lock()
 	conv.UpdatedAt = time.Now().UnixMilli()

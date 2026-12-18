@@ -186,6 +186,8 @@ fx-lark chat --to ou_xxx --text "hi"            # 单聊某用户
 fx-lark chat --to oc_xxx --text "hi"            # 发到某群
 fx-lark chat --thread om_xxx --text "hi"        # 在话题内发送
 echo 内容 | fx-lark chat --to ou_xxx            # stdin 输入
+fx-lark bot-info --all                          # 所有机器人的 open_id
+fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --thread 的参数）
 ```
 
 ### fx-lark chat 发消息
@@ -197,16 +199,19 @@ echo 内容 | fx-lark chat --to ou_xxx            # stdin 输入
 - 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
 
-### 获取 open_id
+### 获取 open_id 与 thread_id
 
 ```bash
 fx-lark bot-info            # 当前应用的机器人 open_id
 fx-lark bot-info --all      # 配置中所有应用的机器人 open_id（应用名 <TAB> appId <TAB> open_id）
+fx-lark topics              # 已绑定会话的话题根 ID（om_），按最近活动排序
+fx-lark topics --chat oc_x  # 只看某群；--all-conv 含无话题的会话
 ```
 
 - 机器人 open_id：用于群里 `<at user_id="..."></at>` @ 机器人、区分多台机器人；`serve` 启动日志也会打印当前应用的。
 - 用户 open_id：成员给机器人发一条消息，`[飞书消息上下文]` 的 `sender_open_id` 即是；`request_bypass` 卡片也会显示请求者 open_id；或查飞书管理后台。
-- 用途：`admins` 配置、`fx-lark chat --to ou_xxx`、群内 `<at>` 标签。
+- thread_id（话题根消息 om_）：`fx-lark topics` 从 state.json 列出（即 `chat --thread` 的参数）；也可开 `debug = true` 看每条消息日志的 `root=` / `thread=` 字段，或直接读 state.json 的 `topicRootId`。
+- 用途：`admins` 配置、`fx-lark chat --to ou_xxx`、`chat --thread om_xxx`、群内 `<at>` 标签。
 
 ## 管理的文件
 

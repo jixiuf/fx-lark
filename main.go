@@ -37,6 +37,7 @@ Commands:
   serve          启动飞书 ↔ fx 桥接
   chat           用所选应用（appId）的机器人主动发消息
   bot-info       查看机器人（appId）的 open_id，--all 列出全部应用
+  topics         列出会话及话题根 ID（chat --thread 的参数来源）
   list-mcp       列出 MCP servers 及当前启用状态
   list-skills    列出 skills 及当前启用状态
   hooks          安装/卸载 fx skill guard hook
@@ -197,6 +198,25 @@ Flags:
   -h, --help            显示帮助
 `
 
+const topicsUsage = `用法:
+  fx-lark topics [flags]
+
+列出桥接已绑定的会话及其话题根消息 ID（om_ 开头）。
+话题根 ID 即 ` + "`fx-lark chat --thread`" + ` 需要的 thread 参数；
+` + "`chat --thread <om_...>`" + ` 会把消息回复进该话题线程。
+
+默认只列出有话题根的会话；--all-conv 列出全部（含单聊和无话题群会话）。
+
+Flags:
+  --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
+  --lark-appid <name>   选择 apps 中的应用（默认 default；决定读取哪个 statePath）
+  --chat <oc_...>       只列出该群的会话
+  --all-conv            列出全部会话（默认只列有话题根的）
+  -h, --help            显示帮助
+
+输出列: 话题根 ID <TAB> chat_id <TAB> fx 会话 ID <TAB> 最近更新时间
+`
+
 const serveUsage = `用法:
   fx-lark serve [flags]
 
@@ -274,6 +294,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runServe(rest, stdout, stderr)
 	case "chat":
 		return runChat(rest, stdout, stderr)
+	case "topics":
+		return runTopics(rest, stdout, stderr)
 	case "bot-info":
 		return runBotInfo(rest, stdout, stderr)
 	case "list-mcp":
@@ -325,6 +347,8 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, serveUsage)
 	case "chat":
 		fmt.Fprint(stdout, chatUsage)
+	case "topics":
+		fmt.Fprint(stdout, topicsUsage)
 	case "bot-info":
 		fmt.Fprint(stdout, botInfoUsage)
 	case "list-mcp":
@@ -661,6 +685,83 @@ func runBotInfo(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s\t%s\t%s\n", entry.name, entry.appID, openID)
 	}
 	return code
+}
+
+// runTopics implements `fx-lark topics`: list conversation bindings and their
+// topic root message ids, which feed `fx-lark chat --thread`.
+func runTopics(args []string, stdout, stderr io.Writer) int {
+	if wantsHelp(args) {
+		fmt.Fprint(stdout, topicsUsage)
+		return 0
+	}
+	fs := newFlagSet("topics", topicsUsage, stderr)
+	var configPath, larkAppID, chatFilter string
+	var allConv bool
+	fs.StringVar(&configPath, "config", "", "配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）")
+	fs.StringVar(&larkAppID, "lark-appid", "", "选择 apps 中的应用（默认 default；决定读取哪个 statePath）")
+	fs.StringVar(&chatFilter, "chat", "", "只列出该群的会话（oc_ 开头）")
+	fs.BoolVar(&allConv, "all-conv", false, "列出全部会话（默认只列有话题根的）")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "参数错误: %v\n", err)
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "参数错误: 多余参数: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if chatFilter != "" && !strings.HasPrefix(chatFilter, "oc_") {
+		fmt.Fprintln(stderr, "--chat 需要 oc_ 开头的 chat_id")
+		return 2
+	}
+	cfg, err := config.Load(configPath, larkAppID)
+	if err != nil {
+		fmt.Fprintf(stderr, "config: %v\n", err)
+		return 1
+	}
+	store, err := state.Open(cfg.StatePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "state: %v\n", err)
+		return 1
+	}
+
+	convs := store.List()
+	keys := make([]string, 0, len(convs))
+	for key := range convs {
+		keys = append(keys, key)
+	}
+	// Newest activity first.
+	sort.Slice(keys, func(i, j int) bool {
+		return convs[keys[i]].UpdatedAt > convs[keys[j]].UpdatedAt
+	})
+
+	shown := 0
+	for _, key := range keys {
+		conv := convs[key]
+		if !allConv && conv.TopicRootID == "" {
+			continue
+		}
+		// Conversation keys look like group:oc_x[:thread:om_root] or p2p:ou_x.
+		chatID := ""
+		if parts := strings.Split(key, ":"); len(parts) >= 2 {
+			chatID = parts[1]
+		}
+		if chatFilter != "" && chatID != chatFilter {
+			continue
+		}
+		updated := "-"
+		if conv.UpdatedAt > 0 {
+			updated = time.UnixMilli(conv.UpdatedAt).Format("2006-01-02 15:04:05")
+		}
+		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", conv.TopicRootID, chatID, conv.SessionID, updated)
+		shown++
+	}
+	if shown == 0 {
+		fmt.Fprintln(stdout, "（无匹配会话）")
+	}
+	return 0
 }
 
 func runListMCP(args []string, stdout, stderr io.Writer) int {

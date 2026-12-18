@@ -140,6 +140,65 @@ appSecret = "sec_b"
 	}
 }
 
+func TestTopicsCommand(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.toml")
+	statePath := filepath.Join(dir, "state.json")
+	config := `
+statePath = "` + statePath + `"
+
+[apps.default]
+appId = "cli_test"
+appSecret = "sec"
+`
+	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateJSON := `{"conversations":{
+		"group:oc_g1:thread:om_root1":{"sessionId":"s1","topicRootId":"om_root1","updatedAt":1700000000000},
+		"group:oc_g1:thread:om_root2":{"sessionId":"s2","topicRootId":"om_root2","updatedAt":1700000100000},
+		"group:oc_g2":{"sessionId":"s3","updatedAt":1700000200000},
+		"p2p:ou_x":{"sessionId":"s4","updatedAt":1700000300000}
+	}}`
+	if err := os.WriteFile(statePath, []byte(stateJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FX_LARK_CONFIG", "")
+	t.Setenv("FX_LARK_BASE_URL", "")
+	t.Setenv("FX_LARK_APP_ID", "")
+	t.Setenv("FX_LARK_APP_SECRET", "")
+
+	var out, errOut bytes.Buffer
+	code := run([]string{"topics", "--config", configPath}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut.String())
+	}
+	// Only conversations with a topic root; newest first.
+	if !strings.Contains(out.String(), "om_root2\toc_g1\ts2") || !strings.Contains(out.String(), "om_root1\toc_g1\ts1") {
+		t.Fatalf("output = %q", out.String())
+	}
+	if strings.Contains(out.String(), "p2p:ou_x") || strings.Contains(out.String(), "s3\t") {
+		t.Fatalf("conversations without topic root must be hidden by default: %q", out.String())
+	}
+	if strings.Index(out.String(), "om_root2") > strings.Index(out.String(), "om_root1") {
+		t.Fatalf("rows must be newest first: %q", out.String())
+	}
+
+	// --chat filters by chat id.
+	out.Reset()
+	code = run([]string{"topics", "--config", configPath, "--chat", "oc_g1"}, &out, &errOut)
+	if code != 0 || strings.Count(out.String(), "\n") != 2 {
+		t.Fatalf("chat filter code=%d output=%q", code, out.String())
+	}
+
+	// --all-conv shows everything.
+	out.Reset()
+	code = run([]string{"topics", "--config", configPath, "--all-conv"}, &out, &errOut)
+	if code != 0 || strings.Count(out.String(), "\n") != 4 {
+		t.Fatalf("all-conv code=%d output=%q", code, out.String())
+	}
+}
+
 func TestUnknownCommand(t *testing.T) {
 	var out, errOut bytes.Buffer
 	code := run([]string{"nope"}, &out, &errOut)
