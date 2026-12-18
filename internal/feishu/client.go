@@ -408,6 +408,29 @@ func (c *Client) reply(ctx context.Context, messageID, msgType, content string, 
 	return resp.MessageID, nil
 }
 
+// Send creates a message for receiveID and returns the new message id.
+// receiveIDType is "open_id" (p2p to a user) or "chat_id" (into a chat).
+func (c *Client) Send(ctx context.Context, receiveIDType, receiveID, msgType, content string) (string, error) {
+	if receiveIDType != "open_id" && receiveIDType != "chat_id" {
+		return "", fmt.Errorf("unsupported receive_id_type: %s", receiveIDType)
+	}
+	path := "/open-apis/im/v1/messages?receive_id_type=" + url.QueryEscape(receiveIDType)
+	body := map[string]any{
+		"receive_id": receiveID,
+		"msg_type":   msgType,
+		"content":    content,
+	}
+	raw, err := c.doAPI(ctx, http.MethodPost, path, body, true)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		MessageID string `json:"message_id"`
+	}
+	_ = json.Unmarshal(raw, &resp)
+	return resp.MessageID, nil
+}
+
 // PatchMessage updates the content of a message previously sent by the bot.
 func (c *Client) PatchMessage(ctx context.Context, messageID, content string) error {
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID)

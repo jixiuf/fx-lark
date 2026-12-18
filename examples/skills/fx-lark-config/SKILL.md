@@ -1,6 +1,6 @@
 ---
 name: fx-lark-config
-description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/config.toml。当用户要求修改 fx-lark 配置、新增/修改飞书应用或群聊策略、配置 mcp/skills 过滤、设置工具/路径/域名/shell 命令白名单或黑名单、选择 workspace、配置 permissionMode/groupPolicy/system_prompt、生成默认配置、安装或信任 fx hook、检查某群可用能力时使用。覆盖关键词：fx-lark、fx-lark serve、fx-lark init、config.toml、apps.default、groups、chat_id、oc_、allowedCommands、deniedCommands、allowedTools、deniedTools、allowedPaths、deniedPaths、writePaths、allowedDomains、deniedDomains、mcp、skills、permissionMode、groupPolicy、workspace、hooks install、fx hook trust。
+description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/config.toml。当用户要求修改 fx-lark 配置、新增/修改飞书应用或群聊策略、配置 mcp/skills 过滤、设置工具/路径/域名/shell 命令白名单或黑名单、选择 workspace、配置 permissionMode/groupPolicy/system_prompt、生成默认配置、安装或信任 fx hook、检查某群可用能力、用 fx-lark chat 发消息时使用。覆盖关键词：fx-lark、fx-lark serve、fx-lark init、fx-lark chat、config.toml、apps.default、groups、chat_id、oc_、allowedCommands、deniedCommands、allowedTools、deniedTools、allowedPaths、deniedPaths、writePaths、allowedDomains、deniedDomains、mcp、skills、permissionMode、groupPolicy、workspace、hooks install、fx hook trust。
 ---
 
 # fx-lark-config — 配置 fx-lark
@@ -172,6 +172,20 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 - 授权按消息发送者生效（open_id 匹配 grant 的 open_id，空 = 所有人），从下一条消息开始应用；放宽时保留 fx 会话上下文（只换进程环境），收紧时清空上下文。
 - `ask_user` / `request_bypass` 不受工具策略与 skills 过滤拦截；`mcp = "none"` 的群 `ask_user` 不可用但 `request_bypass` 可用。
 - 未配置 `admins` 时 `request_bypass` 返回错误（无人可批准）。
+
+## 常用命令
+
+```bash
+fx-lark init                    # 生成默认配置模板
+fx-lark serve                   # 启动桥接
+fx-lark list-mcp / list-skills  # 查看能力状态
+fx-lark hooks install           # 安装 skill guard hook（之后 fx hook trust）
+fx-lark chat --admin --text "部署完成"          # 发给所有 admins
+fx-lark chat --to ou_xxx --text "hi"            # 单聊某用户
+fx-lark chat --to oc_xxx --text "hi"            # 发到某群
+fx-lark chat --thread om_xxx --text "hi"        # 在话题内发送
+echo 内容 | fx-lark chat --to ou_xxx            # stdin 输入
+```
 
 ## 常用配置模板
 

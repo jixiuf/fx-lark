@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"fx-lark/internal/bridge"
 	"fx-lark/internal/caps"
@@ -31,6 +33,7 @@ const rootUsage = `fx-lark — 把飞书机器人接到本机 fx 的桥接程序
 Commands:
   init           生成包含所有默认字段的配置文件模板
   serve          启动飞书 ↔ fx 桥接
+  chat           用所选应用（appId）的机器人主动发消息
   list-mcp       列出 MCP servers 及当前启用状态
   list-skills    列出 skills 及当前启用状态
   hooks          安装/卸载 fx skill guard hook
@@ -147,6 +150,33 @@ Flags:
   -h, --help        显示帮助
 `
 
+const chatUsage = `用法:
+  fx-lark chat [flags]
+
+用配置中应用的机器人（appId 对应）主动发消息。机器人需要拥有相应
+消息发送权限（单聊 im:message:send_as_bot 等）。
+
+目标（三选一）:
+  --to <id>        ou_ 开头 = 给该用户发单聊；oc_ 开头 = 发到该群
+  --thread <id>    om_ 开头 = 在该话题（以该消息为根的线程）内发送
+  --admin          给配置的所有 admins（ou_ 列表）逐个发单聊
+
+内容:
+  --text <text>    文本内容；省略或为 - 时从 stdin 读取（支持管道多行）
+
+Flags:
+  --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
+  --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
+  -h, --help            显示帮助
+
+示例:
+  fx-lark chat --admin --text "部署完成"
+  fx-lark chat --to ou_xxxxxxxx --text "今晚发布"
+  fx-lark chat --to oc_xxxxxxxx --text "告警恢复"
+  fx-lark chat --thread om_xxxxxxxx --text "补充说明"
+  echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
+`
+
 const serveUsage = `用法:
   fx-lark serve [flags]
 
@@ -222,6 +252,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runInit(rest, stdout, stderr)
 	case "serve":
 		return runServe(rest, stdout, stderr)
+	case "chat":
+		return runChat(rest, stdout, stderr)
 	case "list-mcp":
 		return runListMCP(rest, stdout, stderr)
 	case "list-skills":
@@ -269,6 +301,8 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, initUsage)
 	case "serve":
 		fmt.Fprint(stdout, serveUsage)
+	case "chat":
+		fmt.Fprint(stdout, chatUsage)
 	case "list-mcp":
 		fmt.Fprint(stdout, listMCPUsage)
 	case "list-skills":
@@ -395,6 +429,136 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 	logger.Printf("stopped")
 	return 0
+}
+
+type chatOptions struct {
+	config    string
+	larkAppID string
+	to        string
+	thread    string
+	admin     bool
+	text      string
+}
+
+// runChat implements `fx-lark chat`: send a message as the selected app's bot
+// to an admin, a user, a chat, or into an existing topic thread.
+func runChat(args []string, stdout, stderr io.Writer) int {
+	if wantsHelp(args) {
+		fmt.Fprint(stdout, chatUsage)
+		return 0
+	}
+	fs := newFlagSet("chat", chatUsage, stderr)
+	opts := &chatOptions{}
+	fs.StringVar(&opts.config, "config", "", "配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）")
+	fs.StringVar(&opts.larkAppID, "lark-appid", "", "选择 apps 中的应用（默认 default；也可填 appId）")
+	fs.StringVar(&opts.to, "to", "", "目标：ou_ 开头 = 给该用户发单聊；oc_ 开头 = 发到该群")
+	fs.StringVar(&opts.thread, "thread", "", "话题根消息 ID（om_ 开头），在该话题内发送")
+	fs.BoolVar(&opts.admin, "admin", false, "发给配置的所有 admins（单聊）")
+	fs.StringVar(&opts.text, "text", "", "文本内容；省略或为 - 时从 stdin 读取")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "参数错误: %v\n", err)
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "参数错误: 多余参数: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	targets := 0
+	if opts.to != "" {
+		targets++
+	}
+	if opts.thread != "" {
+		targets++
+	}
+	if opts.admin {
+		targets++
+	}
+	if targets != 1 {
+		fmt.Fprintln(stderr, "目标只能指定一个：--to / --thread / --admin")
+		return 2
+	}
+
+	text := strings.TrimSpace(opts.text)
+	if text == "" || opts.text == "-" {
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+		if err != nil {
+			fmt.Fprintf(stderr, "读取 stdin 失败: %v\n", err)
+			return 1
+		}
+		text = strings.TrimSpace(string(data))
+	}
+	if text == "" {
+		fmt.Fprintln(stderr, "缺少消息内容：用 --text 提供或通过 stdin 输入")
+		return 2
+	}
+
+	cfg, err := config.Load(opts.config, opts.larkAppID)
+	if err != nil {
+		fmt.Fprintf(stderr, "config: %v\n", err)
+		return 1
+	}
+
+	content, err := json.Marshal(map[string]string{"text": text})
+	if err != nil {
+		fmt.Fprintf(stderr, "编码消息失败: %v\n", err)
+		return 1
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fc := feishu.NewClient(cfg.AppID, cfg.AppSecret, cfg.BaseURL())
+
+	send := func(receiveIDType, receiveID string) int {
+		messageID, err := fc.Send(ctx, receiveIDType, receiveID, "text", string(content))
+		if err != nil {
+			fmt.Fprintf(stderr, "发送到 %s 失败: %v\n", receiveID, err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "已发送到 %s: %s\n", receiveID, messageID)
+		return 0
+	}
+
+	switch {
+	case opts.thread != "":
+		if !strings.HasPrefix(opts.thread, "om_") {
+			fmt.Fprintln(stderr, "--thread 需要 om_ 开头的话题根消息 ID")
+			return 2
+		}
+		messageID, err := fc.Reply(ctx, opts.thread, "text", string(content))
+		if err != nil {
+			fmt.Fprintf(stderr, "发送到话题 %s 失败: %v\n", opts.thread, err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "已发送到话题 %s: %s\n", opts.thread, messageID)
+		return 0
+	case opts.admin:
+		admins := cfg.AdminsForChat("")
+		if len(admins) == 0 {
+			fmt.Fprintln(stderr, "配置中未设置 admins，无法使用 --admin")
+			return 1
+		}
+		code := 0
+		for _, admin := range admins {
+			if send("open_id", admin) != 0 {
+				code = 1
+			}
+		}
+		return code
+	default:
+		switch {
+		case strings.HasPrefix(opts.to, "ou_"):
+			return send("open_id", opts.to)
+		case strings.HasPrefix(opts.to, "oc_"):
+			return send("chat_id", opts.to)
+		default:
+			fmt.Fprintln(stderr, "--to 需要 ou_ 开头（单聊用户）或 oc_ 开头（群聊）的 ID")
+			return 2
+		}
+	}
 }
 
 func runListMCP(args []string, stdout, stderr io.Writer) int {

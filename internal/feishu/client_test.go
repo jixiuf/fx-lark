@@ -107,6 +107,45 @@ func io_WriteJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func TestSendMessage(t *testing.T) {
+	var gotQuery string
+	var gotBody map[string]any
+	var badTypeCalled bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "tenant_access_token": "tok", "expire": 7200})
+		case strings.HasSuffix(r.URL.Path, "/im/v1/messages") && r.Method == http.MethodPost:
+			gotQuery = r.URL.Query().Get("receive_id_type")
+			gotBody = map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"message_id": "om_sent"}})
+		default:
+			badTypeCalled = true
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+	c := NewClient("app", "secret", srv.URL)
+	id, err := c.Send(context.Background(), "chat_id", "oc_group", "text", `{"text":"hi"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != "om_sent" {
+		t.Fatalf("id = %q", id)
+	}
+	if gotQuery != "chat_id" {
+		t.Fatalf("receive_id_type = %q", gotQuery)
+	}
+	if gotBody["receive_id"] != "oc_group" || gotBody["msg_type"] != "text" || gotBody["content"] != `{"text":"hi"}` {
+		t.Fatalf("body = %v", gotBody)
+	}
+	if _, err := c.Send(context.Background(), "email", "x", "text", "{}"); err == nil || badTypeCalled {
+		t.Fatalf("unsupported receive_id_type should fail locally: err=%v called=%v", err, badTypeCalled)
+	}
+}
+
 func TestReplyInThreadSendsFlag(t *testing.T) {
 	var body map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

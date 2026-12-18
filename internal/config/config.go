@@ -83,6 +83,8 @@ type Config struct {
 	GroupPolicy     string                 `toml:"-"`
 	AppSystemPrompt string                 `toml:"-"`
 	GroupOverrides  map[string]GroupConfig `toml:"-"`
+	// BaseURLOverride comes from FX_LARK_BASE_URL (testing / private deployments).
+	BaseURLOverride string `toml:"-"`
 }
 
 // DefaultSystemPrompt is the bridge's default client system prompt written
@@ -845,6 +847,9 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("FX_LARK_DEBUG"); v == "1" || strings.EqualFold(v, "true") {
 		cfg.Debug = true
 	}
+	if v := strings.TrimSpace(os.Getenv("FX_LARK_BASE_URL")); v != "" {
+		cfg.BaseURLOverride = v
+	}
 }
 
 func safeAppName(name string) string {
@@ -871,6 +876,9 @@ func (c *Config) StreamingEnabled() bool {
 }
 
 func (c *Config) BaseURL() string {
+	if v := strings.TrimSpace(c.BaseURLOverride); v != "" {
+		return strings.TrimRight(v, "/")
+	}
 	if c.Domain == DomainLark {
 		return "https://open.larksuite.com"
 	}

@@ -224,11 +224,38 @@ feishu long connection ready (app=cli_xxxxxxxx domain=feishu)
 fx-lark <command> [flags]
 
   serve          启动桥接
+  chat           用应用的机器人主动发消息
   list-mcp       列出 MCP servers 及启用状态
   list-skills    列出 skills 及启用状态
+  hooks          安装/卸载 fx skill guard hook
   version        打印版本
   help [command] 显示帮助
 ```
+
+### fx-lark chat：机器人主动发消息
+
+用配置中应用（appId 对应）的机器人向管理员、用户、群或话题发文本消息：
+
+```bash
+# 发给配置的所有 admins（每人一条单聊）
+fx-lark chat --admin --text "部署完成"
+# 给某用户发单聊（ou_ 开头）
+fx-lark chat --to ou_xxxxxxxx --text "今晚发布"
+# 发到某群（oc_ 开头）
+fx-lark chat --to oc_xxxxxxxx --text "告警恢复"
+# 在某话题（om_ 开头的根消息）内发送
+fx-lark chat --thread om_xxxxxxxx --text "补充说明"
+# 管道输入多行内容
+echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
+```
+
+说明：
+
+- 目标三选一：`--to`（ou_/oc_）、`--thread`（om_，回复到该话题根消息所在线程）、`--admin`（配置的 `admins` 列表逐个单聊）。
+- 内容用 `--text` 提供；省略或为 `-` 时从 stdin 读取。
+- `--lark-appid` 选择 `apps` 中的应用；机器人需要相应消息权限（如 `im:message:send_as_bot`）。
+- 群级绕过授权（`scope=group` 的 request_bypass）也可以直接手写进 `~/.fx-lark/bypasses.toml`。
+- `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
 
 ## 能力过滤（MCP / Skills）
 
