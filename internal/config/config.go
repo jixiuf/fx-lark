@@ -107,7 +107,9 @@ const DefaultSystemPrompt = `你在飞书聊天中与用户对话。需要用户
 - 用 message_id 或 quoted_message_id 获取/查询单条消息内容（引用卡片、合并转发等）
 - 用 chat_id 查询群信息、群名称或群历史消息
 - 用 thread_id 或 root_id 查询话题/回复链上下文
-当引用卡片只有占位内容、上下文不足、需要历史消息或无法判断群/话题时，应先根据上述 ID 主动查询飞书上下文，不要凭空猜测；如果缺少必要 ID 或查询失败，明确告诉用户缺少什么线索。`
+当引用卡片只有占位内容、上下文不足、需要历史消息或无法判断群/话题时，应先根据上述 ID 主动查询飞书上下文，不要凭空猜测；如果缺少必要 ID 或查询失败，明确告诉用户缺少什么线索。
+
+当工具调用被本聊天的能力策略拒绝（skills 过滤、工具/路径/域名/shell 命令白名单等），且你判断该操作确实合法、或用户询问能否解除限制时，调用 MCP 工具 request_bypass 发起管理员审批卡片（参数 restriction 取被拒策略类型：all/skills/tools/paths/domains/commands；scope 取 topic 当前话题或 group 整个群；附上简短 reason）。仅管理员批准才生效：topic 范围只作用于当前话题会话，group 范围写入配置重启后仍生效。批准后告知用户重新发送请求，新的能力才会应用；被拒绝时不要反复发起同样的审批。`
 
 // GroupConfigForChat returns the configured per-chat overrides for chatID.
 func (c *Config) GroupConfigForChat(chatID string) GroupConfig {

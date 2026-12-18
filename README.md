@@ -346,6 +346,18 @@ allowedCommands = ["curl *"]
 - `FX_LARK_ADMINS` 环境变量（逗号分隔）可覆盖应用级管理员。
 - 修改 `admins` 后需重启 `fx-lark serve`。
 
+### 管理员审批的按人绕过（request_bypass）
+
+非管理员成员也可以申请临时绕过：当工具调用被策略拒绝或用户询问能否解除限制时，Agent 调用 loopback MCP 的 `request_bypass` 工具，桥接发出审批卡片，**仅管理员**点击「允许」才生效：
+
+- Agent 传入 `restriction`（`all` / `skills` / `tools` / `paths` / `domains` / `commands`，对应上面各策略类型）、`scope`（`topic` = 当前话题会话 / `group` = 整个群）、`reason`。
+- 卡片选项：「允许（仅请求者）」— 只对发起请求的那个人生效；「允许（所有人）」— 对该范围内所有人生效；「拒绝」。点击者的 `open_id` 来自卡片回调（服务端填充），不是管理员则一律拒绝。
+- **`scope = topic`：仅记录在内存中**，重启后失效，且只作用于当前话题会话。
+- **`scope = group`：写入 `~/.fx-lark/bypasses.toml`**（自动管理的 TOML，`[[grant]]` 条目含 chat_id / type / open_id / reason / approved_by），重启后仍生效；可手动编辑或删除条目，文件损坏时拒绝追加并告警。
+- 授权从**下一条消息**开始应用（能力计划按消息发送者计算）：放宽（如普通成员 → 被授权者）时重启 fx 进程但**保留会话上下文**；收紧时才会清空上下文。批准后 Agent 会提示用户重新发送请求。
+- `ask_user` / `request_bypass` 两个元工具不受工具策略和 skills 过滤拦截（否则无法发起审批）；`mcp = "none"` 的群里 `ask_user` 仍不可用，但 `request_bypass` 保持可达，因此仍可发起审批。
+- 未配置 `admins` 的聊天无法发起审批（没有人能批准）。
+
 ## 交互式提问（点击/多选）
 
 fx 内置的 `ask_user_question` 在 ACP 模式下不可用，因此桥接在进程内启动了一个仅监听 `127.0.0.1` 的 loopback MCP server（每个飞书会话独立随机路径），通过 `session/new` 的 `mcpServers` 提供给 `fx acp`，并追加系统提示让 Agent 优先调用 `ask_user` 工具：

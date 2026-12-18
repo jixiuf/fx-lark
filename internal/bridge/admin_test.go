@@ -108,17 +108,24 @@ func TestApplyCapabilitiesSwitchesSession(t *testing.T) {
 		b.cancelRoot()
 		b.wg.Wait()
 	}()
-	conv := b.getConversation("p2p:ou_owner", "oc_chat", false)
+	conv := b.getConversation("p2p:ou_owner", "oc_chat", b.planForChat("oc_chat"))
 	if conv.admin.Load() {
 		t.Fatal("conversation created without admin should be restricted")
+	}
+	if cur, _ := conv.planKey.Load().(string); cur != b.planForChat("oc_chat").Key() {
+		t.Fatalf("planKey = %q", cur)
 	}
 	sess := conv.sess
 	if len(sess.ExtraEnv) == 0 {
 		t.Fatal("restricted session should carry hook env")
 	}
+	if !conv.feishuMCP.Load() {
+		t.Fatal("loopback MCP should stay attached for ask_user")
+	}
 
-	// Switch to admin: policy env cleared, workspace kept.
-	b.applyCapabilities(conv, true)
+	// Switch to admin: policy env cleared, workspace kept, fx context kept
+	// (widening).
+	b.applyCapabilities(conv, b.adminPlan)
 	if !conv.admin.Load() {
 		t.Fatal("conversation should be admin after switch")
 	}
@@ -133,7 +140,7 @@ func TestApplyCapabilitiesSwitchesSession(t *testing.T) {
 	}
 
 	// Switch back: restrictions return.
-	b.applyCapabilities(conv, false)
+	b.applyCapabilities(conv, b.planForChat("oc_chat"))
 	if conv.admin.Load() {
 		t.Fatal("conversation should be restricted after switch back")
 	}

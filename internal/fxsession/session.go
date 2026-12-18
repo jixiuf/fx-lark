@@ -425,10 +425,16 @@ func (s *Session) Reset(ctx context.Context) {
 
 // Reconfigure replaces the capability settings used for the next fx session:
 // policy environment, MCP servers, client system prompt and ask_user MCP URL.
-// The live fx acp process and its fx session are ended so the next prompt
-// starts a fresh process with the new settings; the workspace is preserved.
-func (s *Session) Reconfigure(profileAll bool, extraServers []map[string]any, systemPrompt, mcpURL string, extraEnv []string) {
-	s.Reset(context.Background())
+// With resetSession the live fx acp process, its fx session and the saved
+// binding are discarded so the next prompt starts from an empty context;
+// otherwise only the process is restarted and the fx session (context) is
+// restored from its saved binding. The workspace is preserved either way.
+func (s *Session) Reconfigure(profileAll bool, extraServers []map[string]any, systemPrompt, mcpURL string, extraEnv []string, resetSession bool) {
+	if resetSession {
+		s.Reset(context.Background())
+	} else {
+		s.closeProcOnly("capability plan changed")
+	}
 	s.procMu.Lock()
 	s.ProfileMCPServers = profileAll
 	s.ExtraMCPServers = extraServers
@@ -436,6 +442,20 @@ func (s *Session) Reconfigure(profileAll bool, extraServers []map[string]any, sy
 	s.MCPURL = mcpURL
 	s.ExtraEnv = extraEnv
 	s.procMu.Unlock()
+}
+
+// closeProcOnly ends the live fx acp process but keeps the fx session id and
+// its saved binding, so the next prompt restores the same context in a new
+// process.
+func (s *Session) closeProcOnly(reason string) {
+	s.procMu.Lock()
+	p := s.proc
+	s.proc = nil
+	s.procMu.Unlock()
+	if p != nil {
+		p.Close()
+		s.logf("fx acp restarted (%s): %s", s.Key, reason)
+	}
 }
 
 // SetWorkspace changes the workspace used for the next fx session.

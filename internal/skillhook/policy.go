@@ -537,6 +537,12 @@ func checkDomainPolicy(p parsedPolicy, rawURL string) (bool, string) {
 }
 
 func checkCallPolicy(p parsedPolicy, tool string, args toolInput, workspace string) (bool, string) {
+	// The bridge's own meta tools must stay reachable: ask_user asks
+	// questions, and request_bypass is the admin approval channel for the
+	// very restrictions a tool policy imposes.
+	if strings.Contains(tool, "ask_user") || strings.Contains(tool, "request_bypass") {
+		return true, ""
+	}
 	if ok, reason := checkToolPolicy(p, tool); !ok {
 		return false, reason
 	}

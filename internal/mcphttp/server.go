@@ -134,7 +134,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, token string
 		case "ping":
 			writeRPCResult(w, req.ID, map[string]any{})
 		case "tools/list":
-			writeRPCResult(w, req.ID, map[string]any{"tools": []any{ToolDefinition()}})
+			writeRPCResult(w, req.ID, map[string]any{"tools": []any{ToolDefinition(), BypassToolDefinition()}})
 		case "tools/call":
 			s.handleToolCall(w, r, req, handler)
 		default:
@@ -152,7 +152,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 		writeRPCError(w, req.ID, -32602, "invalid params")
 		return
 	}
-	if params.Name != "ask_user" {
+	if params.Name != "ask_user" && params.Name != "request_bypass" {
 		writeRPCError(w, req.ID, -32602, "unknown tool: "+params.Name)
 		return
 	}
@@ -162,7 +162,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 			return
 		}
 		writeRPCResult(w, req.ID, map[string]any{
-			"content": []any{map[string]any{"type": "text", "text": "ask_user failed: " + err.Error()}},
+			"content": []any{map[string]any{"type": "text", "text": params.Name + " failed: " + err.Error()}},
 			"isError": true,
 		})
 		return
@@ -211,6 +211,42 @@ func ToolDefinition() map[string]any {
 				},
 			},
 			"required": []any{"questions"},
+		},
+	}
+}
+
+// BypassToolDefinition is the admin-approval tool exposed to fx: it renders a
+// confirmation card in the chat, and only an admin's approval records the
+// bypass grant.
+func BypassToolDefinition() map[string]any {
+	return map[string]any{
+		"name": "request_bypass",
+		"description": "Ask an admin to approve bypassing one chat capability restriction " +
+			"(skills / tools / paths / domains / commands / all) via a Feishu confirmation card. " +
+			"Use it when a tool call was denied by the chat policy and the work is clearly legitimate, " +
+			"or when the user asks whether a restriction can be lifted. Only a configured admin's " +
+			"approval takes effect; topic scope lasts for the current topic session, group scope is " +
+			"persisted and survives restarts. After approval, tell the user to resend the request so " +
+			"the new capability applies.",
+		"inputSchema": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"restriction": map[string]any{
+					"type":        "string",
+					"enum":        []any{"all", "skills", "tools", "paths", "domains", "commands"},
+					"description": "Which restriction to bypass. Use the type the denied tool call ran into, or \"all\" for every restriction.",
+				},
+				"scope": map[string]any{
+					"type":        "string",
+					"enum":        []any{"topic", "group"},
+					"description": "How long the bypass lasts: \"topic\" covers the current topic session (in memory), \"group\" covers the whole chat (persisted).",
+				},
+				"reason": map[string]any{
+					"type":        "string",
+					"description": "Short reason shown on the approval card.",
+				},
+			},
+			"required": []any{"restriction", "scope"},
 		},
 	}
 }

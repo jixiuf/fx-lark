@@ -203,6 +203,22 @@ func TestCommandPolicy(t *testing.T) {
 	}
 }
 
+func TestMetaToolsPassToolPolicy(t *testing.T) {
+	env := PolicyEnv{AllowedTools: `["skill","toolbox"]`, DeniedTools: `["shell"]`}
+	workspace := t.TempDir()
+	// The bridge's own meta tools stay reachable even under a strict tool
+	// policy: ask_user asks questions, request_bypass is the admin approval
+	// channel for the restrictions themselves.
+	for _, tool := range []string{"mcp_feishu_ask_user", "mcp_feishu_request_bypass"} {
+		if ok, reason, err := DecideWithPolicy("all", env, fileHookInput(tool, map[string]any{}, workspace)); err != nil || !ok {
+			t.Fatalf("%s should pass tool policy: ok=%v reason=%q err=%v", tool, ok, reason, err)
+		}
+	}
+	if ok, _, err := DecideWithPolicy("faceapi", env, fileHookInput("mcp_feishu_request_bypass", map[string]any{}, workspace)); err != nil || !ok {
+		t.Fatalf("request_bypass should pass skills filter too: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestToolPolicy(t *testing.T) {
 	env := PolicyEnv{
 		AllowedTools: `["read_file","grep_files","toolbox"]`,

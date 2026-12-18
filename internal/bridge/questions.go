@@ -13,6 +13,7 @@ import (
 	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 
 	"fx-lark/internal/ask"
+	"fx-lark/internal/bypass"
 	"fx-lark/internal/card"
 	"fx-lark/internal/mcphttp"
 )
@@ -22,19 +23,40 @@ type questionOutcome struct {
 	cancelled bool
 }
 
+const (
+	pendingKindAsk    = "ask"
+	pendingKindBypass = "bypass"
+)
+
+// Fixed bypass approval card options.
+const (
+	bypassApproveSelf = "允许（仅请求者）"
+	bypassApproveAll  = "允许（所有人）"
+	bypassDeny        = "拒绝"
+)
+
 type pendingQuestion struct {
 	qid      string
 	key      string
 	qi       int
 	total    int
 	question ask.Question
+	kind     string // pendingKindAsk or pendingKindBypass
+
+	// Bypass request metadata; only set when kind == pendingKindBypass.
+	restriction string
+	scope       string // topic | group
+	requester   string
 
 	cardID string // interactive message id of the question card
 
 	mu       sync.Mutex
 	selected map[int]bool
 	resolved bool
-	ch       chan questionOutcome
+	// answeredBy is the open_id of whoever resolved the question (card
+	// operator or text-reply sender); empty when nobody answered.
+	answeredBy string
+	ch         chan questionOutcome
 }
 
 func (b *Bridge) ensureQuestionServer() (*mcphttp.Server, error) {
@@ -104,6 +126,9 @@ func (b *Bridge) handleAskTool(ctx context.Context, key string, rawArgs json.Raw
 	if conv == nil {
 		return "", fmt.Errorf("conversation not found")
 	}
+	if !conv.feishuMCP.Load() {
+		return "", fmt.Errorf("当前会话未启用 ask_user（mcp 过滤不含 feishu）；如需绕过限制可改用 request_bypass")
+	}
 	replyTo := conv.replyTarget()
 	if replyTo == "" {
 		return "", fmt.Errorf("no active user message to reply to")
@@ -117,6 +142,7 @@ func (b *Bridge) handleAskTool(ctx context.Context, key string, rawArgs json.Raw
 			qi:       i,
 			total:    len(args.Questions),
 			question: q,
+			kind:     pendingKindAsk,
 			selected: make(map[int]bool),
 			ch:       make(chan questionOutcome, 1),
 		}
@@ -141,15 +167,152 @@ func (b *Bridge) handleAskTool(ctx context.Context, key string, rawArgs json.Raw
 			}
 			answers = append(answers, outcome.answer)
 		case <-timer.C:
-			b.resolvePending(p, "", true, "等待超时")
+			b.resolvePending(p, "", true, "等待超时", "")
 			return ask.CancelSentinel, nil
 		case <-ctx.Done():
 			timer.Stop()
-			b.resolvePending(p, "", true, "已取消")
+			b.resolvePending(p, "", true, "已取消", "")
 			return "", ctx.Err()
 		}
 	}
 	return ask.EncodeAnswers(args.Questions, answers), nil
+}
+
+// handleBypassRequest is the MCP request_bypass tool implementation: it sends
+// an approval card and waits for an admin's decision. Approval records a
+// bypass grant (topic scope in memory, group scope persisted) for the
+// requesting sender.
+func (b *Bridge) handleBypassRequest(ctx context.Context, key string, rawArgs json.RawMessage) (string, error) {
+	var args struct {
+		Restriction string `json:"restriction"`
+		Scope       string `json:"scope"`
+		Reason      string `json:"reason"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return "", fmt.Errorf("解析参数失败: %w", err)
+	}
+	restriction := bypass.NormalizeType(args.Restriction)
+	if !bypass.ValidType(restriction) {
+		return "", fmt.Errorf("restriction 必须是 all / skills / tools / paths / domains / commands")
+	}
+	scope := strings.ToLower(strings.TrimSpace(args.Scope))
+	if scope != "topic" && scope != "group" {
+		return "", fmt.Errorf(`scope 必须是 "topic"（当前话题，内存记录）或 "group"（整个群，写入配置）`)
+	}
+	conv := b.lookupConversation(key)
+	if conv == nil {
+		return "", fmt.Errorf("conversation not found")
+	}
+	chatID := conv.chatID
+	requester := conv.currentSender()
+	if requester == "" {
+		return "", fmt.Errorf("无法确定请求者身份")
+	}
+	if len(b.cfg.AdminsForChat(chatID)) == 0 {
+		return "", fmt.Errorf("当前聊天未配置 admins，无法发起绕过审批")
+	}
+	replyTo := conv.replyTarget()
+	if replyTo == "" {
+		return "", fmt.Errorf("no active user message to reply to")
+	}
+
+	scopeText := "当前话题会话"
+	if scope == "group" {
+		scopeText = "整个群（写入配置，重启后仍生效）"
+	}
+	question := fmt.Sprintf("管理员审批：允许仅请求者 %s 在%s绕过 %s 限制？\n原因: %s\n仅管理员选择“允许”有效，其他人的点击会被拒绝。",
+		requester, scopeText, restriction, strings.TrimSpace(args.Reason))
+
+	p := &pendingQuestion{
+		qid:         mcphttp.RandomToken(),
+		key:         key,
+		question:    ask.Question{Header: "权限审批", Question: question, Options: []ask.Option{{Label: bypassApproveSelf}, {Label: bypassApproveAll}, {Label: bypassDeny}}},
+		kind:        pendingKindBypass,
+		restriction: restriction,
+		scope:       scope,
+		requester:   requester,
+		selected:    make(map[int]bool),
+		ch:          make(chan questionOutcome, 1),
+	}
+	if err := b.registerPending(p); err != nil {
+		return "", err
+	}
+	if err := b.sendQuestionCard(ctx, replyTo, p); err != nil {
+		b.dropPending(p)
+		return "", err
+	}
+
+	timeout := time.Duration(b.cfg.QuestionTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	timer := time.NewTimer(timeout)
+	var outcome questionOutcome
+	select {
+	case outcome = <-p.ch:
+		timer.Stop()
+	case <-timer.C:
+		b.resolvePending(p, "", true, "等待超时", "")
+		return "审批超时，未获得绕过授权。", nil
+	case <-ctx.Done():
+		timer.Stop()
+		b.resolvePending(p, "", true, "已取消", "")
+		return "", ctx.Err()
+	}
+
+	approvedBy := p.answeredBy
+	if approvedBy == "" {
+		return "已拒绝：无法确认审批人身份。", nil
+	}
+	if !b.cfg.IsAdminForChat(chatID, approvedBy) {
+		return "已拒绝：点击或回复者不是管理员，仅管理员可批准绕过。", nil
+	}
+	if strings.Contains(outcome.answer, "拒绝") || outcome.cancelled {
+		return "已拒绝：管理员未批准该绕过。", nil
+	}
+	target := requester
+	if strings.Contains(outcome.answer, "所有人") {
+		target = ""
+	}
+	grant := bypass.Grant{
+		ChatID:     chatID,
+		Type:       restriction,
+		OpenID:     target,
+		Reason:     strings.TrimSpace(args.Reason),
+		ApprovedBy: approvedBy,
+		CreatedAt:  time.Now().Format(time.RFC3339),
+	}
+	switch scope {
+	case "group":
+		if err := b.bypass.AddGroupGrant(grant); err != nil {
+			return "", fmt.Errorf("写入群级授权失败: %w", err)
+		}
+	default:
+		b.addTopicGrant(key, grant)
+	}
+	return fmt.Sprintf("已批准：%s（审批人 %s）。\n该授权从下一条消息开始生效，请告知用户重新发送请求以应用新的能力。", grant.Describe(), approvedBy), nil
+}
+
+// addTopicGrant records an in-memory topic-scoped grant for one conversation.
+func (b *Bridge) addTopicGrant(key string, grant bypass.Grant) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.topicGrants[key] = append(b.topicGrants[key], grant)
+}
+
+// topicGrantsFor returns the in-memory grants recorded for key that cover
+// sender.
+func (b *Bridge) topicGrantsFor(key, sender string) []bypass.Grant {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []bypass.Grant
+	for _, g := range b.topicGrants[key] {
+		if g.OpenID != "" && g.OpenID != sender {
+			continue
+		}
+		out = append(out, g)
+	}
+	return out
 }
 
 func (b *Bridge) sendQuestionCard(ctx context.Context, replyTo string, p *pendingQuestion) error {
@@ -216,16 +379,19 @@ func (b *Bridge) updateQuestionCard(p *pendingQuestion, cardJSON map[string]any)
 }
 
 // resolvePendingWithCard marks the question answered/cancelled, wakes the
-// waiting tool call, and returns the final card. Callers responding to a card
-// action return this card directly in the callback response so the Feishu
-// client does not redraw the stale card; other callers push it with UpdateCard.
-func (b *Bridge) resolvePendingWithCard(p *pendingQuestion, answer string, cancelled bool, note string) (map[string]any, bool) {
+// waiting tool call, and returns the final card. answeredBy records the
+// open_id of whoever answered (card operator or text-reply sender). Callers
+// responding to a card action return this card directly in the callback
+// response so the Feishu client does not redraw the stale card; other callers
+// push it with UpdateCard.
+func (b *Bridge) resolvePendingWithCard(p *pendingQuestion, answer string, cancelled bool, note string, answeredBy string) (map[string]any, bool) {
 	p.mu.Lock()
 	if p.resolved {
 		p.mu.Unlock()
 		return nil, false
 	}
 	p.resolved = true
+	p.answeredBy = answeredBy
 	p.mu.Unlock()
 
 	b.unregisterPending(p)
@@ -241,8 +407,8 @@ func (b *Bridge) resolvePendingWithCard(p *pendingQuestion, answer string, cance
 	return finalCard, true
 }
 
-func (b *Bridge) resolvePending(p *pendingQuestion, answer string, cancelled bool, note string) bool {
-	finalCard, ok := b.resolvePendingWithCard(p, answer, cancelled, note)
+func (b *Bridge) resolvePending(p *pendingQuestion, answer string, cancelled bool, note string, answeredBy string) bool {
+	finalCard, ok := b.resolvePendingWithCard(p, answer, cancelled, note, answeredBy)
 	if !ok {
 		return false
 	}
@@ -257,7 +423,7 @@ func (b *Bridge) cancelPendingForConversation(key, note string) bool {
 	if p == nil {
 		return false
 	}
-	return b.resolvePending(p, "", true, note)
+	return b.resolvePending(p, "", true, note, "")
 }
 
 func (b *Bridge) toggleQuestionOption(p *pendingQuestion, oi int) (map[string]any, bool) {
@@ -294,7 +460,9 @@ func (b *Bridge) selectedAnswer(p *pendingQuestion) (string, bool) {
 	return strings.Join(labels, "、"), true
 }
 
-func (b *Bridge) handleQuestionCardAction(value map[string]any) *larkcallback.CardActionTriggerResponse {
+// handleQuestionCardAction resolves a card interaction. operatorOpenID is the
+// open_id of whoever clicked; it decides whether a bypass approval counts.
+func (b *Bridge) handleQuestionCardAction(value map[string]any, operatorOpenID string) *larkcallback.CardActionTriggerResponse {
 	qid := stringValue(value["qid"])
 	p := b.lookupPending(qid)
 	if p == nil {
@@ -308,7 +476,7 @@ func (b *Bridge) handleQuestionCardAction(value map[string]any) *larkcallback.Ca
 			return actionToast("无效选项。")
 		}
 		label := p.question.Options[oi].Label
-		finalCard, resolved := b.resolvePendingWithCard(p, label, false, "")
+		finalCard, resolved := b.resolvePendingWithCard(p, label, false, "", operatorOpenID)
 		if !resolved {
 			return actionToast("该问题已结束。")
 		}
@@ -331,13 +499,13 @@ func (b *Bridge) handleQuestionCardAction(value map[string]any) *larkcallback.Ca
 		if answer == "" {
 			return actionToast("请先选择至少一项。")
 		}
-		finalCard, resolved := b.resolvePendingWithCard(p, answer, false, "")
+		finalCard, resolved := b.resolvePendingWithCard(p, answer, false, "", operatorOpenID)
 		if !resolved {
 			return actionToast("该问题已结束。")
 		}
 		return actionCardToast("已提交："+answer, finalCard)
 	case card.ActionCancel:
-		finalCard, resolved := b.resolvePendingWithCard(p, "", true, "用户取消")
+		finalCard, resolved := b.resolvePendingWithCard(p, "", true, "用户取消", operatorOpenID)
 		if !resolved {
 			return actionToast("该问题已结束。")
 		}

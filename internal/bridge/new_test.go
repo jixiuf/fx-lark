@@ -104,7 +104,7 @@ func TestNewCommandStartsNewSession(t *testing.T) {
 	}()
 
 	key := "p2p:ou_new"
-	conv := b.getConversation(key, "oc_test", false)
+	conv := b.getConversation(key, "oc_test", b.planForChat("oc_test"))
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	if err := conv.sess.Connect(ctx); err != nil {

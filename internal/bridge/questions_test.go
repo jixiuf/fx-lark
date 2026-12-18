@@ -166,6 +166,7 @@ func newTestBridge(t *testing.T) (*Bridge, *conversation, *fakeFeishu) {
 		t.Fatal(err)
 	}
 	conv := &conversation{key: "p2p:ou_1"}
+	conv.feishuMCP.Store(true)
 	conv.setReplyTarget("om_in")
 	b.convs[conv.key] = conv
 	return b, conv, fake
@@ -204,7 +205,7 @@ func TestAskToolSingleSelectButton(t *testing.T) {
 		"qid":    p.qid,
 		"qi":     float64(0),
 		"oi":     float64(1),
-	})
+	}, "ou_answerer")
 	if resp.Toast == nil || !strings.Contains(resp.Toast.Content, "滚动") {
 		t.Fatalf("unexpected toast: %+v", resp.Toast)
 	}
@@ -246,7 +247,7 @@ func TestAskToolMultiSelectToggleAndSubmit(t *testing.T) {
 		"action": card.ActionToggle,
 		"qid":    p.qid,
 		"oi":     float64(0),
-	})
+	}, "ou_answerer")
 	if first.Card == nil {
 		t.Fatal("toggle callback must return the updated card")
 	}
@@ -258,7 +259,7 @@ func TestAskToolMultiSelectToggleAndSubmit(t *testing.T) {
 		"action": card.ActionToggle,
 		"qid":    p.qid,
 		"oi":     float64(2),
-	})
+	}, "ou_answerer")
 	if second.Card == nil {
 		t.Fatal("second toggle must return the updated card")
 	}
@@ -269,7 +270,7 @@ func TestAskToolMultiSelectToggleAndSubmit(t *testing.T) {
 	submit := b.handleQuestionCardAction(map[string]any{
 		"action": card.ActionSubmit,
 		"qid":    p.qid,
-	})
+	}, "ou_answerer")
 	if submit.Toast == nil || !strings.Contains(submit.Toast.Content, "A、C") {
 		t.Fatalf("submit toast = %+v", submit.Toast)
 	}
@@ -303,7 +304,7 @@ func TestAskToolTextReplyAndCancel(t *testing.T) {
 		resultCh <- out
 	}()
 	p := waitPending(t, b, conv.key)
-	if !b.resolvePending(p, "就用方案 B", false, "") {
+	if !b.resolvePending(p, "就用方案 B", false, "", "ou_answerer") {
 		t.Fatal("resolvePending returned false")
 	}
 	select {
@@ -324,7 +325,7 @@ func TestAskToolTextReplyAndCancel(t *testing.T) {
 	cancelResp := b.handleQuestionCardAction(map[string]any{
 		"action": card.ActionCancel,
 		"qid":    p.qid,
-	})
+	}, "ou_answerer")
 	if cancelResp.Card == nil {
 		t.Fatal("cancel callback must return the updated card")
 	}

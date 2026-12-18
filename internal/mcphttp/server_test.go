@@ -93,7 +93,7 @@ func TestInitializeHandshakeAndToolCall(t *testing.T) {
 	if err := json.NewDecoder(listResp.Body).Decode(&listOut); err != nil {
 		t.Fatal(err)
 	}
-	if len(listOut.Result.Tools) != 1 || listOut.Result.Tools[0].Name != "ask_user" {
+	if len(listOut.Result.Tools) != 2 || listOut.Result.Tools[0].Name != "ask_user" || listOut.Result.Tools[1].Name != "request_bypass" {
 		t.Fatalf("tools = %+v", listOut.Result.Tools)
 	}
 

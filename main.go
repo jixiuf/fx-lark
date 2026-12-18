@@ -76,6 +76,9 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
   allowedDomains / deniedDomains：web_fetch 域名限制（支持 *.example.com）。
   admins：管理员 open_id（ou_ 开头）列表；其消息绕过 skills/工具/路径/域名/命令策略并按 mcp=all 加载 MCP。
     可在 app / 群级覆盖；群级 [] 关闭该群绕过。切换身份时会重置 fx 会话（上下文清空，工作区保留）。
+  非管理员可由 Agent 调用 request_bypass（loopback MCP）发起审批卡片，仅 admins 点「允许」生效：
+    restriction 取 all/skills/tools/paths/domains/commands；scope=topic 仅当前话题（内存），scope=group 写入
+    ~/.fx-lark/bypasses.toml 重启仍生效；授权按发送者 open_id 生效，从下一条消息开始应用。
   toolbox run 会递归（最多 5 层）检查嵌套调用的工具、参数、命令与 skill。
   所有策略均通过 PreToolUse hook 执行，需要 fx-lark hooks install 和 fx hook trust。
   list-mcp / list-skills 会按 config.toml 中的 mcp / skills 显示启用状态。
