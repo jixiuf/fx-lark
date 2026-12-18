@@ -10,7 +10,7 @@ description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/co
 ## 工作原则
 
 1. **先读再改**：修改前先读取现有配置，保留已有 `appId`、`appSecret`、`system_prompt` 和其他应用/群配置。
-2. **绝不泄露凭证**：不要向用户或日志打印 `appSecret`；展示配置时将其脱敏为 `<redacted>`。不要把 `~/.fx-lark/config.toml` 或 `state.json` 提交到仓库。
+2. **绝不泄露凭证**：不要向用户或日志打印 `appSecret`；展示配置时将其脱敏为 `<redacted>`。不要把 `~/.fx-lark/config.toml`、`bypasses.toml` 或 `state.json` 提交到仓库。
 3. **只改用户要求的范围**：不要无故覆盖其他 `[apps.*]`、`[apps.*.groups.*]` 配置。
 4. **改完验证**：修改后检查 TOML 语法和配置加载；涉及 hook 策略时提醒安装/信任 hook、重启 `serve`、已有会话发送 `/new`。
 5. **文件权限**：配置目录 `~/.fx-lark` 权限 `700`，配置文件权限 `600`。
@@ -23,6 +23,7 @@ description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/co
 - 可用 `fx-lark init` 生成模板；文件已存在时不会覆盖，`--force` 覆盖。
 - 应用选择：默认 `[apps.default]`；`--lark-appid <名称或 appId>` 选择其他应用。
 - 凭证覆盖：`FX_LARK_APP_ID` / `FX_LARK_APP_SECRET` 优先于配置文件。
+- 其他环境变量：`FX_LARK_ADMINS`（逗号分隔，覆盖应用级管理员）、`FX_LARK_BASE_URL`（覆盖飞书 API 地址，私有化/测试）、`FX_LARK_SESSION_IDLE_TIMEOUT_SEC`（空闲会话回收秒数）、`FX_LARK_DEBUG=1`。
 - 全局默认 + `[apps.<app>.groups.<chat_id>]` 覆盖；**群级数组中显式写 `[]` 表示清空全局规则，不是继承；不写该字段才是继承**。
 
 ## 标准操作流程
@@ -187,6 +188,23 @@ fx-lark chat --thread om_xxx --text "hi"        # 在话题内发送
 echo 内容 | fx-lark chat --to ou_xxx            # stdin 输入
 ```
 
+### fx-lark chat 发消息
+
+- 目标三选一：`--to`（`ou_` 单聊用户 / `oc_` 群聊）、`--thread`（`om_` 话题根消息，在该话题内发送）、`--admin`（给 `admins` 列表逐个发单聊）。
+- 内容：`--text "<内容>"`；省略或为 `-` 时从 stdin 读取（适合管道多行）。
+- `--lark-appid <名称或 appId>` 选择用哪个应用的机器人发。
+- 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。
+- 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
+- `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
+
+## 管理的文件
+
+| 文件 | 说明 |
+| --- | --- |
+| `~/.fx-lark/config.toml` | 主配置（人工维护，权限 600）；不要提交仓库 |
+| `~/.fx-lark/state.json` | 会话绑定持久化（桥接自动维护） |
+| `~/.fx-lark/bypasses.toml` | 群级绕过授权（管理员在聊天中批准后自动追加的 `[[grant]]` 条目：chat_id/type/open_id/reason/approved_by/created_at）；重启仍生效；可手动编辑或删除条目；文件损坏时桥接拒绝追加并告警 |
+
 ## 常用配置模板
 
 ### 严格隔离群（只允许一个 skill + 指定命令）
@@ -252,3 +270,7 @@ system_prompt = ""
 4. **某个工具一直被拒**：查看返回值中的 `allowedTools` / `deniedTools` / `路径策略` / `域名策略` 原因；注意 `[]` 与不写的区别。
 5. **命令被拒**：检查完整命令和每个 `; && || |` 分段是否都匹配 `allowedCommands`；检查是否含 `$()`、反引号、`$VAR` 或命中 `deniedCommands`。
 6. **workspace 不对**：`workspace = ""` 取启动 `serve` 时的当前目录；`/status` 查看当前会话工作区；`/workspace <目录>` 切换并重置会话。
+7. **发消息失败（fx-lark chat）**：目标前缀（`ou_`/`oc_`/`om_`）是否正确；机器人是否在目标群里；开放平台是否开通消息发送权限（如 `im:message:send_as_bot`、群内 @所有人 权限）；`FX_LARK_BASE_URL` 是否指向了错误的地址。
+8. **绕过授权不生效**：`scope=topic` 重启后失效（内存记录）；`scope=group` 查看 `~/.fx-lark/bypasses.toml` 是否有对应 `[[grant]]`（chat_id/type/open_id 匹配发送者）；授权从批准后的下一条消息开始应用；未配置 `admins` 时无法发起审批。
+
+完整文档见仓库 `README.md`。
