@@ -619,6 +619,13 @@ func (b *Bridge) runWorker(conv *conversation) {
 			case jobPrompt:
 				b.processPrompt(b.rootCtx, conv, j.msg, j.text)
 			case jobReset:
+				// /new is a full reset: fall back to the configured global
+				// workspace, so changing workspace in config.toml applies to
+				// existing conversations with /new instead of being pinned to
+				// the saved per-conversation workspace forever.
+				if b.cfg.Workspace != "" {
+					conv.sess.SetWorkspace(b.cfg.Workspace)
+				}
 				conv.sess.Reset(b.rootCtx)
 				ctx, cancel := context.WithTimeout(b.rootCtx, 30*time.Second)
 				err := conv.sess.Connect(ctx)
@@ -1102,7 +1109,7 @@ func (b *Bridge) statusText(key, chatID string) string {
 		strings.Join(plan.allowedCommands, ", "), strings.Join(plan.deniedCommands, ", "))
 }
 
-const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建新会话）
+const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建新会话；工作区回落到全局配置的 workspace）
 /stop — 停止当前回复
 /status — 查看会话、工作区和模型
 /workspace <目录> — 切换工作区（会重置当前会话）
