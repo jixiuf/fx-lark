@@ -377,10 +377,25 @@ func (c *Client) AddReaction(ctx context.Context, messageID, emojiType string) e
 
 // Reply sends a message replying to messageID and returns the new message id.
 func (c *Client) Reply(ctx context.Context, messageID, msgType, content string) (string, error) {
+	return c.reply(ctx, messageID, msgType, content, false)
+}
+
+// ReplyInThread replies like Reply but with reply_in_thread=true, which asks
+// Feishu to present the reply as a new topic anchored on the target message
+// (创建话题). Groups that do not support topics reject it; callers should fall
+// back to Reply on error.
+func (c *Client) ReplyInThread(ctx context.Context, messageID, msgType, content string) (string, error) {
+	return c.reply(ctx, messageID, msgType, content, true)
+}
+
+func (c *Client) reply(ctx context.Context, messageID, msgType, content string, inThread bool) (string, error) {
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reply"
 	body := map[string]any{
 		"msg_type": msgType,
 		"content":  content,
+	}
+	if inThread {
+		body["reply_in_thread"] = true
 	}
 	raw, err := c.doAPI(ctx, http.MethodPost, path, body, true)
 	if err != nil {
@@ -437,6 +452,19 @@ func (c *Client) ReplyCard(ctx context.Context, messageID, cardID string) (strin
 		return "", err
 	}
 	return c.Reply(ctx, messageID, "interactive", string(content))
+}
+
+// ReplyCardInThread replies with a card and asks Feishu to present the reply
+// as a new topic (reply_in_thread=true).
+func (c *Client) ReplyCardInThread(ctx context.Context, messageID, cardID string) (string, error) {
+	content, err := json.Marshal(map[string]any{
+		"type": "card",
+		"data": map[string]any{"card_id": cardID},
+	})
+	if err != nil {
+		return "", err
+	}
+	return c.reply(ctx, messageID, "interactive", string(content), true)
 }
 
 // PutCardContent pushes the full streaming text of a CardKit card's content element.

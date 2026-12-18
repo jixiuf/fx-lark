@@ -457,10 +457,40 @@ func TestTopicHint(t *testing.T) {
 	if got := topicHint(&feishu.Message{ChatType: "group", ParentID: "om_p"}); got != "" {
 		t.Fatalf("nested reply should have no hint, got %q", got)
 	}
-	if got := topicHint(&feishu.Message{ChatType: "group"}); got == "" || !strings.Contains(got, "引用/回复") {
+	if got := topicHint(&feishu.Message{ChatType: "group"}); got == "" || !strings.Contains(got, "创建话题") {
 		t.Fatalf("bare mention should get hint, got %q", got)
 	}
 	if got := topicHint(nil); got != "" {
 		t.Fatalf("nil message should have no hint, got %q", got)
+	}
+}
+
+func TestReplyInThreadDecision(t *testing.T) {
+	cfg := &config.Config{MCP: "none", Skills: "all", PermissionMode: "auto", GroupPolicy: "mention", GroupOverrides: map[string]config.GroupConfig{}}
+	b := New(cfg, nil, nil, nil)
+	ctx := context.Background()
+
+	// Unknown chat (no cached info): bare group mention → try topic creation.
+	if !b.replyInThread(ctx, &feishu.Message{ChatType: "group", ChatID: "oc_a"}) {
+		t.Fatal("bare group mention should reply in thread")
+	}
+	// Topic-form group: plain reply already joins the topic.
+	b.chatMu.Lock()
+	b.chatCache["oc_topic"] = feishu.ChatInfo{ChatID: "oc_topic", ChatMode: "group", GroupMessageType: "thread"}
+	b.chatCache["oc_mode"] = feishu.ChatInfo{ChatID: "oc_mode", ChatMode: "topic"}
+	b.chatMu.Unlock()
+	if b.replyInThread(ctx, &feishu.Message{ChatType: "group", ChatID: "oc_topic"}) {
+		t.Fatal("topic-form group should not force reply_in_thread")
+	}
+	if b.replyInThread(ctx, &feishu.Message{ChatType: "group", ChatID: "oc_mode"}) {
+		t.Fatal("topic chat mode should not force reply_in_thread")
+	}
+	// Replies inside a thread never force it.
+	if b.replyInThread(ctx, &feishu.Message{ChatType: "group", ChatID: "oc_a", ThreadID: "omt_x"}) {
+		t.Fatal("thread reply should not force reply_in_thread")
+	}
+	// P2P never.
+	if b.replyInThread(ctx, &feishu.Message{ChatType: "p2p", ChatID: "oc_p2p"}) {
+		t.Fatal("p2p should not force reply_in_thread")
 	}
 }

@@ -752,7 +752,7 @@ func (b *Bridge) runWorker(conv *conversation) {
 					if hint := topicHint(j.msg); hint != "" {
 						reply += "\n" + hint
 					}
-					b.replyText(j.msg.MessageID, reply)
+					b.replyTextAuto(b.rootCtx, j.msg, reply)
 				} else {
 					b.replyText(j.msg.MessageID, "已开始新会话。")
 				}
@@ -764,7 +764,7 @@ func (b *Bridge) runWorker(conv *conversation) {
 				if hint := topicHint(j.msg); hint != "" {
 					reply += "\n" + hint
 				}
-				b.replyText(j.msg.MessageID, reply)
+				b.replyTextAuto(b.rootCtx, j.msg, reply)
 			case jobIdleReap:
 				b.reapIfIdle(conv)
 			}
@@ -773,8 +773,8 @@ func (b *Bridge) runWorker(conv *conversation) {
 }
 
 // topicHint returns a reminder appended to bot replies in group chats when the
-// user message is a bare top-level mention (no thread/root/parent): the reply
-// starts its own topic session, and replying inside that topic keeps the
+// user message is a bare top-level mention (no thread/root/parent): the bot
+// creates a topic with its reply, and replying inside that topic keeps the
 // context while another bare mention starts a fresh session. P2P chats and
 // in-thread replies share context already and get no hint.
 func topicHint(msg *feishu.Message) string {
@@ -784,7 +784,63 @@ func topicHint(msg *feishu.Message) string {
 	if msg.ThreadID != "" || msg.RootID != "" || msg.ParentID != "" {
 		return ""
 	}
-	return "💡 请在本话题内继续对话：引用/回复这条回复即可延续上下文；直接再次 @ 机器人会开启全新会话（丢失本次上下文）。"
+	return "💡 已为本次对话创建话题：请在该话题内引用/回复继续，上下文会延续；直接再次 @ 机器人会创建新话题（全新会话）。"
+}
+
+// replyInThread reports whether the bot's reply should ask Feishu to create a
+// topic (reply_in_thread=true). Only bare top-level group mentions qualify;
+// p2p chats have one shared session, replies and threads already carry their
+// topic, and topic-form groups make every message a topic by itself.
+func (b *Bridge) replyInThread(ctx context.Context, msg *feishu.Message) bool {
+	if msg == nil || msg.ChatType != "group" {
+		return false
+	}
+	if msg.ThreadID != "" || msg.RootID != "" || msg.ParentID != "" {
+		return false
+	}
+	if info := b.cachedChatInfo(ctx, msg.ChatID); info != nil {
+		if info.ChatMode == "topic" || info.GroupMessageType == "thread" {
+			return false
+		}
+	}
+	return true
+}
+
+// cachedChatInfo returns the cached chat metadata, fetching it once per chat.
+func (b *Bridge) cachedChatInfo(ctx context.Context, chatID string) *feishu.ChatInfo {
+	b.chatMu.Lock()
+	info, ok := b.chatCache[chatID]
+	b.chatMu.Unlock()
+	if ok {
+		return &info
+	}
+	if b.feishu == nil || chatID == "" {
+		return nil
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	fetched, err := b.feishu.GetChat(fetchCtx, chatID)
+	cancel()
+	if err != nil {
+		b.debugf("fetch chat %s failed: %v", chatID, err)
+		return nil
+	}
+	b.chatMu.Lock()
+	b.chatCache[chatID] = *fetched
+	b.chatMu.Unlock()
+	return fetched
+}
+
+// replyTextAuto replies to the message; for bare top-level group mentions it
+// creates a topic with the reply (falling back to a plain reply when the chat
+// does not support topics).
+func (b *Bridge) replyTextAuto(ctx context.Context, msg *feishu.Message, text string) {
+	content, _ := json.Marshal(map[string]string{"text": text})
+	if b.replyInThread(ctx, msg) {
+		if _, err := b.feishu.ReplyInThread(ctx, msg.MessageID, "text", string(content)); err == nil {
+			return
+		}
+	}
+	b.replyText(msg.MessageID, text)
 }
 
 func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *feishu.Message, text string) {
@@ -793,7 +849,7 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	defer b.cancelPendingForConversation(conv.key, "已结束")
 
 	runID := fmt.Sprintf("%d", time.Now().UnixNano())
-	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.logger.Printf)
+	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.replyInThread(ctx, msg), b.logger.Printf)
 	rep.Start(ctx)
 
 	workspace := b.conversationWorkspace(conv)

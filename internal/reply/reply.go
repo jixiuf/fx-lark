@@ -19,6 +19,7 @@ type Reply struct {
 	key       string
 	runID     string
 	streaming bool
+	inThread  bool
 	logf      func(format string, args ...any)
 
 	mu          sync.Mutex
@@ -37,7 +38,7 @@ type Reply struct {
 	tickOnce   sync.Once
 }
 
-func New(client *feishu.Client, replyTo, key, runID string, streaming bool, logf func(string, ...any)) *Reply {
+func New(client *feishu.Client, replyTo, key, runID string, streaming bool, inThread bool, logf func(string, ...any)) *Reply {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -47,6 +48,7 @@ func New(client *feishu.Client, replyTo, key, runID string, streaming bool, logf
 		key:       key,
 		runID:     runID,
 		streaming: streaming,
+		inThread:  inThread,
 		logf:      logf,
 	}
 }
@@ -69,7 +71,18 @@ func (r *Reply) Start(ctx context.Context) {
 	r.mu.Lock()
 	r.cardID = cardID
 	r.mu.Unlock()
-	msgID, err := r.client.ReplyCard(startCtx, r.replyTo, cardID)
+	var msgID string
+	if r.inThread {
+		// Ask Feishu to create a topic with this reply; fall back to a plain
+		// reply when the chat does not support topics.
+		msgID, err = r.client.ReplyCardInThread(startCtx, r.replyTo, cardID)
+		if err != nil {
+			r.logf("reply_in_thread card failed, falling back: %v", err)
+			msgID, err = r.client.ReplyCard(startCtx, r.replyTo, cardID)
+		}
+	} else {
+		msgID, err = r.client.ReplyCard(startCtx, r.replyTo, cardID)
+	}
 	if err != nil {
 		r.markStartFailed(err)
 		return
@@ -237,7 +250,7 @@ func (r *Reply) finishPlain(ctx context.Context, text, status, note string) {
 	encoded, err := json.Marshal(finalCard)
 	if err == nil {
 		replyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		msgID, replyErr := r.client.Reply(replyCtx, r.replyTo, "interactive", string(encoded))
+		msgID, replyErr := r.sendCardReply(replyCtx, string(encoded))
 		cancel()
 		if replyErr == nil {
 			r.client.RememberSentText(msgID, text)
@@ -260,7 +273,7 @@ func (r *Reply) finishPlain(ctx context.Context, text, status, note string) {
 	for _, chunk := range splitRunes(body, 20000) {
 		content, _ := json.Marshal(map[string]string{"text": chunk})
 		replyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		msgID, sendErr := r.client.Reply(replyCtx, r.replyTo, "text", string(content))
+		msgID, sendErr := r.sendTextReply(replyCtx, string(content))
 		cancel()
 		if sendErr != nil {
 			r.logf("reply text failed: %v", sendErr)
@@ -268,6 +281,31 @@ func (r *Reply) finishPlain(ctx context.Context, text, status, note string) {
 		}
 		r.client.RememberSentText(msgID, chunk)
 	}
+}
+
+// sendCardReply replies with an interactive card; when the reply targets a
+// topic creation (inThread), it first tries reply_in_thread and falls back to
+// a plain reply for chats that do not support topics.
+func (r *Reply) sendCardReply(ctx context.Context, encoded string) (string, error) {
+	if r.inThread {
+		msgID, err := r.client.ReplyInThread(ctx, r.replyTo, "interactive", encoded)
+		if err == nil {
+			return msgID, nil
+		}
+		r.logf("reply_in_thread failed, falling back to plain reply: %v", err)
+	}
+	return r.client.Reply(ctx, r.replyTo, "interactive", encoded)
+}
+
+func (r *Reply) sendTextReply(ctx context.Context, content string) (string, error) {
+	if r.inThread {
+		msgID, err := r.client.ReplyInThread(ctx, r.replyTo, "text", content)
+		if err == nil {
+			return msgID, nil
+		}
+		r.logf("reply_in_thread failed, falling back to plain reply: %v", err)
+	}
+	return r.client.Reply(ctx, r.replyTo, "text", content)
 }
 
 func firstRunes(s string, n int) string {

@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -104,4 +105,37 @@ func TestClientCardAndReplyFlow(t *testing.T) {
 func io_WriteJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func TestReplyInThreadSendsFlag(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "tenant_access_token": "tok", "expire": 7200})
+		case "/open-apis/im/v1/messages/om_in/reply":
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"message_id": "om_out"}})
+		default:
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient("app", "secret", srv.URL)
+	if _, err := c.ReplyInThread(context.Background(), "om_in", "text", `{"text":"hi"}`); err != nil {
+		t.Fatal(err)
+	}
+	if body["reply_in_thread"] != true {
+		t.Fatalf("reply_in_thread flag missing: %v", body)
+	}
+
+	body = nil
+	if _, err := c.Reply(context.Background(), "om_in", "text", `{"text":"hi"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["reply_in_thread"]; ok {
+		t.Fatalf("plain reply should not send the flag: %v", body)
+	}
 }
