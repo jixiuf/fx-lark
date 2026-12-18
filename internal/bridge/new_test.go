@@ -443,3 +443,24 @@ func TestIdleReapConfig(t *testing.T) {
 }
 
 func ptrInt(v int) *int { return &v }
+
+func TestTopicHint(t *testing.T) {
+	if got := topicHint(&feishu.Message{ChatType: "p2p"}); got != "" {
+		t.Fatalf("p2p should have no hint, got %q", got)
+	}
+	if got := topicHint(&feishu.Message{ChatType: "group", ThreadID: "om_t"}); got != "" {
+		t.Fatalf("thread reply should have no hint, got %q", got)
+	}
+	if got := topicHint(&feishu.Message{ChatType: "group", RootID: "om_r"}); got != "" {
+		t.Fatalf("quoted reply should have no hint, got %q", got)
+	}
+	if got := topicHint(&feishu.Message{ChatType: "group", ParentID: "om_p"}); got != "" {
+		t.Fatalf("nested reply should have no hint, got %q", got)
+	}
+	if got := topicHint(&feishu.Message{ChatType: "group"}); got == "" || !strings.Contains(got, "引用/回复") {
+		t.Fatalf("bare mention should get hint, got %q", got)
+	}
+	if got := topicHint(nil); got != "" {
+		t.Fatalf("nil message should have no hint, got %q", got)
+	}
+}

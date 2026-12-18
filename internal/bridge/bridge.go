@@ -748,7 +748,11 @@ func (b *Bridge) runWorker(conv *conversation) {
 				}
 				st := conv.sess.Status()
 				if st.SessionID != "" {
-					b.replyText(j.msg.MessageID, fmt.Sprintf("已开始新会话。\n会话 ID: %s\n工作区: %s", st.SessionID, st.Workspace))
+					reply := fmt.Sprintf("已开始新会话。\n会话 ID: %s\n工作区: %s", st.SessionID, st.Workspace)
+					if hint := topicHint(j.msg); hint != "" {
+						reply += "\n" + hint
+					}
+					b.replyText(j.msg.MessageID, reply)
 				} else {
 					b.replyText(j.msg.MessageID, "已开始新会话。")
 				}
@@ -756,12 +760,31 @@ func (b *Bridge) runWorker(conv *conversation) {
 				b.touchActivity(conv)
 				conv.sess.Reset(b.rootCtx)
 				conv.sess.SetWorkspace(j.workspace)
-				b.replyText(j.msg.MessageID, fmt.Sprintf("已切换工作区：%s\n下一条消息将使用新工作区并创建新会话。", j.workspace))
+				reply := fmt.Sprintf("已切换工作区：%s\n下一条消息将使用新工作区并创建新会话。", j.workspace)
+				if hint := topicHint(j.msg); hint != "" {
+					reply += "\n" + hint
+				}
+				b.replyText(j.msg.MessageID, reply)
 			case jobIdleReap:
 				b.reapIfIdle(conv)
 			}
 		}
 	}
+}
+
+// topicHint returns a reminder appended to bot replies in group chats when the
+// user message is a bare top-level mention (no thread/root/parent): the reply
+// starts its own topic session, and replying inside that topic keeps the
+// context while another bare mention starts a fresh session. P2P chats and
+// in-thread replies share context already and get no hint.
+func topicHint(msg *feishu.Message) string {
+	if msg == nil || msg.ChatType == "p2p" {
+		return ""
+	}
+	if msg.ThreadID != "" || msg.RootID != "" || msg.ParentID != "" {
+		return ""
+	}
+	return "💡 请在本话题内继续对话：引用/回复这条回复即可延续上下文；直接再次 @ 机器人会开启全新会话（丢失本次上下文）。"
 }
 
 func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *feishu.Message, text string) {
@@ -811,6 +834,9 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	case "cancelled":
 		rep.Finish(finishCtx, "", card.StatusStopped, "")
 	case "end_turn", "max_tokens", "":
+		if hint := topicHint(msg); hint != "" {
+			rep.Append("\n\n" + hint)
+		}
 		rep.Finish(finishCtx, "", card.StatusDone, "")
 	default:
 		rep.Finish(finishCtx, "", card.StatusFailed, "停止原因: "+result.StopReason)
@@ -1229,6 +1255,11 @@ const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建�
 /status — 查看会话、工作区和模型
 /workspace <目录> — 切换工作区（会重置当前会话）
 /help — 显示帮助
+
+群聊上下文规则：
+- 引用/回复机器人的消息 → 延续该话题的会话上下文
+- 直接 @ 机器人（不在话题内）→ 开启全新会话；机器人的回复末尾会提示
+- 单聊（p2p）无此限制，整个会话共享上下文，/new 才重置
 
 直接发送文字即可与 fx 对话。`
 
