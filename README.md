@@ -245,6 +245,9 @@ fx-lark chat --to ou_xxxxxxxx --text "今晚发布"
 fx-lark chat --to oc_xxxxxxxx --text "告警恢复"
 # 在某话题（om_ 开头的根消息）内发送
 fx-lark chat --thread om_xxxxxxxx --text "补充说明"
+# 群内 @ 某人 / @ 所有人（文本消息用 <at> 标签，原样透传）
+fx-lark chat --to oc_xxxxxxxx --text '<at user_id="ou_xxxxxxxx"></at> 请查看'
+fx-lark chat --to oc_xxxxxxxx --text '<at user_id="all"></at> 全员注意'
 # 管道输入多行内容
 echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
 ```
@@ -253,6 +256,7 @@ echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
 
 - 目标三选一：`--to`（ou_/oc_）、`--thread`（om_，回复到该话题根消息所在线程）、`--admin`（配置的 `admins` 列表逐个单聊）。
 - 内容用 `--text` 提供；省略或为 `-` 时从 stdin 读取。
+- **群内 @**：文本消息用 `<at user_id="ou_xxx"></at>` @ 指定成员（填 open_id），`<at user_id="all"></at>` 为 @所有人（需在飞书开放平台给机器人开通相应权限）；标签原样透传，仅群聊有意义。
 - `--lark-appid` 选择 `apps` 中的应用；机器人需要相应消息权限（如 `im:message:send_as_bot`）。
 - 群级绕过授权（`scope=group` 的 request_bypass）也可以直接手写进 `~/.fx-lark/bypasses.toml`。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。

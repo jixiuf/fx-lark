@@ -172,6 +172,26 @@ func TestChatCommandSends(t *testing.T) {
 		t.Fatalf("group send code=%d sent=%v stderr=%q", code, sent, errOut.String())
 	}
 
+	// At-mentions pass through verbatim inside the text content.
+	sent = nil
+	code = run([]string{
+		"chat", "--config", configPath, "--to", "oc_group1",
+		"--text", `<at user_id="ou_someone"></at> 请查看 <at user_id="all"></at>`,
+	}, &out, &errOut)
+	if code != 0 || len(sent) != 1 {
+		t.Fatalf("at send code=%d sent=%v stderr=%q", code, sent, errOut.String())
+	}
+	var content struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(sent[0]["content"]), &content); err != nil {
+		t.Fatalf("content = %v", sent[0]["content"])
+	}
+	if !strings.Contains(content.Text, `<at user_id="ou_someone"></at>`) ||
+		!strings.Contains(content.Text, `<at user_id="all"></at>`) {
+		t.Fatalf("at tags must pass through verbatim: %q", content.Text)
+	}
+
 	sent = nil
 	code = run([]string{"chat", "--config", configPath, "--to", "ou_friend", "--text", "单聊"}, &out, &errOut)
 	if code != 0 || len(sent) != 1 || sent[0]["receive_id"] != "ou_friend" {

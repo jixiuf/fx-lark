@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -160,6 +161,9 @@ const chatUsage = `用法:
   --to <id>        ou_ 开头 = 给该用户发单聊；oc_ 开头 = 发到该群
   --thread <id>    om_ 开头 = 在该话题（以该消息为根的线程）内发送
   --admin          给配置的所有 admins（ou_ 列表）逐个发单聊
+
+群内 @：文本消息中直接写 <at user_id="ou_xxx"></at> @ 指定成员，
+或 <at user_id="all"></at> @ 所有人（需开放平台对应权限），标签原样透传。
 
 内容:
   --text <text>    文本内容；省略或为 - 时从 stdin 读取（支持管道多行）
@@ -431,6 +435,18 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// marshalTextContent encodes a text message; HTML characters such as the
+// <at ...> mention tags stay verbatim instead of \u003c escapes.
+func marshalTextContent(text string) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(map[string]string{"text": text}); err != nil {
+		return "", err
+	}
+	return strings.TrimRight(buf.String(), "\n"), nil
+}
+
 type chatOptions struct {
 	config    string
 	larkAppID string
@@ -502,7 +518,7 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	content, err := json.Marshal(map[string]string{"text": text})
+	content, err := marshalTextContent(text)
 	if err != nil {
 		fmt.Fprintf(stderr, "编码消息失败: %v\n", err)
 		return 1
