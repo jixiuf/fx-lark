@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"fx-lark/internal/config"
 	"fx-lark/internal/feishu"
+	"fx-lark/internal/state"
 )
 
 func TestPerChatCapabilityPlans(t *testing.T) {
@@ -492,5 +494,35 @@ func TestReplyInThreadDecision(t *testing.T) {
 	// P2P never.
 	if b.replyInThread(ctx, &feishu.Message{ChatType: "p2p", ChatID: "oc_p2p"}) {
 		t.Fatal("p2p should not force reply_in_thread")
+	}
+}
+
+func TestEngagedTopicBypassesMention(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	store, err := state.Open(filepath.Join(home, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		MCP:            "none",
+		Skills:         "all",
+		PermissionMode: "auto",
+		GroupPolicy:    "mention",
+		GroupOverrides: map[string]config.GroupConfig{},
+	}
+	b := New(cfg, nil, store, nil)
+
+	key := "group:oc_x:thread:om_root"
+	// Not engaged yet: fresh key does not bypass the mention gate.
+	if b.engagedTopic(key) {
+		t.Fatal("fresh key should not be engaged")
+	}
+	// A persisted session for the key marks the topic as engaged.
+	if err := store.Set(key, state.Conversation{SessionID: "sess_1", Workspace: "/tmp"}); err != nil {
+		t.Fatal(err)
+	}
+	if !b.engagedTopic(key) {
+		t.Fatal("persisted session should engage the topic")
 	}
 }

@@ -406,6 +406,19 @@ func (b *Bridge) claim(messageID string) bool {
 	return true
 }
 
+// engagedTopic reports whether the conversation key already has an engaged fx
+// session — in memory this run, or persisted in state. Replies inside such a
+// topic continue the conversation without @-mentioning the bot.
+func (b *Bridge) engagedTopic(key string) bool {
+	if key == "" {
+		return false
+	}
+	if b.lookupConversation(key) != nil {
+		return true
+	}
+	return b.store.Get(key).SessionID != ""
+}
+
 func (b *Bridge) handleMessage(msg *feishu.Message) {
 	if msg.SenderType != "" && msg.SenderType != "user" {
 		b.debugf("ignore %s sender message=%s", msg.SenderType, msg.MessageID)
@@ -417,10 +430,11 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	}
 	groupPolicy := b.cfg.GroupPolicyForChat(msg.ChatID)
 	text, err := feishu.ParseContent(msg, b.botOpenID)
+	engaged := b.engagedTopic(feishu.ConversationKey(msg))
 	if err != nil {
 		if msg.ChatType == "group" {
 			mentioned := msg.IsMentioned(b.botOpenID)
-			if groupPolicy != "open" && !mentioned {
+			if groupPolicy != "open" && !mentioned && !engaged {
 				b.debugf("group message ignored (not mentioned): %s", msg.MessageID)
 				return
 			}
@@ -433,7 +447,7 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	cmd := strings.ToLower(text)
 	if msg.ChatType == "group" {
 		mentioned := msg.IsMentioned(b.botOpenID)
-		if groupPolicy != "open" && !mentioned && !isSlashCommand(text) {
+		if groupPolicy != "open" && !mentioned && !engaged && !isSlashCommand(text) {
 			b.debugf("group message ignored (not mentioned): %s", msg.MessageID)
 			return
 		}
@@ -784,7 +798,7 @@ func topicHint(msg *feishu.Message) string {
 	if msg.ThreadID != "" || msg.RootID != "" || msg.ParentID != "" {
 		return ""
 	}
-	return "💡 已为本次对话创建话题：请在该话题内引用/回复继续，上下文会延续；直接再次 @ 机器人会创建新话题（全新会话）。"
+	return "💡 已为本次对话创建话题：在该话题内引用/回复即可继续（无需 @），上下文会延续；直接再次 @ 机器人会创建新话题（全新会话）。"
 }
 
 // replyInThread reports whether the bot's reply should ask Feishu to create a
@@ -1313,8 +1327,9 @@ const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建�
 /help — 显示帮助
 
 群聊上下文规则：
-- 引用/回复机器人的消息 → 延续该话题的会话上下文
-- 直接 @ 机器人（不在话题内）→ 开启全新会话；机器人的回复末尾会提示
+- 机器人回复会自动创建话题：在该话题内直接发言（无需 @）即延续上下文
+- 引用/回复机器人的消息 → 同样延续该话题的会话上下文
+- 直接 @ 机器人（不在话题内）→ 开启全新会话并创建新话题
 - 单聊（p2p）无此限制，整个会话共享上下文，/new 才重置
 
 直接发送文字即可与 fx 对话。`

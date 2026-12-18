@@ -35,21 +35,31 @@ type Message struct {
 var mentionPlaceholder = regexp.MustCompile(`@_user_\d+`)
 
 // ConversationKey maps a message to the fx session bucket.
+//
+// Reply chains and topics are keyed by the topic/reply root message id: a
+// topic's root message is the message the topic was created on, and every
+// later message inside that topic carries root_id pointing at it. A bare
+// top-level group message that mentions the bot is a potential topic root
+// (Feishu does not attach thread_id/root_id to it until the first reply), so
+// it is keyed by its own message_id; replies created by reply_in_thread anchor
+// on that same message and continue the same session.
 func ConversationKey(m *Message) string {
 	if m.ChatType == "p2p" {
 		return "p2p:" + m.SenderOpenID
 	}
-	thread := m.ThreadID
-	if thread == "" {
-		thread = m.RootID
+	thread := m.RootID
+	if thread == "" && m.ThreadID != "" {
+		// The message itself is the topic root; key by its own message_id so
+		// replies inside the topic (which carry root_id = this message_id)
+		// land in the same session instead of a thread_id-keyed one.
+		thread = m.MessageID
+		if thread == "" {
+			thread = m.ThreadID
+		}
 	}
 	if thread == "" {
 		thread = m.ParentID
 	}
-	// A top-level group message that mentions the bot is a potential topic
-	// root: Feishu does not attach thread_id/root_id to it until the first
-	// reply, so key it by its own message_id. Replies carry root_id equal to
-	// that message_id and continue the same session.
 	if thread == "" && len(m.Mentions) > 0 && m.MessageID != "" {
 		thread = m.MessageID
 	}

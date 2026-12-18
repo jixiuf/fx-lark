@@ -12,8 +12,14 @@ func TestConversationKey(t *testing.T) {
 	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1"}); got != "group:oc_1" {
 		t.Fatalf("group key = %q", got)
 	}
-	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1", ThreadID: "om_t"}); got != "group:oc_1:thread:om_t" {
-		t.Fatalf("thread key = %q", got)
+	// A topic root message (thread_id set, no root_id) keys by its own
+	// message_id, so replies inside the topic (root_id = this message_id)
+	// share the same session.
+	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1", MessageID: "om_t", ThreadID: "omt_t"}); got != "group:oc_1:thread:om_t" {
+		t.Fatalf("topic root key = %q", got)
+	}
+	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1", ThreadID: "omt_t"}); got != "group:oc_1:thread:omt_t" {
+		t.Fatalf("thread key without message id = %q", got)
 	}
 	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1", RootID: "om_r"}); got != "group:oc_1:thread:om_r" {
 		t.Fatalf("root thread key = %q", got)
