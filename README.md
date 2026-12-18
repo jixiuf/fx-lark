@@ -258,6 +258,7 @@ echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
 
 - 目标三选一：`--to`（ou_/oc_）、`--thread`（om_，回复到该话题根消息所在线程）、`--admin`（配置的 `admins` 列表逐个单聊）。
 - `--thread` 的 om_ ID 来源：`fx-lark topics` 列出（来自 state.json 的 topicRootId）；或 `debug = true` 时消息日志的 `root=` 字段；或成员消息的 `[飞书消息上下文]` 中 `root_id` / `thread_id`。
+- **`--agent`（注入话题会话）**：`chat --thread` 不带 `--agent` 时只是以机器人身份发通知，**不会触发助手**（飞书不会把机器人自己发的消息推回给机器人）。加 `--agent` 则把内容注入该话题绑定的 fx 会话，像成员在话题里发言一样触发助手，回复流式卡片发到话题内；`--sender ou_xxx` 可指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 控制等待秒数（默认 600，超时退出会中断本轮）。命令会阻塞到本轮处理完成。
 - 内容用 `--text` 提供；省略或为 `-` 时从 stdin 读取。
 - **群内 @**：文本消息用 `<at user_id="ou_xxx"></at>` @ 指定成员（填 open_id），`<at user_id="all"></at>` 为 @所有人（需在飞书开放平台给机器人开通相应权限）；标签原样透传，仅群聊有意义。
 - `--lark-appid` 选择 `apps` 中的应用；机器人需要相应消息权限（如 `im:message:send_as_bot`）。

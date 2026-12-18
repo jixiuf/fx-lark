@@ -185,6 +185,7 @@ fx-lark chat --admin --text "部署完成"          # 发给所有 admins
 fx-lark chat --to ou_xxx --text "hi"            # 单聊某用户
 fx-lark chat --to oc_xxx --text "hi"            # 发到某群
 fx-lark chat --thread om_xxx --text "hi"        # 在话题内发送
+fx-lark chat --thread om_xxx --agent --text "分析告警"  # 注入话题会话，触发助手
 echo 内容 | fx-lark chat --to ou_xxx            # stdin 输入
 fx-lark bot-info --all                          # 所有机器人的 open_id
 fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --thread 的参数）
@@ -196,6 +197,7 @@ fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --thread �
 - 内容：`--text "<内容>"`；省略或为 `-` 时从 stdin 读取（适合管道多行）。
 - `--lark-appid <名称或 appId>` 选择用哪个应用的机器人发。
 - 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。
+- **`--agent` 注入话题会话**：`--thread` 不带 `--agent` 仅是机器人通知（飞书不回推机器人自己的消息，助手收不到）；带 `--agent` 则注入该话题绑定的 fx 会话并触发助手，回复流式发到话题内。`--sender` 指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 默认 600 秒，超时退出会中断本轮；命令阻塞到处理完成。
 - 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
 

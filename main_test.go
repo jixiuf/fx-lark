@@ -199,6 +199,73 @@ appSecret = "sec"
 	}
 }
 
+func TestChatAgentInjection(t *testing.T) {
+	t.Setenv("FX_LARK_CONFIG", "")
+	t.Setenv("FX_LARK_APP_ID", "")
+	t.Setenv("FX_LARK_APP_SECRET", "")
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	configPath := filepath.Join(dir, "config.toml")
+	cfgContent := `
+statePath = "` + statePath + `"
+admins = ["ou_admin"]
+fxBin = "` + filepath.Join(dir, "no-such-fx") + `"
+
+[apps.default]
+appId = "cli_test"
+appSecret = "sec"
+`
+	if err := os.WriteFile(configPath, []byte(cfgContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateJSON := `{"conversations":{"group:oc_g1:thread:om_root9":{"sessionId":"s1","topicRootId":"om_root9","updatedAt":1}}}`
+	if err := os.WriteFile(statePath, []byte(stateJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	replies := make([]string, 0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+		case strings.HasSuffix(r.URL.Path, "/cardkit/v1/cards") && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"card_id": "card_1"}})
+		case strings.HasSuffix(r.URL.Path, "/reply"):
+			replies = append(replies, r.URL.Path)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": "om_reply"}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("FX_LARK_BASE_URL", srv.URL)
+
+	var out, errOut bytes.Buffer
+	code := run([]string{"chat", "--config", configPath, "--thread", "om_root9", "--agent", "--text", "分析刚才的告警"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "已注入话题会话 group:oc_g1:thread:om_root9") ||
+		!strings.Contains(out.String(), "处理完成") {
+		t.Fatalf("output = %q stderr = %q", out.String(), errOut.String())
+	}
+	if len(replies) != 1 || !strings.HasSuffix(replies[0], "/im/v1/messages/om_root9/reply") {
+		t.Fatalf("agent reply should stream into the topic thread: %v", replies)
+	}
+
+	// A topic that no conversation is bound to fails clearly.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"chat", "--config", configPath, "--thread", "om_unbound", "--agent", "--text", "hi"}, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "未找到绑定话题") {
+		t.Fatalf("unbound topic code=%d stderr=%q", code, errOut.String())
+	}
+}
+
 func TestUnknownCommand(t *testing.T) {
 	var out, errOut bytes.Buffer
 	code := run([]string{"nope"}, &out, &errOut)

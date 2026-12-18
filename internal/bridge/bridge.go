@@ -67,7 +67,9 @@ type conversation struct {
 	feishuMCP atomic.Bool
 	// sender is the open_id of the message the worker is currently
 	// processing, used to attribute bypass requests.
-	sender   atomic.Value
+	sender atomic.Value
+	// turns counts completed prompt turns for WaitTurns.
+	turns    atomic.Int64
 	mcpToken string
 	sess     *fxsession.Session
 	jobs     chan job
@@ -925,6 +927,66 @@ func (b *Bridge) registerBridgeMCP(key string) (string, string) {
 	return qSrv.URL(token), token
 }
 
+// UseContext binds ctx as the bridge root context for direct API use (CLI
+// prompt injection) before conversations are created; Run binds its own.
+func (b *Bridge) UseContext(ctx context.Context) {
+	b.rootCtx, b.cancelRoot = context.WithCancel(ctx)
+}
+
+// InitErr reports the error that made the bridge unusable, if any.
+func (b *Bridge) InitErr() error {
+	return b.initErr
+}
+
+// InjectUserPrompt enqueues a synthetic user message into the conversation it
+// maps to, as if the user had sent it in Feishu: topic/thread sessions resolve
+// from msg.RootID, the capability plan follows the sender (admins and bypass
+// grants apply), the response streams anchored at msg.MessageID, and message
+// deduplication is skipped so the same anchor can be reused. Returns the
+// conversation key.
+func (b *Bridge) InjectUserPrompt(msg *feishu.Message, text string) (string, error) {
+	if b.initErr != nil {
+		return "", b.initErr
+	}
+	if msg == nil || msg.ChatID == "" {
+		return "", fmt.Errorf("message missing chat id")
+	}
+	if msg.SenderType == "" {
+		msg.SenderType = "user"
+	}
+	key := feishu.ConversationKey(msg)
+	admin := b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID)
+	plan := b.planForMessage(msg.ChatID, key, msg.SenderOpenID, admin)
+	conv := b.getConversation(key, msg.ChatID, plan)
+	b.enqueuePlanChange(conv, plan, msg)
+	b.enqueue(conv, job{kind: jobPrompt, msg: msg, text: strings.TrimSpace(text)})
+	return key, nil
+}
+
+// CompletedTurns reports how many prompt turns have finished for key.
+func (b *Bridge) CompletedTurns(key string) int64 {
+	if conv := b.lookupConversation(key); conv != nil {
+		return conv.turns.Load()
+	}
+	return 0
+}
+
+// WaitTurns blocks until key completes at least n more prompt turns than
+// baseline (take the baseline from CompletedTurns before injecting); returns
+// false when the deadline passes first.
+func (b *Bridge) WaitTurns(key string, baseline int64, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if b.CompletedTurns(key) >= baseline+1 {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 func (b *Bridge) runWorker(conv *conversation) {
 	defer b.wg.Done()
 	defer conv.sess.Close()
@@ -937,6 +999,7 @@ func (b *Bridge) runWorker(conv *conversation) {
 			case jobPrompt:
 				b.touchActivity(conv)
 				b.processPrompt(b.rootCtx, conv, j.msg, j.text)
+				conv.turns.Add(1)
 			case jobReset:
 				b.touchActivity(conv)
 				// /new is a full reset: fall back to the configured global

@@ -171,6 +171,14 @@ const chatUsage = `用法:
 内容:
   --text <text>    文本内容；省略或为 - 时从 stdin 读取（支持管道多行）
 
+交给助手处理:
+  --agent          与 --thread 搭配：把内容注入该话题绑定的 fx 会话（像成员
+                   在话题里发言一样触发助手），回复流式卡片发到话题内；不带
+                   --agent 时仅以机器人身份发消息，不会触发助手
+  --sender <ou_..> --agent 可选：注入消息的发送者 open_id；默认用该群第一个
+                   admin（能力计划随之：管理员/绕过授权正常生效）
+  --timeout <sec>  --agent 等待处理的秒数（默认 600；超时退出会中断本轮）
+
 Flags:
   --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
   --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
@@ -182,6 +190,7 @@ Flags:
   fx-lark chat --to oc_xxxxxxxx --text "告警恢复"
   fx-lark chat --thread om_xxxxxxxx --text "补充说明"
   echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
+  fx-lark chat --thread om_xxx --agent --text "分析刚才的告警"
 `
 
 const botInfoUsage = `用法:
@@ -497,6 +506,9 @@ type chatOptions struct {
 	to        string
 	thread    string
 	admin     bool
+	agent     bool
+	sender    string
+	timeout   int
 	text      string
 }
 
@@ -514,6 +526,9 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.to, "to", "", "目标：ou_ 开头 = 给该用户发单聊；oc_ 开头 = 发到该群")
 	fs.StringVar(&opts.thread, "thread", "", "话题根消息 ID（om_ 开头），在该话题内发送")
 	fs.BoolVar(&opts.admin, "admin", false, "发给配置的所有 admins（单聊）")
+	fs.BoolVar(&opts.agent, "agent", false, "把内容交给该话题绑定的助手会话处理（需与 --thread 搭配）")
+	fs.StringVar(&opts.sender, "sender", "", "--agent 可选：注入消息的发送者 open_id；默认为该群第一个 admin")
+	fs.IntVar(&opts.timeout, "timeout", 600, "--agent 等待助手完成处理的秒数")
 	fs.StringVar(&opts.text, "text", "", "文本内容；省略或为 - 时从 stdin 读取")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -524,6 +539,14 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "参数错误: 多余参数: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if opts.agent && opts.thread == "" {
+		fmt.Fprintln(stderr, "--agent 需要 --thread <om_...> 指定要注入的话题")
+		return 2
+	}
+	if opts.sender != "" && !opts.agent {
+		fmt.Fprintln(stderr, "--sender 仅与 --agent 搭配使用")
 		return 2
 	}
 
@@ -571,6 +594,10 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	fc := feishu.NewClient(cfg.AppID, cfg.AppSecret, cfg.BaseURL())
+
+	if opts.agent {
+		return runChatAgent(opts, cfg, fc, content, stdout, stderr)
+	}
 
 	send := func(receiveIDType, receiveID string) int {
 		messageID, err := fc.Send(ctx, receiveIDType, receiveID, "text", string(content))
@@ -762,6 +789,80 @@ func runTopics(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "（无匹配会话）")
 	}
 	return 0
+}
+
+// runChatAgent injects the text into the fx session bound to the --thread
+// topic (as if the sender had typed it in Feishu) and waits for the turn to
+// finish. The agent's response streams into the topic thread.
+func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, text string, stdout, stderr io.Writer) int {
+	store, err := state.Open(cfg.StatePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "state: %v\n", err)
+		return 1
+	}
+	key, chatID := findConversationByTopicRoot(store, opts.thread)
+	if key == "" {
+		fmt.Fprintf(stderr, "未找到绑定话题 %s 的会话（fx-lark topics 可查看已绑定话题）。若只想以机器人身份发通知，去掉 --agent 即可。\n", opts.thread)
+		return 1
+	}
+	sender := strings.TrimSpace(opts.sender)
+	if sender == "" {
+		if admins := cfg.AdminsForChat(chatID); len(admins) > 0 {
+			sender = admins[0]
+		}
+	}
+	msg := &feishu.Message{
+		MessageID:    opts.thread,
+		ChatID:       chatID,
+		ChatType:     "group",
+		RootID:       opts.thread,
+		SenderOpenID: sender,
+		SenderType:   "user",
+		MsgType:      "text",
+	}
+	logger := log.New(stderr, "fx-lark chat ", log.LstdFlags)
+	b := bridge.New(cfg, fc, store, logger)
+	if err := b.InitErr(); err != nil {
+		fmt.Fprintf(stderr, "bridge: %v\n", err)
+		return 1
+	}
+	b.UseContext(context.Background())
+	base := b.CompletedTurns(key)
+	msgKey, err := b.InjectUserPrompt(msg, text)
+	if err != nil {
+		fmt.Fprintf(stderr, "注入会话失败: %v\n", err)
+		return 1
+	}
+	if msgKey != key {
+		fmt.Fprintf(stderr, "注入会话键不匹配: %s != %s\n", msgKey, key)
+		return 1
+	}
+	fmt.Fprintf(stdout, "已注入话题会话 %s（发送者 %s），回复将流式发送到话题 %s\n", key, sender, opts.thread)
+	timeout := time.Duration(opts.timeout) * time.Second
+	if opts.timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	if !b.WaitTurns(key, base, timeout) {
+		fmt.Fprintf(stderr, "等待超时（%s）：本轮仍在处理，CLI 退出将中断本轮\n", timeout)
+		return 1
+	}
+	fmt.Fprintln(stdout, "处理完成")
+	return 0
+}
+
+// findConversationByTopicRoot locates the conversation bound to a topic root
+// message; returns the conversation key and its chat id.
+func findConversationByTopicRoot(store *state.Store, rootID string) (string, string) {
+	for key, conv := range store.List() {
+		if conv.TopicRootID == rootID {
+			chatID := ""
+			if parts := strings.Split(key, ":"); len(parts) >= 2 {
+				chatID = parts[1]
+			}
+			return key, chatID
+		}
+	}
+	return "", ""
 }
 
 func runListMCP(args []string, stdout, stderr io.Writer) int {
