@@ -1,3 +1,4 @@
 /fx-lark
 *.log
 .DS_Store
+/.fx-lark
