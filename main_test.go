@@ -173,6 +173,9 @@ appSecret = "sec"
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, errOut.String())
 	}
+	if !strings.Contains(out.String(), "话题根 ID") {
+		t.Fatalf("output missing header: %q", out.String())
+	}
 	// Only conversations with a topic root; newest first.
 	if !strings.Contains(out.String(), "om_root2\toc_g1\ts2") || !strings.Contains(out.String(), "om_root1\toc_g1\ts1") {
 		t.Fatalf("output = %q", out.String())
@@ -187,14 +190,14 @@ appSecret = "sec"
 	// --chat filters by chat id.
 	out.Reset()
 	code = run([]string{"topics", "--config", configPath, "--chat", "oc_g1"}, &out, &errOut)
-	if code != 0 || strings.Count(out.String(), "\n") != 2 {
+	if code != 0 || strings.Count(out.String(), "\n") != 3 {
 		t.Fatalf("chat filter code=%d output=%q", code, out.String())
 	}
 
 	// --all-conv shows everything.
 	out.Reset()
 	code = run([]string{"topics", "--config", configPath, "--all-conv"}, &out, &errOut)
-	if code != 0 || strings.Count(out.String(), "\n") != 4 {
+	if code != 0 || strings.Count(out.String(), "\n") != 5 {
 		t.Fatalf("all-conv code=%d output=%q", code, out.String())
 	}
 }
@@ -245,7 +248,7 @@ appSecret = "sec"
 	t.Setenv("FX_LARK_BASE_URL", srv.URL)
 
 	var out, errOut bytes.Buffer
-	code := run([]string{"chat", "--config", configPath, "--thread", "om_root9", "--agent", "--text", "分析刚才的告警"}, &out, &errOut)
+	code := run([]string{"chat", "--config", configPath, "--root", "om_root9", "--agent", "--text", "分析刚才的告警"}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, errOut.String())
 	}
@@ -253,14 +256,16 @@ appSecret = "sec"
 		!strings.Contains(out.String(), "处理完成") {
 		t.Fatalf("output = %q stderr = %q", out.String(), errOut.String())
 	}
-	if len(replies) != 1 || !strings.HasSuffix(replies[0], "/im/v1/messages/om_root9/reply") {
-		t.Fatalf("agent reply should stream into the topic thread: %v", replies)
+	if len(replies) != 2 ||
+		!strings.HasSuffix(replies[0], "/im/v1/messages/om_root9/reply") ||
+		!strings.HasSuffix(replies[1], "/im/v1/messages/om_reply/reply") {
+		t.Fatalf("agent should post the prompt then stream the reply card into the thread: %v", replies)
 	}
 
 	// A topic that no conversation is bound to fails clearly.
 	out.Reset()
 	errOut.Reset()
-	code = run([]string{"chat", "--config", configPath, "--thread", "om_unbound", "--agent", "--text", "hi"}, &out, &errOut)
+	code = run([]string{"chat", "--config", configPath, "--root", "om_unbound", "--agent", "--text", "hi"}, &out, &errOut)
 	if code != 1 || !strings.Contains(errOut.String(), "未找到绑定话题") {
 		t.Fatalf("unbound topic code=%d stderr=%q", code, errOut.String())
 	}
@@ -302,7 +307,8 @@ func TestChatCommandValidation(t *testing.T) {
 		{"two targets", []string{"chat", "--to", "ou_x", "--admin", "--text", "hi"}, 2, "目标只能指定一个"},
 		{"no content", []string{"chat", "--admin"}, 2, "缺少消息内容"},
 		{"bad id prefix", []string{"chat", "--config", writeChatConfig(t), "--to", "bad_id", "--text", "hi"}, 2, "--to 需要 ou_ 开头"},
-		{"bad thread id", []string{"chat", "--config", writeChatConfig(t), "--thread", "oc_x", "--text", "hi"}, 2, "--thread 需要 om_ 开头"},
+		{"bad root id", []string{"chat", "--config", writeChatConfig(t), "--root", "oc_x", "--text", "hi"}, 1, "--root 需要 om_"},
+		{"removed thread alias", []string{"chat", "--config", writeChatConfig(t), "--thread", "om_x", "--text", "hi"}, 2, "flag provided but not defined"},
 	}
 	for _, tc := range cases {
 		var out, errOut bytes.Buffer
@@ -327,6 +333,8 @@ func TestChatCommandSends(t *testing.T) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+		case r.URL.Query().Get("container_id_type") == "thread":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{map[string]any{"message_id": "om_root9", "msg_type": "text"}}}})
 		case r.URL.Query().Get("receive_id_type") != "" && strings.HasSuffix(r.URL.Path, "/im/v1/messages"):
 			var body struct {
 				ReceiveID string `json:"receive_id"`
@@ -397,12 +405,21 @@ func TestChatCommandSends(t *testing.T) {
 		t.Fatalf("p2p send code=%d sent=%v stderr=%q", code, sent, errOut.String())
 	}
 
-	// --thread replies inside the topic rooted at the given message.
-	code = run([]string{"chat", "--config", configPath, "--thread", "om_root", "--text", "话题补充"}, &out, &errOut)
+	// --root om_ replies inside the topic rooted at the given message;
+	// --root omt_ resolves the thread id to its root first.
+	sent = nil
+	replies = nil
+	code = run([]string{"chat", "--config", configPath, "--root", "om_root", "--text", "话题补充"}, &out, &errOut)
 	if code != 0 || len(replies) != 1 || !strings.HasSuffix(replies[0], "/im/v1/messages/om_root/reply") {
 		t.Fatalf("thread send code=%d replies=%v stderr=%q", code, replies, errOut.String())
 	}
 	if !strings.Contains(out.String(), "om_reply") {
 		t.Fatalf("thread output = %q", out.String())
+	}
+
+	replies = nil
+	code = run([]string{"chat", "--config", configPath, "--root", "omt_thread1", "--text", "话题补充"}, &out, &errOut)
+	if code != 0 || len(replies) != 1 || !strings.HasSuffix(replies[0], "/im/v1/messages/om_root9/reply") {
+		t.Fatalf("omt send code=%d replies=%v stderr=%q", code, replies, errOut.String())
 	}
 }

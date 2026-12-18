@@ -184,20 +184,20 @@ fx-lark hooks install           # 安装 skill guard hook（之后 fx hook trust
 fx-lark chat --admin --text "部署完成"          # 发给所有 admins
 fx-lark chat --to ou_xxx --text "hi"            # 单聊某用户
 fx-lark chat --to oc_xxx --text "hi"            # 发到某群
-fx-lark chat --thread om_xxx --text "hi"        # 在话题内发送
-fx-lark chat --thread om_xxx --agent --text "分析告警"  # 注入话题会话，触发助手
+fx-lark chat --root om_xxx --text "hi"           # 在话题内发送（om_ 根消息 / omt_ 话题 ID）
+fx-lark chat --root om_xxx --agent --text "分析告警"  # 注入话题会话，触发助手
 echo 内容 | fx-lark chat --to ou_xxx            # stdin 输入
 fx-lark bot-info --all                          # 所有机器人的 open_id
-fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --thread 的参数）
+fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --root 的参数）
 ```
 
 ### fx-lark chat 发消息
 
-- 目标三选一：`--to`（`ou_` 单聊用户 / `oc_` 群聊）、`--thread`（`om_` 话题根消息，在该话题内发送）、`--admin`（给 `admins` 列表逐个发单聊）。
+- 目标三选一：`--to`（`ou_` 单聊用户 / `oc_` 群聊）、`--root`（`om_` 话题根消息 / `omt_` 话题 ID，自动解析根消息）、`--admin`（给 `admins` 列表逐个发单聊）。
 - 内容：`--text "<内容>"`；省略或为 `-` 时从 stdin 读取（适合管道多行）。
 - `--lark-appid <名称或 appId>` 选择用哪个应用的机器人发。
 - 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。
-- **`--agent` 注入话题会话**：`--thread` 不带 `--agent` 仅是机器人通知（飞书不回推机器人自己的消息，助手收不到）；带 `--agent` 则注入该话题绑定的 fx 会话并触发助手，回复流式发到话题内。`--sender` 指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 默认 600 秒，超时退出会中断本轮；命令阻塞到处理完成。
+- **`--agent` 注入话题会话**：`--root` 不带 `--agent` 仅是机器人通知（飞书不回推机器人自己的消息，助手收不到）；带 `--agent` 则先把内容以机器人身份发到话题内作为提问记录，再注入该话题绑定的 fx 会话并触发助手，回复流式跟随该消息。`--sender` 指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 默认 600 秒，超时退出会中断本轮；命令阻塞到处理完成。
 - 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
 
@@ -212,8 +212,8 @@ fx-lark topics --chat oc_x  # 只看某群；--all-conv 含无话题的会话
 
 - 机器人 open_id：用于群里 `<at user_id="..."></at>` @ 机器人、区分多台机器人；`serve` 启动日志也会打印当前应用的。
 - 用户 open_id：成员给机器人发一条消息，`[飞书消息上下文]` 的 `sender_open_id` 即是；`request_bypass` 卡片也会显示请求者 open_id；或查飞书管理后台。
-- thread_id（话题根消息 om_）：`fx-lark topics` 从 state.json 列出（即 `chat --thread` 的参数）；也可开 `debug = true` 看每条消息日志的 `root=` / `thread=` 字段，或直接读 state.json 的 `topicRootId`。
-- 用途：`admins` 配置、`fx-lark chat --to ou_xxx`、`chat --thread om_xxx`、群内 `<at>` 标签。
+- thread_id（话题根消息 om_）：`fx-lark topics` 从 state.json 列出（即 `chat --root` 的参数）；也可开 `debug = true` 看每条消息日志的 `root=` / `thread=` 字段，或直接读 state.json 的 `topicRootId`。
+- 用途：`admins` 配置、`fx-lark chat --to ou_xxx`、`chat --root om_xxx`、群内 `<at>` 标签。
 
 ## 管理的文件
 
