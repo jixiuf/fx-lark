@@ -1,11 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -58,10 +58,25 @@ type AppConfig struct {
 	Admins         []string `toml:"admins,omitempty"`
 	StatePath      string   `toml:"statePath,omitempty"`
 	// Workspace is this app's working directory for fx acp; a relative path
-	// resolves against the serve process's working directory. FX_LARK_WORKSPACE
-	// keeps priority.
-	Workspace    string `toml:"workspace,omitempty"`
-	SystemPrompt string `toml:"system_prompt,omitempty"`
+	// resolves against the serve process's working directory.
+	Workspace string `toml:"workspace,omitempty"`
+	// Capability policy fields (mcp/skills filters, tool/path/domain/command
+	// lists, session defaults) live per app; groups.<chat_id> overrides them.
+	MCP                 string   `toml:"mcp,omitempty"`
+	Skills              string   `toml:"skills,omitempty"`
+	AllowedCommands     []string `toml:"allowedCommands,omitempty"`
+	DeniedCommands      []string `toml:"deniedCommands,omitempty"`
+	AllowedTools        []string `toml:"allowedTools,omitempty"`
+	DeniedTools         []string `toml:"deniedTools,omitempty"`
+	AllowedPaths        []string `toml:"allowedPaths,omitempty"`
+	DeniedPaths         []string `toml:"deniedPaths,omitempty"`
+	WritePaths          []string `toml:"writePaths,omitempty"`
+	AllowedDomains      []string `toml:"allowedDomains,omitempty"`
+	DeniedDomains       []string `toml:"deniedDomains,omitempty"`
+	SessionMode         string   `toml:"sessionMode,omitempty"`
+	SessionGapAskSec    *int     `toml:"sessionGapAskSec,omitempty"`
+	SessionGapAutoReset bool     `toml:"sessionGapAutoReset,omitempty"`
+	SystemPrompt        string   `toml:"system_prompt,omitempty"`
 	// IgnoreMessagePatterns silently drops matching messages in every chat of
 	// this app; groups.<chat_id>.ignoreMessagePatterns overrides it.
 	IgnoreMessagePatterns []string `toml:"ignoreMessagePatterns,omitempty"`
@@ -69,60 +84,52 @@ type AppConfig struct {
 	Groups map[string]GroupConfig `toml:"groups,omitempty"`
 }
 
-// Config is the fx-lark configuration. Values are read from
-// ~/.fx-lark/config.toml (or --config) and can be overridden by FX_LARK_*
-// environment variables. The selected app (default key "default" or via
-// --lark-appid) supplies AppID, AppSecret, Domain, PermissionMode and
-// GroupPolicy.
+// Config is the fx-lark configuration, read from ~/.fx-lark/config.toml
+// (or --config). Capability policy fields live per app; the selected app
+// (default key "default" or via --lark-appid) supplies AppID, AppSecret,
+// Domain, PermissionMode, GroupPolicy and the policy lists. Chat-level
+// overrides live in Groups.
 type Config struct {
-	Apps               map[string]AppConfig `toml:"apps"`
-	Workspace          string               `toml:"-"`
-	Streaming          *bool                `toml:"streaming,omitempty"`
-	ReactEmoji         string               `toml:"reactEmoji,omitempty"`
-	QuestionTimeoutSec int                  `toml:"questionTimeoutSec,omitempty"`
-	MCP                string               `toml:"mcp,omitempty"`
-	Skills             string               `toml:"skills,omitempty"`
-	AllowedCommands    []string             `toml:"allowedCommands,omitempty"`
-	DeniedCommands     []string             `toml:"deniedCommands,omitempty"`
-	AllowedTools       []string             `toml:"allowedTools,omitempty"`
-	DeniedTools        []string             `toml:"deniedTools,omitempty"`
-	AllowedPaths       []string             `toml:"allowedPaths,omitempty"`
-	DeniedPaths        []string             `toml:"deniedPaths,omitempty"`
-	WritePaths         []string             `toml:"writePaths,omitempty"`
-	AllowedDomains     []string             `toml:"allowedDomains,omitempty"`
-	DeniedDomains      []string             `toml:"deniedDomains,omitempty"`
-	Admins             []string             `toml:"-"`
+	Apps                  map[string]AppConfig `toml:"apps"`
+	Workspace             string               `toml:"-"`
+	Streaming             *bool                `toml:"streaming,omitempty"`
+	ReactEmoji            string               `toml:"reactEmoji,omitempty"`
+	QuestionTimeoutSec    int                  `toml:"questionTimeoutSec,omitempty"`
+	SessionIdleTimeoutSec *int                 `toml:"sessionIdleTimeoutSec,omitempty"`
+	FXBin                 string               `toml:"fxBin"`
+	Debug                 bool                 `toml:"debug,omitempty"`
+
+	// Resolved from Apps + selector; never read from TOML directly. The
+	// policy/session fields below mirror the selected app's values;
+	// *ForChat applies the per-chat overrides.
+	MCP             string   `toml:"-"`
+	Skills          string   `toml:"-"`
+	AllowedCommands []string `toml:"-"`
+	DeniedCommands  []string `toml:"-"`
+	AllowedTools    []string `toml:"-"`
+	DeniedTools     []string `toml:"-"`
+	AllowedPaths    []string `toml:"-"`
+	DeniedPaths     []string `toml:"-"`
+	WritePaths      []string `toml:"-"`
+	AllowedDomains  []string `toml:"-"`
+	DeniedDomains   []string `toml:"-"`
+	SessionMode     string   `toml:"-"`
+	// SessionGapAskSec is the shared-session gap-ask threshold in seconds
+	// (default 600 = 10 minutes; 0 disables the ask).
+	SessionGapAskSec    *int `toml:"-"`
+	SessionGapAutoReset bool `toml:"-"`
 	// IgnoreMessagePatterns is the selected app's message-ignore wildcard
 	// patterns; IgnoreMessagePatternsForChat applies group overrides.
-	IgnoreMessagePatterns []string `toml:"-"`
-	// SessionMode is the global default session organization ("topic" /
-	// "shared"); SessionModeForChat applies group overrides and the /mode
-	// command overrides both.
-	SessionMode string `toml:"sessionMode,omitempty"`
-	// SessionGapAskSec is the shared-session gap-ask threshold in seconds
-	// (default 600 = 10 minutes; 0 disables the ask); SessionGapAskSecForChat
-	// applies group overrides.
-	SessionGapAskSec *int `toml:"sessionGapAskSec,omitempty"`
-	// SessionGapAutoReset starts a fresh fx session automatically (without
-	// the ask_user prompt) when a shared-session turn follows a gap longer
-	// than sessionGapAskSec; false (default) asks the user first.
-	SessionGapAutoReset   bool   `toml:"sessionGapAutoReset,omitempty"`
-	SessionIdleTimeoutSec *int   `toml:"sessionIdleTimeoutSec,omitempty"`
-	FXBin                 string `toml:"fxBin"`
-	Debug                 bool   `toml:"debug,omitempty"`
-
-	// Resolved from Apps + selector/env; never read from TOML directly.
-	AppName         string                 `toml:"-"`
-	AppID           string                 `toml:"-"`
-	AppSecret       string                 `toml:"-"`
-	Domain          string                 `toml:"-"`
-	PermissionMode  string                 `toml:"-"`
-	GroupPolicy     string                 `toml:"-"`
-	AppSystemPrompt string                 `toml:"-"`
-	GroupOverrides  map[string]GroupConfig `toml:"-"`
-	// Warnings holds migration notes, such as removed top-level keys found in
-	// the config file; main prints them after Load.
-	Warnings []string `toml:"-"`
+	IgnoreMessagePatterns []string               `toml:"-"`
+	Admins                []string               `toml:"-"`
+	AppName               string                 `toml:"-"`
+	AppID                 string                 `toml:"-"`
+	AppSecret             string                 `toml:"-"`
+	Domain                string                 `toml:"-"`
+	PermissionMode        string                 `toml:"-"`
+	GroupPolicy           string                 `toml:"-"`
+	AppSystemPrompt       string                 `toml:"-"`
+	GroupOverrides        map[string]GroupConfig `toml:"-"`
 	// BaseURLOverride comes from FX_LARK_BASE_URL (testing / private deployments).
 	BaseURLOverride string `toml:"-"`
 }
@@ -321,7 +328,7 @@ func (c *Config) DeniedDomainsForChat(chatID string) []string {
 
 // AdminsForChat returns the effective admin open_id list for chatID: a group
 // list overrides the app-level list (c.Admins, resolved from
-// [apps.<名称>].admins or FX_LARK_ADMINS). The top-level TOML admins key was
+// [apps.<名称>].admins). The top-level TOML admins key was
 // removed; an explicit empty group list disables admin bypass in that chat.
 func (c *Config) AdminsForChat(chatID string) []string {
 	if group := c.GroupConfigForChat(chatID); group.Admins != nil {
@@ -400,6 +407,64 @@ reactEmoji = "Get"
 # 交互问题卡片（ask_user，如单选/多选/补充信息）的等待超时秒数；默认 600。
 questionTimeoutSec = 600
 
+# fx acp 会话空闲回收秒数:
+# 会话超过该秒数无活动时自动关闭其 fx acp 进程（内存释放）；
+# 下一条消息自动创建新会话（不保留旧上下文）。
+# 默认 172800（2 天）；0 或负数 = 关闭自动回收。
+sessionIdleTimeoutSec = 172800
+
+# fx 可执行文件路径；默认 "fx"。
+fxBin = "fx"
+
+# 是否打印 ACP / fx stderr 调试日志；默认 false。
+debug = false
+
+# ---------------------------------------------------------------------------
+# 应用配置: [apps.<名称>]，默认选择 default；可用 --lark-appid <名称或appId> 选择
+# ---------------------------------------------------------------------------
+
+[apps.default]
+# 飞书开放平台应用的 App ID / App Secret。
+appId = ""
+appSecret = ""
+
+# 该应用的工作区。
+# 相对路径按启动 serve 的目录解析，支持 ~。留空则使用启动 serve 的当前目录。
+# workspace = "~/proj-default"
+
+# 该应用独立的会话绑定文件（FX_LARK_STATE_PATH 优先）。默认 ~/.fx-lark/state.json，
+# 多 app 配置中非 default 应用自动用 state-<应用名>.json，一般无需手写。
+# statePath = "~/.fx-lark/state-default.json"
+
+# 飞书开放平台域名:
+# 可取: "feishu"（国内）/ "lark"（国际）。
+domain = "feishu"
+
+# 权限模式（传给 fx acp）:
+# 可取:
+#   "auto"        自动：常规操作自动执行，其余走 fx 安全审查
+#   "ask"         询问：逐项请求确认
+#   "full-access" 完全权限：关闭 fx 权限检查（危险，不绕过本文件的 hook 策略）
+permissionMode = "auto"
+
+# 群聊消息策略:
+# 可取:
+#   "mention" 群聊必须 @机器人
+#   "open"    处理群内所有消息（需飞书后台“获取群组中所有消息”权限）
+groupPolicy = "mention"
+
+# 管理员 open_id 列表（ou_ 开头）:
+# 管理者发送的消息绕过 skills / 工具 / 路径 / 域名 / shell 命令限制（群聊和单聊均生效）。
+# sender_open_id 来自飞书服务端事件，不可由发送者伪造。
+# 可在 [apps.<名称>.groups.<chat_id>] 中覆盖；群级显式 [] 表示该群关闭管理员绕过。
+admins = []
+
+# 消息忽略模式列表（通配符: * 匹配任意字符，? 匹配单个字符；不区分大小写，匹配整条消息文本）:
+# 命中任一模式的消息被静默忽略: 不回复、不加表情回执、不进入会话、不消耗模型。
+# 对本应用所有群聊/单聊生效，管理员消息同样被忽略；可在 groups.<chat_id> 覆盖。
+# 例: ["签到*", "已读 *", "ok"]
+ignoreMessagePatterns = []
+
 # MCP 过滤:
 # 可取: all / none / a,b / all,-a
 # 内置 "feishu" 是桥接的 ask_user 交互卡片 MCP；mcp = "none" 会一并禁用。
@@ -467,12 +532,6 @@ allowedDomains = []
 # 例: ["localhost", "127.0.0.1", "*.internal"]
 deniedDomains = []
 
-# fx acp 会话空闲回收秒数:
-# 会话超过该秒数无活动时自动关闭其 fx acp 进程（内存释放）；
-# 下一条消息自动创建新会话（不保留旧上下文）。
-# 默认 172800（2 天）；0 或负数 = 关闭自动回收；也可用环境变量 FX_LARK_SESSION_IDLE_TIMEOUT_SEC。
-sessionIdleTimeoutSec = 172800
-
 # 会话模式默认值（单聊和群聊均适用；可用 groups.<chat_id>.sessionMode 覆盖，/mode 命令持久化优先）:
 #   "topic"   @ 创建新话题会话，非 @ 消息进共享会话
 #   "shared"  整个会话共享一个 fx 会话，/new 重置，不创建话题
@@ -487,58 +546,6 @@ sessionGapAskSec = 600
 #   false = 用 ask_user 卡片询问（默认）
 #   true  = 自动重置 fx 会话，不询问
 sessionGapAutoReset = false
-
-# fx 可执行文件路径；默认 "fx"。
-fxBin = "fx"
-
-# 是否打印 ACP / fx stderr 调试日志；默认 false。
-debug = false
-
-# ---------------------------------------------------------------------------
-# 应用配置: [apps.<名称>]，默认选择 default；可用 --lark-appid <名称或appId> 选择
-# ---------------------------------------------------------------------------
-
-[apps.default]
-# 飞书开放平台应用的 App ID / App Secret；也可用环境变量 FX_LARK_APP_ID / FX_LARK_APP_SECRET 覆盖。
-appId = ""
-appSecret = ""
-
-# 该应用的工作区；FX_LARK_WORKSPACE 优先。
-# 相对路径按启动 serve 的目录解析，支持 ~。留空则使用启动 serve 的当前目录。
-# workspace = "~/proj-default"
-
-# 该应用独立的会话绑定文件（FX_LARK_STATE_PATH 优先）。默认 ~/.fx-lark/state.json，
-# 多 app 配置中非 default 应用自动用 state-<应用名>.json，一般无需手写。
-# statePath = "~/.fx-lark/state-default.json"
-
-# 飞书开放平台域名:
-# 可取: "feishu"（国内）/ "lark"（国际）。
-domain = "feishu"
-
-# 权限模式（传给 fx acp）:
-# 可取:
-#   "auto"        自动：常规操作自动执行，其余走 fx 安全审查
-#   "ask"         询问：逐项请求确认
-#   "full-access" 完全权限：关闭 fx 权限检查（危险，不绕过本文件的 hook 策略）
-permissionMode = "auto"
-
-# 群聊消息策略:
-# 可取:
-#   "mention" 群聊必须 @机器人
-#   "open"    处理群内所有消息（需飞书后台“获取群组中所有消息”权限）
-groupPolicy = "mention"
-
-# 管理员 open_id 列表（ou_ 开头）:
-# 管理者发送的消息绕过 skills / 工具 / 路径 / 域名 / shell 命令限制（群聊和单聊均生效）。
-# sender_open_id 来自飞书服务端事件，不可由发送者伪造。
-# 可在 [apps.<名称>.groups.<chat_id>] 中覆盖；群级显式 [] 表示该群关闭管理员绕过。
-admins = []
-
-# 消息忽略模式列表（通配符: * 匹配任意字符，? 匹配单个字符；不区分大小写，匹配整条消息文本）:
-# 命中任一模式的消息被静默忽略: 不回复、不加表情回执、不进入会话、不消耗模型。
-# 对本应用所有群聊/单聊生效，管理员消息同样被忽略；可在 groups.<chat_id> 覆盖。
-# 例: ["签到*", "已读 *", "ok"]
-ignoreMessagePatterns = []
 
 # 传给 fx 的客户端系统提示词（完整内容，不是追加）；可自由修改或清空。
 # 各群的 groups.<chat_id>.system_prompt 会以追加语义拼接在本提示之后。
@@ -560,30 +567,30 @@ __SYSTEM_PROMPT__
 #
 # 字段语义（重要）:
 #   system_prompt  追加语义 —— 拼接在 app 级 system_prompt 之后（app 在前、群在后，用空行分隔），不是覆盖
-#   其余全部字段    覆盖语义 —— 不写 = 继承 app 级 / 全局；写 [] = 清空对应的全局 / app 规则
+#   其余全部字段    覆盖语义 —— 不写 = 继承 app 级；写 [] = 清空对应的 app 规则
 #
 # [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
 # system_prompt = """
 # 该群/单聊的追加系统提示（追加语义：与 app 级提示拼接，不是覆盖）
 # """
-# mcp = "all"                    # 覆盖语义：覆盖全局 mcp，不写继承；可取: all / none / a,b / all,-a
-# skills = "all"                 # 覆盖语义：覆盖全局 skills，不写继承；可取: all / none / a,b / all,-a
+# mcp = "all"                    # 覆盖语义：覆盖 app 级 mcp，不写继承；可取: all / none / a,b / all,-a
+# skills = "all"                 # 覆盖语义：覆盖 app 级 skills，不写继承；可取: all / none / a,b / all,-a
 # permissionMode = "auto"        # 覆盖语义：覆盖 app 级 permissionMode，不写继承；可取: auto / ask / full-access
 # groupPolicy = "mention"        # 覆盖语义：覆盖 app 级 groupPolicy，不写继承；可取: mention / open
-# allowedCommands = ["git *"]    # 覆盖语义：覆盖全局 allowedCommands，不写继承；[] 清空全局允许列表
-# deniedCommands = []            # 覆盖语义：覆盖全局 deniedCommands，不写继承；[] 清空全局拒绝列表
-# allowedTools = ["skill", "toolbox", "read_file"] # 覆盖语义：覆盖全局 allowedTools，不写继承；[] 清空
-# deniedTools = ["shell", "write_file", "edit_file"] # 覆盖语义：覆盖全局 deniedTools，不写继承；[] 清空
-# allowedPaths = ["~/project"]   # 覆盖语义：覆盖全局 allowedPaths，不写继承；[] 清空
-# deniedPaths = ["~/.fx"]        # 覆盖语义：覆盖全局 deniedPaths，不写继承；[] 清空
-# writePaths = ["~/project/src"] # 覆盖语义：覆盖全局 writePaths，不写继承；[] 清空
-# allowedDomains = ["example.com"] # 覆盖语义：覆盖全局 allowedDomains，不写继承；[] 清空
-# deniedDomains = ["localhost"]  # 覆盖语义：覆盖全局 deniedDomains，不写继承；[] 清空
+# allowedCommands = ["git *"]    # 覆盖语义：覆盖 app 级 allowedCommands，不写继承；[] 清空全局允许列表
+# deniedCommands = []            # 覆盖语义：覆盖 app 级 deniedCommands，不写继承；[] 清空全局拒绝列表
+# allowedTools = ["skill", "toolbox", "read_file"] # 覆盖语义：覆盖 app 级 allowedTools，不写继承；[] 清空
+# deniedTools = ["shell", "write_file", "edit_file"] # 覆盖语义：覆盖 app 级 deniedTools，不写继承；[] 清空
+# allowedPaths = ["~/project"]   # 覆盖语义：覆盖 app 级 allowedPaths，不写继承；[] 清空
+# deniedPaths = ["~/.fx"]        # 覆盖语义：覆盖 app 级 deniedPaths，不写继承；[] 清空
+# writePaths = ["~/project/src"] # 覆盖语义：覆盖 app 级 writePaths，不写继承；[] 清空
+# allowedDomains = ["example.com"] # 覆盖语义：覆盖 app 级 allowedDomains，不写继承；[] 清空
+# deniedDomains = ["localhost"]  # 覆盖语义：覆盖 app 级 deniedDomains，不写继承；[] 清空
 # admins = ["ou_xxxxxxxx"]       # 覆盖语义：覆盖 app 级 admins，不写继承；[] 关闭该群的管理员绕过
 # ignoreMessagePatterns = ["签到*", "ok"] # 覆盖语义：覆盖 app 级忽略模式，不写继承；[] 关闭该群的消息忽略
-# sessionMode = "shared"         # 覆盖语义：覆盖全局 sessionMode，不写继承；可取: topic / shared
-# sessionGapAskSec = 300         # 覆盖语义：覆盖全局 sessionGapAskSec，不写继承；0 关闭询问
-# sessionGapAutoReset = true     # 覆盖语义：覆盖全局 sessionGapAutoReset，不写继承；true 自动开启新会话，false 询问
+# sessionMode = "shared"         # 覆盖语义：覆盖 app 级 sessionMode，不写继承；可取: topic / shared
+# sessionGapAskSec = 300         # 覆盖语义：覆盖 app 级 sessionGapAskSec，不写继承；0 关闭询问
+# sessionGapAutoReset = true     # 覆盖语义：覆盖 app 级 sessionGapAutoReset，不写继承；true 自动开启新会话，false 询问
 #
 # 严格隔离示例:
 # [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
@@ -665,7 +672,10 @@ func Load(path, selector string) (*Config, error) {
 	if err := toml.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	cfg.Warnings = removedTopLevelKeys(raw)
+	// Connection-target override for tests and private deployments.
+	if v := strings.TrimSpace(os.Getenv("FX_LARK_BASE_URL")); v != "" {
+		cfg.BaseURLOverride = v
+	}
 	if len(cfg.Apps) == 0 {
 		return nil, fmt.Errorf("%s: no apps configured; add [apps.default] with appId/appSecret", path)
 	}
@@ -692,11 +702,58 @@ func Load(path, selector string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app %s: %w", appName, err)
 	}
-	cfg.Apps[appName] = app
-	// Per-app workspace: FX_LARK_WORKSPACE keeps priority (applied later).
-	if strings.TrimSpace(app.Workspace) != "" {
-		cfg.Workspace = strings.TrimSpace(app.Workspace)
+	// App-level capability policy lists: normalize and mirror them into the
+	// resolved config so *ForChat can apply group overrides on top.
+	var errPattern error
+	if app.AllowedCommands, errPattern = normalizeCommandPatterns("allowedCommands", app.AllowedCommands); errPattern != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, errPattern)
 	}
+	if app.DeniedCommands, errPattern = normalizeCommandPatterns("deniedCommands", app.DeniedCommands); errPattern != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, errPattern)
+	}
+	if app.AllowedTools, errPattern = normalizeList("allowedTools", app.AllowedTools); errPattern != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, errPattern)
+	}
+	if app.DeniedTools, errPattern = normalizeList("deniedTools", app.DeniedTools); errPattern != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, errPattern)
+	}
+	if app.AllowedPaths, errPattern = normalizeList("allowedPaths", app.AllowedPaths); errPattern != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, errPattern)
+	}
+	if app.DeniedPaths, errPattern = normalizeList("deniedPaths", app.DeniedPaths); errPattern != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, errPattern)
+	}
+	if app.WritePaths, errPattern = normalizeList("writePaths", app.WritePaths); errPattern != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, errPattern)
+	}
+	if app.AllowedDomains, errPattern = normalizeList("allowedDomains", app.AllowedDomains); errPattern != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, errPattern)
+	}
+	if app.DeniedDomains, errPattern = normalizeList("deniedDomains", app.DeniedDomains); errPattern != nil {
+		return nil, fmt.Errorf("app %s: %w", appName, errPattern)
+	}
+	if mode := strings.TrimSpace(app.SessionMode); mode != "" && mode != "topic" && mode != "shared" {
+		return nil, fmt.Errorf("app %s: invalid sessionMode %q (want topic or shared)", appName, mode)
+	}
+	if app.SessionGapAskSec != nil && *app.SessionGapAskSec < 0 {
+		return nil, fmt.Errorf("app %s: sessionGapAskSec 不能为负数", appName)
+	}
+	cfg.Apps[appName] = app
+	cfg.Workspace = strings.TrimSpace(app.Workspace)
+	cfg.MCP = app.MCP
+	cfg.Skills = app.Skills
+	cfg.AllowedCommands = app.AllowedCommands
+	cfg.DeniedCommands = app.DeniedCommands
+	cfg.AllowedTools = app.AllowedTools
+	cfg.DeniedTools = app.DeniedTools
+	cfg.AllowedPaths = app.AllowedPaths
+	cfg.DeniedPaths = app.DeniedPaths
+	cfg.WritePaths = app.WritePaths
+	cfg.AllowedDomains = app.AllowedDomains
+	cfg.DeniedDomains = app.DeniedDomains
+	cfg.SessionMode = strings.TrimSpace(app.SessionMode)
+	cfg.SessionGapAskSec = app.SessionGapAskSec
+	cfg.SessionGapAutoReset = app.SessionGapAutoReset
 	cfg.GroupOverrides = make(map[string]GroupConfig, len(app.Groups))
 	for chatID, group := range app.Groups {
 		normalized, err := normalizeGroupPolicy(group)
@@ -724,40 +781,10 @@ func Load(path, selector string) (*Config, error) {
 		}
 	}
 
-	applyEnv(cfg)
-	// The resolved app-level admins (FX_LARK_ADMINS may have replaced the
-	// app's list above); AdminsForChat reads this as the app-level default.
+	// The resolved app-level admins; AdminsForChat reads this as the
+	// app-level default.
 	cfg.Admins = cfg.Apps[appName].Admins
 	cfg.IgnoreMessagePatterns = cfg.Apps[appName].IgnoreMessagePatterns
-
-	var errPattern error
-	if cfg.AllowedCommands, errPattern = normalizeCommandPatterns("allowedCommands", cfg.AllowedCommands); errPattern != nil {
-		return nil, errPattern
-	}
-	if cfg.DeniedCommands, errPattern = normalizeCommandPatterns("deniedCommands", cfg.DeniedCommands); errPattern != nil {
-		return nil, errPattern
-	}
-	if cfg.AllowedTools, errPattern = normalizeList("allowedTools", cfg.AllowedTools); errPattern != nil {
-		return nil, errPattern
-	}
-	if cfg.DeniedTools, errPattern = normalizeList("deniedTools", cfg.DeniedTools); errPattern != nil {
-		return nil, errPattern
-	}
-	if cfg.AllowedPaths, errPattern = normalizeList("allowedPaths", cfg.AllowedPaths); errPattern != nil {
-		return nil, errPattern
-	}
-	if cfg.DeniedPaths, errPattern = normalizeList("deniedPaths", cfg.DeniedPaths); errPattern != nil {
-		return nil, errPattern
-	}
-	if cfg.WritePaths, errPattern = normalizeList("writePaths", cfg.WritePaths); errPattern != nil {
-		return nil, errPattern
-	}
-	if cfg.AllowedDomains, errPattern = normalizeList("allowedDomains", cfg.AllowedDomains); errPattern != nil {
-		return nil, errPattern
-	}
-	if cfg.DeniedDomains, errPattern = normalizeList("deniedDomains", cfg.DeniedDomains); errPattern != nil {
-		return nil, errPattern
-	}
 
 	if cfg.ReactEmoji == "" {
 		cfg.ReactEmoji = "Get"
@@ -809,36 +836,74 @@ func Load(path, selector string) (*Config, error) {
 		cfg.FXBin = "fx"
 	}
 	if cfg.AppID == "" || cfg.AppSecret == "" {
-		return nil, fmt.Errorf("app %q: appId/appSecret not configured in %s (or FX_LARK_APP_ID/FX_LARK_APP_SECRET)", cfg.AppName, path)
+		return nil, fmt.Errorf("app %q: appId/appSecret not configured in %s (no env fallback)", cfg.AppName, path)
 	}
 	return cfg, nil
 }
 
-// removedTopLevelKeys reports top-level keys that were removed from the
-// config schema and are therefore ignored, so an old config does not silently
-// change behavior.
-func removedTopLevelKeys(raw []byte) []string {
-	probe := &Config{}
-	md, err := toml.Decode(string(raw), probe)
+// removedTopLevelKeyHints maps top-level keys removed from the schema to the
+// app-level location they moved to, for valid-command hints.
+var removedTopLevelKeyHints = map[string]string{
+	"workspace":           "[apps.<名称>].workspace",
+	"statePath":           "[apps.<名称>].statePath",
+	"admins":              "[apps.<名称>].admins",
+	"mcp":                 "[apps.<名称>].mcp",
+	"skills":              "[apps.<名称>].skills",
+	"allowedCommands":     "[apps.<名称>].allowedCommands",
+	"deniedCommands":      "[apps.<名称>].deniedCommands",
+	"allowedTools":        "[apps.<名称>].allowedTools",
+	"deniedTools":         "[apps.<名称>].deniedTools",
+	"allowedPaths":        "[apps.<名称>].allowedPaths",
+	"deniedPaths":         "[apps.<名称>].deniedPaths",
+	"writePaths":          "[apps.<名称>].writePaths",
+	"allowedDomains":      "[apps.<名称>].allowedDomains",
+	"deniedDomains":       "[apps.<名称>].deniedDomains",
+	"sessionMode":         "[apps.<名称>].sessionMode",
+	"sessionGapAskSec":    "[apps.<名称>].sessionGapAskSec",
+	"sessionGapAutoReset": "[apps.<名称>].sessionGapAutoReset",
+}
+
+// ValidFile reports the fields in the config file that would not take effect
+// (unknown or misplaced keys), one human-readable line each. Load silently
+// ignores unknown keys, so this is the only way to spot typos and misplaced
+// settings before they do nothing.
+func ValidFile(path string) ([]string, error) {
+	if path == "" {
+		path = os.Getenv("FX_LARK_CONFIG")
+	}
+	if path == "" {
+		path = DefaultConfigPath()
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	removed := map[string]string{
-		"workspace": "[apps.<名称>].workspace",
-		"statePath": "[apps.<名称>].statePath",
-		"admins":    "[apps.<名称>].admins",
+	probe := &Config{}
+	md, err := toml.NewDecoder(bytes.NewReader(raw)).Decode(probe)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	var out []string
+	issues := make([]string, 0, len(md.Undecoded()))
 	for _, key := range md.Undecoded() {
-		if len(key) != 1 {
-			continue
+		parts := key
+		var line string
+		switch {
+		case len(parts) == 1:
+			line = fmt.Sprintf("顶层 %q 不生效", parts[0])
+			if hint, ok := removedTopLevelKeyHints[parts[0]]; ok {
+				line += "（已移除，请写到 " + hint + "）"
+			}
+		case len(parts) >= 3 && parts[0] == "apps" && parts[2] != "groups":
+			line = fmt.Sprintf("apps.%s %q 不生效", parts[1], parts[2])
+		case len(parts) >= 5 && parts[0] == "apps" && parts[2] == "groups":
+			line = fmt.Sprintf("apps.%s.groups.%s %q 不生效", parts[1], parts[3], parts[4])
+		default:
+			line = fmt.Sprintf("%s 不生效", strings.Join(parts, "."))
 		}
-		if where, ok := removed[key[0]]; ok {
-			out = append(out, fmt.Sprintf("顶层 %q 已移除，已忽略；请改写为 %s", key[0], where))
-		}
+		issues = append(issues, line)
 	}
-	sort.Strings(out)
-	return out
+	sort.Strings(issues)
+	return issues, nil
 }
 
 // StatePathFor resolves the state file path of one configured app. It is the
@@ -1015,62 +1080,6 @@ func normalizeGroupPolicy(group GroupConfig) (GroupConfig, error) {
 		SessionGapAskSec:      group.SessionGapAskSec,
 		SessionGapAutoReset:   group.SessionGapAutoReset,
 	}, nil
-}
-
-func applyEnv(cfg *Config) {
-	if v := os.Getenv("FX_LARK_APP_ID"); v != "" {
-		cfg.AppID = v
-	}
-	if v := os.Getenv("FX_LARK_APP_SECRET"); v != "" {
-		cfg.AppSecret = v
-	}
-	if v := os.Getenv("FX_LARK_DOMAIN"); v != "" {
-		cfg.Domain = v
-	}
-	if v := os.Getenv("FX_LARK_WORKSPACE"); v != "" {
-		cfg.Workspace = v
-	}
-	if v := os.Getenv("FX_LARK_PERMISSION_MODE"); v != "" {
-		cfg.PermissionMode = v
-	}
-	if v := os.Getenv("FX_LARK_GROUP_POLICY"); v != "" {
-		cfg.GroupPolicy = v
-	}
-	if v := os.Getenv("FX_LARK_FX_BIN"); v != "" {
-		cfg.FXBin = v
-	}
-	if v := os.Getenv("FX_LARK_REACT_EMOJI"); v != "" {
-		cfg.ReactEmoji = v
-	}
-	if v := os.Getenv("FX_LARK_QUESTION_TIMEOUT_SEC"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			cfg.QuestionTimeoutSec = n
-		}
-	}
-	if v := os.Getenv("FX_LARK_SESSION_IDLE_TIMEOUT_SEC"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			cfg.SessionIdleTimeoutSec = &n
-		}
-	}
-	if v := os.Getenv("FX_LARK_ADMINS"); v != "" {
-		var admins []string
-		for _, item := range strings.Split(v, ",") {
-			if item = strings.TrimSpace(item); item != "" {
-				admins = append(admins, item)
-			}
-		}
-		if admins != nil {
-			app := cfg.Apps[cfg.AppName]
-			app.Admins = admins
-			cfg.Apps[cfg.AppName] = app
-		}
-	}
-	if v := os.Getenv("FX_LARK_DEBUG"); v == "1" || strings.EqualFold(v, "true") {
-		cfg.Debug = true
-	}
-	if v := strings.TrimSpace(os.Getenv("FX_LARK_BASE_URL")); v != "" {
-		cfg.BaseURLOverride = v
-	}
 }
 
 func safeAppName(name string) string {

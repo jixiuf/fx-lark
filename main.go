@@ -44,6 +44,7 @@ Commands:
   list-mcp       列出 MCP servers 及当前启用状态
   list-skills    列出 skills 及当前启用状态
   hooks          安装/卸载 fx skill guard hook
+  valid          校验配置：报告不生效的字段（避免误配）
   version        打印版本
   help [command] 显示帮助
 
@@ -100,6 +101,24 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
 
 配置与环境变量:
   ~/.fx-lark/config.toml（TOML；多行 system_prompt 用 """..."""）例如:
+    streaming = true                             # 流式卡片回复
+    reactEmoji = "Get"                           # 收到消息后的表情回执
+    questionTimeoutSec = 600                     # ask_user 卡片超时秒数
+    sessionIdleTimeoutSec = 172800   # 可选；fx acp 空闲回收秒数，默认 2 天，0 关闭
+    fxBin = "fx"                                 # fx 可执行文件路径
+    debug = false                                # ACP / fx stderr 调试日志
+
+    [apps.default]
+    appId = "cli_xxx"
+    appSecret = "..."
+    domain = "feishu"                 # feishu | lark
+    admins = ["ou_your_open_id"]      # 可选；管理员消息绕过限制
+    workspace = "~/proj-default"      # 可选；该应用的工作区
+    statePath = "~/.fx-lark/state-default.json" # 可选；该应用独立的会话绑定文件
+    permissionMode = "auto"           # auto | ask | full-access
+    groupPolicy = "mention"           # mention | open
+    mcp = "all"                       # all | none | a,b | all,-a
+    skills = "all"                    # all | none | a,b | all,-a
     allowedCommands = ["git *", "go test *"]   # 可选；空数组表示不限制
     deniedCommands = ["rm -rf *", "git push *"] # 可选；命中即拒绝
     allowedTools = ["skill", "toolbox", "read_file", "grep_files"] # 可选；非空时仅允许这些工具
@@ -109,52 +128,41 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     writePaths = ["~/project/src"]              # 可选；写文件进一步限制
     allowedDomains = ["example.com", "*.example.com"] # 可选；web_fetch 域名白名单
     deniedDomains = ["localhost", "*.internal"]
-    sessionIdleTimeoutSec = 172800   # 可选；fx acp 空闲回收秒数，默认 2 天，0 关闭
-    sessionMode = "topic"            # 可选；topic | shared，@ 是否创建话题会话的默认值（groups.<chat_id> 可覆盖）
-    sessionGapAskSec = 600           # 可选；共享会话间隔询问秒数，默认 600，0 关闭
-    sessionGapAutoReset = false      # 可选；超过间隔时 true=自动开启新会话，false=ask_user 询问
-
-    [apps.default]
-    appId = "cli_xxx"
-    appSecret = "..."
-    domain = "feishu"                 # feishu | lark
-    admins = ["ou_your_open_id"]      # 可选；管理员消息绕过限制
-    workspace = "~/proj-default"      # 可选；该应用的工作区（FX_LARK_WORKSPACE 优先）
-    statePath = "~/.fx-lark/state-default.json" # 可选；该应用独立的会话绑定文件
-    permissionMode = "auto"           # auto | ask | full-access
-    groupPolicy = "mention"           # mention | open
     ignoreMessagePatterns = ["签到*"]   # 可选；命中任一模式的消息被静默忽略
+    sessionMode = "topic"             # topic | shared；@ 是否创建话题会话
+    sessionGapAskSec = 600            # 共享会话间隔询问秒数；0 关闭
+    sessionGapAutoReset = false       # 超过间隔时 true=自动开新会话，false=ask_user 询问
     system_prompt = """桥接注入的完整系统提示（默认模板已写入飞书提示，可自由修改或清空）"""
 
     [apps.default.groups.oc_xxx]      # 按 chat_id 覆盖/追加，群聊和单聊都有 oc_ 开头 chat_id
     system_prompt = """该群的追加系统提示"""   # 追加到 app 级提示后
-    mcp = "all"                       # all | none | a,b | all,-a；留空继承全局
-    skills = "all"                    # all | none | a,b | all,-a；留空继承全局
+    mcp = "all"                       # all | none | a,b | all,-a；留空继承 app
+    skills = "all"                    # all | none | a,b | all,-a；留空继承 app
     permissionMode = "auto"           # auto | ask | full-access；留空继承 app
     groupPolicy = "mention"           # mention | open；留空继承 app
-    allowedCommands = ["go test *"]   # 覆盖全局 allowedCommands；[] 清空全局允许列表
-    deniedCommands = ["curl *"]       # 覆盖全局 deniedCommands；[] 清空全局拒绝列表
-    allowedTools = ["skill", "toolbox", "read_file"] # 覆盖全局 allowedTools；[] 清空
+    allowedCommands = ["go test *"]   # 覆盖 app 级 allowedCommands；[] 清空 app 允许列表
+    deniedCommands = ["curl *"]       # 覆盖 app 级 deniedCommands；[] 清空 app 拒绝列表
+    allowedTools = ["skill", "toolbox", "read_file"] # 覆盖 app 级 allowedTools；[] 清空
     deniedTools = ["shell", "write_file", "edit_file"]
-    allowedPaths = ["~/project"]      # 覆盖全局 allowedPaths；[] 清空
+    allowedPaths = ["~/project"]      # 覆盖 app 级 allowedPaths；[] 清空
     deniedPaths = ["~/.fx", "~/.fx-lark"]
     writePaths = ["~/project/src"]
     allowedDomains = ["docs.example.com"]
     deniedDomains = ["bad.example.com"]
     admins = ["ou_your_open_id"]      # 覆盖 app 级 admins；[] 关闭该群绕过
-    sessionMode = "shared"            # 覆盖全局 sessionMode；topic | shared，留空继承
-    sessionGapAskSec = 300            # 覆盖全局 sessionGapAskSec；0 关闭询问
-    sessionGapAutoReset = true        # 覆盖全局；true 超间隔自动开新会话，false 询问
     ignoreMessagePatterns = ["签到*", "ok"] # 覆盖 app 级忽略模式；[] 关闭该群忽略
+    sessionMode = "shared"            # topic | shared；留空继承 app
+    sessionGapAskSec = 300            # 覆盖 app 级 sessionGapAskSec；0 关闭询问
+    sessionGapAutoReset = true        # 覆盖 app 级；true 超间隔自动开新会话，false 询问
   permissionMode / groupPolicy / domain / workspace / statePath / system_prompt / groups 跟随各自 app 配置。
   groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略 / admins / ignoreMessagePatterns / sessionMode / sessionGapAskSec / sessionGapAutoReset，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
-  groups 中留空的字段继承 app / 全局配置；其他未写字段同样继承。
+  groups 中留空的字段继承 app 级配置；其他未写字段同样继承。
   mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a；只能通过 config.toml 配置。
   桥接不再自动附加隐藏的飞书默认提示；system_prompt 为空则不向 fx 追加 client 提示。
   fx 自身内置的系统提示无法通过 config 移除（ACP 仅支持 append）。
   --lark-appid 选择 apps 中的 key（默认 default），也可直接填 appId。
-  FX_LARK_APP_ID / FX_LARK_APP_SECRET 可覆盖所选 app 的凭证。flag 优先级最高。
+  FX_LARK_CONFIG / FX_LARK_STATE_PATH / FX_LARK_BASE_URL 仍可用（路径与连接目标）。
 `
 
 const initUsage = `用法:
@@ -167,6 +175,18 @@ serve / list-mcp / list-skills 在配置文件不存在时也会自动生成默�
 Flags:
   --config <path>   目标配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
   --force           覆盖已存在的配置文件
+  -h, --help        显示帮助
+`
+
+const validUsage = `用法:
+  fx-lark valid [flags]
+
+校验配置文件：报告不会生效的字段（未知/放错位置的键），避免误配；
+并对每个已配置的应用执行加载校验（凭证、domain、permissionMode、
+groupPolicy、sessionMode 等）。未发现问题时退出码 0。
+
+Flags:
+  --config <path>   目标配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
   -h, --help        显示帮助
 `
 
@@ -348,6 +368,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout, "fx-lark "+version)
 		return 0
+	case "valid":
+		return runValid(rest, stdout, stderr)
 	case "help", "-h", "--help":
 		return runHelp(rest, stdout, stderr)
 	}
@@ -369,6 +391,42 @@ func parseSimpleHelp(name string, args []string, stdout, stderr io.Writer, usage
 		return 2
 	}
 	return -1
+}
+
+func runValid(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("valid", flag.ContinueOnError)
+	configPath := fs.String("config", "", "配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	issues, err := config.ValidFile(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "读取配置失败: %v\n", err)
+		return 1
+	}
+	// 加载校验: 每个已配置应用都要能通过（凭证、domain、permissionMode、
+	// groupPolicy、sessionMode 等），不只检查所选应用。
+	var loadErrs []string
+	names, nameErr := config.AppNames(*configPath)
+	if nameErr == nil {
+		for _, name := range names {
+			if _, err := config.Load(*configPath, name); err != nil {
+				loadErrs = append(loadErrs, fmt.Sprintf("apps.%s 加载失败: %v", name, err))
+			}
+		}
+	}
+	if len(issues) == 0 && len(loadErrs) == 0 {
+		fmt.Fprintln(stdout, "配置校验通过：未发现不生效的字段。")
+		return 0
+	}
+	fmt.Fprintf(stdout, "发现 %d 个配置问题：\n", len(issues)+len(loadErrs))
+	for _, e := range loadErrs {
+		fmt.Fprintln(stdout, "- "+e)
+	}
+	for _, line := range issues {
+		fmt.Fprintln(stdout, "- 不生效: "+line)
+	}
+	return 1
 }
 
 func runHelp(args []string, stdout, stderr io.Writer) int {
@@ -393,6 +451,8 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, listSkillsUsage)
 	case "hooks":
 		fmt.Fprint(stdout, hooksUsage)
+	case "valid":
+		fmt.Fprint(stdout, validUsage)
 	case "version":
 		fmt.Fprint(stdout, "用法:\n  fx-lark version\n")
 	case "help":
@@ -425,20 +485,7 @@ func (o *commonFlags) parse(fs *flag.FlagSet, args []string) error {
 }
 
 func (o *commonFlags) loadConfig() (*config.Config, error) {
-	cfg, err := config.Load(o.config, o.larkAppID)
-	if err != nil {
-		return nil, err
-	}
-	printConfigWarnings(cfg, os.Stderr)
-	return cfg, nil
-}
-
-// printConfigWarnings surfaces migration notes from Load, such as removed
-// top-level keys that are now ignored.
-func printConfigWarnings(cfg *config.Config, stderr io.Writer) {
-	for _, warning := range cfg.Warnings {
-		fmt.Fprintf(stderr, "警告: %s\n", warning)
-	}
+	return config.Load(o.config, o.larkAppID)
 }
 
 func newFlagSet(name, usage string, stderr io.Writer) *flag.FlagSet {
@@ -524,7 +571,6 @@ func resolveServeTargets(configPath, larkAppID string, stderr io.Writer) ([]serv
 			fmt.Fprintf(stderr, "跳过应用 %s: %v\n", name, err)
 			continue
 		}
-		printConfigWarnings(appCfg, stderr)
 		targets = append(targets, serveTarget{name: appCfg.AppName, cfg: appCfg})
 	}
 	if len(targets) == 0 {

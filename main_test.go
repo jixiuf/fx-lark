@@ -71,6 +71,65 @@ func TestInitCommand(t *testing.T) {
 	}
 }
 
+func TestValidCommand(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	cfgContent := `
+mcp = "all"
+unknownTop = 1
+
+[apps.default]
+appId = "cli_valid"
+appSecret = "sec_valid"
+unknownApp = "x"
+
+[apps.default.groups.oc_x]
+unknownGroup = true
+`
+	if err := os.WriteFile(path, []byte(cfgContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FX_LARK_CONFIG", "")
+	t.Setenv("FX_LARK_BASE_URL", "")
+
+	var out, errOut bytes.Buffer
+	code := run([]string{"valid", "--config", path}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("code=%d stderr=%q", code, errOut.String())
+	}
+	for _, want := range []string{
+		`顶层 "mcp" 不生效（已移除，请写到 [apps.<名称>].mcp）`,
+		`apps.default "unknownApp" 不生效`,
+		`apps.default.groups.oc_x "unknownGroup" 不生效`,
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output missing %q: %q", want, out.String())
+		}
+	}
+
+	// A clean config passes.
+	clean := filepath.Join(dir, "clean.toml")
+	if err := os.WriteFile(clean, []byte(`
+[apps.default]
+appId = "cli_valid"
+appSecret = "sec_valid"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	code = run([]string{"valid", "--config", clean}, &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "配置校验通过") {
+		t.Fatalf("clean config code=%d output=%q stderr=%q", code, out.String(), errOut.String())
+	}
+
+	// A missing config file fails.
+	out.Reset()
+	code = run([]string{"valid", "--config", filepath.Join(dir, "missing.toml")}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("missing config code=%d", code)
+	}
+}
+
 func TestBotInfoCommand(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	content := `

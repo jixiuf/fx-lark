@@ -1,6 +1,6 @@
 ---
 name: fx-lark-config
-description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/config.toml。当用户要求修改 fx-lark 配置、新增/修改飞书应用或群聊策略、配置 mcp/skills 过滤、设置工具/路径/域名/shell 命令白名单或黑名单、忽略指定消息（ignoreMessagePatterns）、选择 workspace、配置 permissionMode/groupPolicy/system_prompt、生成默认配置、安装或信任 fx hook、检查某群可用能力、用 fx-lark chat 发消息时使用。覆盖关键词：fx-lark、fx-lark serve、fx-lark init、fx-lark chat、fx-lark bot-info、config.toml、apps.default、groups、chat_id、oc_、allowedCommands、deniedCommands、allowedTools、deniedTools、allowedPaths、deniedPaths、writePaths、allowedDomains、deniedDomains、ignoreMessagePatterns、mcp、skills、permissionMode、groupPolicy、workspace、hooks install、fx hook trust。
+description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/config.toml。当用户要求修改 fx-lark 配置、新增/修改飞书应用或群聊策略、配置 mcp/skills 过滤、设置工具/路径/域名/shell 命令白名单或黑名单、忽略指定消息（ignoreMessagePatterns）、选择 workspace、配置 permissionMode/groupPolicy/system_prompt、生成默认配置、安装或信任 fx hook、检查某群可用能力、校验配置中不生效的字段（fx-lark valid）、用 fx-lark chat 发消息时使用。覆盖关键词：fx-lark、fx-lark serve、fx-lark init、fx-lark valid、fx-lark chat、fx-lark bot-info、config.toml、apps.default、groups、chat_id、oc_、allowedCommands、deniedCommands、allowedTools、deniedTools、allowedPaths、deniedPaths、writePaths、allowedDomains、deniedDomains、ignoreMessagePatterns、mcp、skills、permissionMode、groupPolicy、workspace、hooks install、fx hook trust。
 ---
 
 # fx-lark-config — 配置 fx-lark
@@ -22,8 +22,7 @@ description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/co
 - 配置文件不存在时，`fx-lark serve`、`list-mcp`、`list-skills` 会自动生成带注释的默认模板。
 - 可用 `fx-lark init` 生成模板；文件已存在时不会覆盖，`--force` 覆盖。
 - 应用选择：默认 `[apps.default]`；`--lark-appid <名称或 appId>` 选择其他应用。
-- 凭证覆盖：`FX_LARK_APP_ID` / `FX_LARK_APP_SECRET` 优先于配置文件。
-- 其他环境变量：`FX_LARK_ADMINS`（逗号分隔，覆盖应用级管理员）、`FX_LARK_BASE_URL`（覆盖飞书 API 地址，私有化/测试）、`FX_LARK_SESSION_IDLE_TIMEOUT_SEC`（空闲会话回收秒数）、`FX_LARK_DEBUG=1`。
+- 其他环境变量：`FX_LARK_BASE_URL`（覆盖飞书 API 地址，私有化/测试）。其余配置项不支持环境变量覆盖。
 - 全局默认 + `[apps.<app>.groups.<chat_id>]` 覆盖；**群级数组中显式写 `[]` 表示清空全局规则，不是继承；不写该字段才是继承**。
 
 ## 标准操作流程
@@ -84,25 +83,11 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 | `streaming` | `true` | `true` / `false` | CardKit 流式卡片回复 |
 | `reactEmoji` | `"Get"` | 飞书表情名 / `"none"` / `"off"` | 收到消息后的表情回执 |
 | `questionTimeoutSec` | `600` | 正整数 | `ask_user` 交互卡片超时秒数 |
-| `mcp` | `"all"` | `all` / `none` / `a,b` / `all,-a` | MCP 过滤；内置 `feishu` 是 ask_user 卡片 MCP；`none` 一并禁用；工作区 `.mcp.json` 不受此过滤 |
-| `skills` | `"all"` | `all` / `none` / `a,b` / `all,-a` | skill 过滤，大小写不敏感；例如 `"faceapi"`、`"all,-code-search"` |
-| `allowedCommands` | `[]` | 字符串数组 | shell 允许列表；非空时每个命令段必须匹配任一模式；`*` 任意字符，`?` 单字符 |
-| `deniedCommands` | `[]` | 字符串数组 | shell 拒绝列表；命中即拒绝，优先于允许列表 |
-| `allowedTools` | `[]` | 字符串数组 | 工具允许列表；非空时只允许列出的工具；支持 `*` / `?` 和别名 |
-| `deniedTools` | `[]` | 字符串数组 | 工具拒绝列表；命中即拒绝，优先于 `allowedTools` |
-| `allowedPaths` | `[]` | 路径数组 | 非空时文件类工具目标必须在这些目录/文件内 |
-| `deniedPaths` | `[]` | 路径数组 | 拒绝访问的路径；优先于 `allowedPaths` |
-| `writePaths` | `[]` | 路径数组 | 非空时 `write_file`/`edit_file` 只能写这些路径（同时仍满足 `allowedPaths`） |
-| `allowedDomains` | `[]` | 域名数组 | `web_fetch` 域名白名单，支持 `*.example.com` |
-| `deniedDomains` | `[]` | 域名数组 | `web_fetch` 域名黑名单；优先于白名单 |
 | `fxBin` | `"fx"` | 可执行文件路径 | fx 可执行文件 |
 | `sessionIdleTimeoutSec` | `172800` | 正整数 | fx acp 空闲回收秒数；`0` 关闭 |
-| `sessionMode` | `"topic"` | `"topic"` / `"shared"` | 会话组织方式：`topic`=@ 创建新话题会话（非 @ 进共享会话）；`shared`=所有消息共享一个会话（`/new` 重置）；群聊和单聊均可配置，`/mode` 命令持久化优先 |
-| `sessionGapAskSec` | `600` | 整数秒 / `0` | 共享会话间隔询问秒数（单聊普通消息、群聊 `shared` 模式生效）：超过该间隔先用 ask_user 卡片询问是否开新会话；`0` 关闭 |
-| `sessionGapAutoReset` | `false` | `true` / `false` | 超过 `sessionGapAskSec` 时是否自动开启新会话：`false`=卡片询问（默认），`true`=自动重置并注明，不询问 |
 | `debug` | `false` | `true` / `false` | 打印 ACP/fx stderr 调试日志 |
 
-> 顶层 `workspace` / `statePath` / `admins` 已移除：分别写在 `[apps.<名称>]` 的 `workspace` / `statePath` / `admins`。旧配置里出现这些顶层键会被忽略并在启动时提示迁移。
+> 顶层 `workspace` / `statePath` / `admins` / `mcp` / `skills` / 命令 / 工具 / 路径 / 域名策略 / `sessionMode` 等已移除：全部写在 `[apps.<名称>]` 下。旧配置里出现这些顶层键会被忽略；用 `fx-lark valid` 可列出配置中不生效的字段。
 
 ### 工具名与别名
 
@@ -144,11 +129,25 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 | `appId` | `""` | 飞书 App ID | 开放平台应用凭证 |
 | `appSecret` | `""` | 飞书 App Secret | 敏感信息；展示时脱敏 |
 | `domain` | `"feishu"` | `"feishu"` / `"lark"` | 国内 / 国际 |
-| `workspace` | 启动 serve 的当前目录 | 目录路径 | 该应用的工作区；`FX_LARK_WORKSPACE` 优先；相对路径按启动目录解析，支持 `~`；`/workspace <目录>` 按会话切换，`/new` 回落该应用默认 |
+| `workspace` | 启动 serve 的当前目录 | 目录路径 | 该应用的工作区；相对路径按启动目录解析，支持 `~`；`/workspace <目录>` 按会话切换，`/new` 回落该应用默认 |
 | `statePath` | `~/.fx-lark/state.json`（多 app 自动 `state-<app>.json`） | 路径 | 该应用的会话绑定文件；`FX_LARK_STATE_PATH` 优先 |
 | `admins` | `[]` | open_id 数组 | 应用级管理员；群级可覆盖，写 `[]` 关闭 |
 | `permissionMode` | `"auto"` | `"auto"` / `"ask"` / `"full-access"` | 传给 fx acp；`full-access` 关闭 fx 权限检查但不绕过本配置的 hook 策略 |
 | `groupPolicy` | `"mention"` | `"mention"` / `"open"` | 群聊必须 @ / 处理所有消息（`open` 需飞书后台权限） |
+| `mcp` | `"all"` | `all` / `none` / `a,b` / `all,-a` | MCP 过滤；内置 `feishu` 是 ask_user 卡片 MCP；`none` 一并禁用；工作区 `.mcp.json` 不受此过滤 |
+| `skills` | `"all"` | `all` / `none` / `a,b` / `all,-a` | skill 过滤，大小写不敏感；例如 `"faceapi"`、`"all,-code-search"` |
+| `allowedCommands` | `[]` | 字符串数组 | shell 允许列表；非空时每个命令段必须匹配任一模式；`*` 任意字符，`?` 单字符 |
+| `deniedCommands` | `[]` | 字符串数组 | shell 拒绝列表；命中即拒绝，优先于允许列表 |
+| `allowedTools` | `[]` | 字符串数组 | 工具允许列表；非空时只允许列出的工具；支持 `*` / `?` 和别名 |
+| `deniedTools` | `[]` | 字符串数组 | 工具拒绝列表；命中即拒绝，优先于 `allowedTools` |
+| `allowedPaths` | `[]` | 路径数组 | 非空时文件类工具目标必须在这些目录/文件内 |
+| `deniedPaths` | `[]` | 路径数组 | 拒绝访问的路径；优先于 `allowedPaths` |
+| `writePaths` | `[]` | 路径数组 | 非空时 `write_file`/`edit_file` 只能写这些路径（同时仍满足 `allowedPaths`） |
+| `allowedDomains` | `[]` | 域名数组 | `web_fetch` 域名白名单，支持 `*.example.com` |
+| `deniedDomains` | `[]` | 域名数组 | `web_fetch` 域名黑名单；优先于白名单 |
+| `sessionMode` | `"topic"` | `"topic"` / `"shared"` | 会话组织方式：`topic`=@ 创建新话题会话（非 @ 进共享会话）；`shared`=所有消息共享一个会话（`/new` 重置）；群聊和单聊均可配置，`/mode` 命令持久化优先 |
+| `sessionGapAskSec` | `600` | 整数秒 / `0` | 共享会话间隔询问秒数（单聊普通消息、群聊 `shared` 模式生效）：超过该间隔先用 ask_user 卡片询问是否开新会话；`0` 关闭 |
+| `sessionGapAutoReset` | `false` | `true` / `false` | 超过 `sessionGapAskSec` 时是否自动开启新会话：`false`=卡片询问（默认），`true`=自动重置并注明，不询问 |
 | `ignoreMessagePatterns` | `[]` | 字符串数组 | 消息忽略模式（`*` 任意字符、`?` 单字符，不区分大小写，匹配整条消息文本）；命中任一模式的消息被静默忽略（不回复、不加表情回执、不进会话），管理员消息同样忽略；群级可覆盖，写 `[]` 关闭 |
 | `system_prompt` | 默认飞书提示 | 多行 `"""..."""` | 传给 fx 的完整 client system prompt；清空则不加；fx 内置提示无法移除 |
 
@@ -171,7 +170,6 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 - `sender_open_id` 来自飞书服务端事件，发送者无法伪造；群内其他成员不受影响。
 - 能力切换发生在下一条消息开始处理时：同一会话里发送者身份变化会重置 fx 会话（上下文清空，工作区保留），避免受限/不受限上下文互相泄漏；期间 `/status` 的「管理员模式」显示当前状态。
 - 严格群（如告警群）建议显式 `admins = []` 关闭绕过。
-- 也可用环境变量 `FX_LARK_ADMINS`（逗号分隔）覆盖应用级管理员。
 
 ### 管理员审批的按人绕过 `request_bypass`
 
@@ -187,6 +185,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 ```bash
 fx-lark init                    # 生成默认配置模板
 fx-lark serve                   # 启动桥接
+fx-lark valid                   # 校验配置：报告不生效的字段
 fx-lark list-mcp / list-skills  # 查看能力状态
 fx-lark hooks install           # 安装 skill guard hook（之后 fx hook trust）
 fx-lark chat --admin --text "部署完成"          # 发给所有 admins
@@ -207,7 +206,7 @@ fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --root 的
 - `--lark-appid <名称或 appId>` 选择用哪个应用的机器人发。
 - 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。`user_id` 也可以填已配置应用的别名（`default`/`public`）或 appId，发送时自动解析成该应用的机器人 open_id。
 - **`--sender` 以其他配置应用的机器人发送**：取值为 `apps.<名称>` 的 key（`default`/`public`）、appId、或该应用机器人 open_id（`bot-info --all` 查看）。消息由那个应用的机器人真实发出（用其自身租户凭证，无需 token），serve 按 `sender_type=bot` 的正常规则处理——**与人类消息完全相同**：@ 助手才开新会话、已参与话题内免 @ 继续、@ 了别人则被忽略，所以触发助手时文本里带 `<at user_id="default"></at>`。该应用机器人必须在目标群里。`--sender ou_xxx` + `--token`（用户 `user_access_token`，约 2h 过期）可以人类用户身份发送，同样遵守规则；两者都不带时以 `--lark-appid` 应用的机器人发送（不会触发助手）。
-- **多应用状态隔离**：一台机器只运行一个 serve（有运行锁），它服务所有应用；state 文件按应用隔离（`default` 用 `~/.fx-lark/state.json`，其他应用自动 `state-<应用名>.json`，`[apps.<名称>].statePath` 可显式覆盖，`FX_LARK_STATE_PATH` 优先）；`fx-lark topics` 会列出所有应用的会话并带「归属应用」列。workspace 同样是 app 级：`[apps.<名称>].workspace`（`FX_LARK_WORKSPACE` 优先）。
+- **多应用状态隔离**：一台机器只运行一个 serve（有运行锁），它服务所有应用；state 文件按应用隔离（`default` 用 `~/.fx-lark/state.json`，其他应用自动 `state-<应用名>.json`，`[apps.<名称>].statePath` 可显式覆盖，`FX_LARK_STATE_PATH` 优先）；`fx-lark topics` 会列出所有应用的会话并带「归属应用」列。workspace 同样是 app 级：`[apps.<名称>].workspace`。
 - 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
 

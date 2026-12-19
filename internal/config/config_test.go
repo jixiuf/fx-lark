@@ -36,8 +36,6 @@ func TestLoadMultiApps(t *testing.T) {
 	t.Setenv("HOME", home)
 	clearEnv(t)
 	path := writeConfig(t, home, `
-workspace = "~/proj"
-
 [apps.default]
 appId = "cli_default"
 appSecret = "sec_default"
@@ -119,14 +117,13 @@ func TestLoadGroupOverrides(t *testing.T) {
 	t.Setenv("HOME", home)
 	clearEnv(t)
 	path := writeConfig(t, home, `
-allowedCommands = ["git *"]
-deniedCommands = ["rm -rf *"]
-
 [apps.default]
 appId = "cli_default"
 appSecret = "sec_default"
 permissionMode = "auto"
 groupPolicy = "mention"
+allowedCommands = ["git *"]
+deniedCommands = ["rm -rf *"]
 ignoreMessagePatterns = ["签到*", "已读 *"]
 
 [apps.default.groups.oc_group]
@@ -215,6 +212,9 @@ func TestLoadPolicyOverrides(t *testing.T) {
 	t.Setenv("HOME", home)
 	clearEnv(t)
 	path := writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
 allowedTools = ["read_file"]
 deniedTools = ["shell"]
 allowedPaths = ["~/proj"]
@@ -222,10 +222,6 @@ deniedPaths = ["~/.fx"]
 writePaths = ["~/proj/src"]
 allowedDomains = ["example.com"]
 deniedDomains = ["localhost"]
-
-[apps.default]
-appId = "cli_default"
-appSecret = "sec_default"
 
 [apps.default.groups.oc_group]
 allowedTools = ["grep_files"]
@@ -334,15 +330,6 @@ appSecret = "sec_other"
 	}
 	if got := other.AdminsForChat("oc_any"); len(got) != 0 {
 		t.Fatalf("app without admins = %v, want empty", got)
-	}
-
-	t.Setenv("FX_LARK_ADMINS", " ou_env1 , ou_env2 ,")
-	cfg, err = Load(path, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := cfg.AdminsForChat("oc_inherit"); len(got) != 2 || got[0] != "ou_env1" || got[1] != "ou_env2" {
-		t.Fatalf("env admins = %v", got)
 	}
 }
 
@@ -487,65 +474,58 @@ workspace = "~/helper-proj"
 	if helper.Workspace != filepath.Join(dir, "helper-proj") {
 		t.Fatalf("helper workspace = %q (want ~ expanded)", helper.Workspace)
 	}
-
-	// FX_LARK_WORKSPACE beats the per-app workspace.
-	t.Setenv("FX_LARK_WORKSPACE", filepath.Join(dir, "env"))
-	helper, err = Load(path, "helper")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if helper.Workspace != filepath.Join(dir, "env") {
-		t.Fatalf("env workspace = %q", helper.Workspace)
-	}
 }
 
-func TestRemovedTopLevelKeysWarn(t *testing.T) {
-	clearEnv(t)
+// TestValidFileUnknownKeys: ValidFile reports unknown/misplaced keys at every
+// level (top-level, app, group) with their location.
+func TestValidFileUnknownKeys(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	path := writeConfig(t, home, `
-workspace = "~/old"
-statePath = "~/.fx-lark/state.json"
-admins = ["ou_old"]
+mcp = "all"
+unknownTop = 1
 
 [apps.default]
 appId = "cli_default"
 appSecret = "sec"
+unknownApp = "x"
+
+[apps.default.groups.oc_g]
+unknownGroup = true
+
+[apps.default.groups.oc_ok]
 `)
-	cfg, err := Load(path, "")
+	issues, err := ValidFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	joined := strings.Join(cfg.Warnings, "\n")
-	for _, key := range []string{"workspace", "statePath", "admins"} {
-		if !strings.Contains(joined, `顶层 "`+key+`" 已移除`) {
-			t.Fatalf("warnings missing %q: %v", key, cfg.Warnings)
+	joined := strings.Join(issues, "\n")
+	for _, want := range []string{
+		`顶层 "mcp" 不生效（已移除，请写到 [apps.<名称>].mcp）`,
+		`顶层 "unknownTop" 不生效`,
+		`apps.default "unknownApp" 不生效`,
+		`apps.default.groups.oc_g "unknownGroup" 不生效`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("issues missing %q: %v", want, issues)
 		}
 	}
-	// The removed keys are ignored, not honored.
-	if cfg.Workspace == filepath.Join(home, "old") {
-		t.Fatalf("top-level workspace should be ignored, got %q", cfg.Workspace)
-	}
-	cfgState := cfg.StatePathFor("default")
-	if cfgState != filepath.Join(home, ".fx-lark", "state.json") {
-		t.Fatalf("statePath = %q, want default", cfgState)
-	}
-	if got := cfg.AdminsForChat(""); len(got) != 0 {
-		t.Fatalf("top-level admins should be ignored, got %v", got)
+	if strings.Contains(joined, "oc_ok") {
+		t.Fatalf("known group should not be reported: %v", issues)
 	}
 
-	// A clean config produces no warnings.
+	// A clean config yields no issues.
 	clean := writeConfig(t, home, `
 [apps.default]
 appId = "cli_default"
 appSecret = "sec"
 `)
-	cfg, err = Load(clean, "")
+	issues, err = ValidFile(clean)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Warnings) != 0 {
-		t.Fatalf("clean config warnings = %v", cfg.Warnings)
+	if len(issues) != 0 {
+		t.Fatalf("clean config issues = %v", issues)
 	}
 }
 
@@ -598,13 +578,12 @@ func TestSessionModeAndGapConfig(t *testing.T) {
 	t.Setenv("HOME", home)
 	clearEnv(t)
 	path := writeConfig(t, home, `
-sessionMode = "shared"
-sessionGapAskSec = 120
-sessionGapAutoReset = true
-
 [apps.default]
 appId = "cli_default"
 appSecret = "sec_default"
+sessionMode = "shared"
+sessionGapAskSec = 120
+sessionGapAutoReset = true
 
 [apps.default.groups.oc_g]
 sessionMode = "topic"
@@ -649,14 +628,13 @@ func TestLoadRejectsInvalidSessionModeAndGap(t *testing.T) {
 	t.Setenv("HOME", home)
 	clearEnv(t)
 	path := writeConfig(t, home, `
-sessionMode = "yolo"
-
 [apps.default]
 appId = "cli_default"
 appSecret = "sec_default"
+sessionMode = "yolo"
 `)
 	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "invalid sessionMode") {
-		t.Fatalf("global sessionMode err = %v", err)
+		t.Fatalf("app sessionMode err = %v", err)
 	}
 	path = writeConfig(t, home, `
 [apps.default]
@@ -670,11 +648,10 @@ sessionMode = "yolo"
 		t.Fatalf("group sessionMode err = %v", err)
 	}
 	path = writeConfig(t, home, `
-sessionGapAskSec = -5
-
 [apps.default]
 appId = "cli_default"
 appSecret = "sec_default"
+sessionGapAskSec = -5
 `)
 	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "sessionGapAskSec") {
 		t.Fatalf("negative gap err = %v", err)
@@ -744,25 +721,6 @@ system_prompt = "other app prompt"
 	}
 }
 
-func TestLoadEnvOverridesSelectedApp(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	clearEnv(t)
-	path := writeConfig(t, home, `
-[apps.default]
-appId = "cli_default"
-appSecret = "sec_default"
-`)
-	t.Setenv("FX_LARK_APP_SECRET", "env_secret")
-	cfg, err := Load(path, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.AppID != "cli_default" || cfg.AppSecret != "env_secret" {
-		t.Fatalf("env override = %+v", cfg)
-	}
-}
-
 func TestSessionIdleTimeoutDefaultAndOverride(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -780,16 +738,6 @@ appSecret = "sec_default"
 		t.Fatalf("default sessionIdleTimeout = %d, want 172800", got)
 	}
 
-	t.Setenv("FX_LARK_SESSION_IDLE_TIMEOUT_SEC", "0")
-	cfg, err = Load(path, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := cfg.SessionIdleTimeout(); got != 0 {
-		t.Fatalf("env disabled sessionIdleTimeout = %d", got)
-	}
-
-	os.Unsetenv("FX_LARK_SESSION_IDLE_TIMEOUT_SEC")
 	path = writeConfig(t, home, `
 sessionIdleTimeoutSec = 3600
 
