@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -234,11 +235,13 @@ Flags:
 const serveUsage = `用法:
   fx-lark serve [flags]
 
-启动飞书长连接，并把消息交给本机 fx acp 处理。
+启动飞书长连接，把消息交给本机 fx acp 处理。
+不带 --lark-appid 时服务配置中的所有应用（每个应用一个独立的
+长连接与会话队列，state 文件按应用隔离）；--lark-appid 只服务一个。
 
 Flags:
   --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
-  --lark-appid <name>   选择 apps 中的应用（默认 default；也可填 appId）
+  --lark-appid <name>   只服务指定的应用（默认 default；也可填 appId）
   -h, --help            显示帮助
 `
 
@@ -450,46 +453,103 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// serveTarget is one app instance of `fx-lark serve`.
+type serveTarget struct {
+	name string
+	cfg  *config.Config
+}
+
+// resolveServeTargets resolves the apps a serve run should host: every
+// configured app by default, or the one picked by --lark-appid. Apps whose
+// config cannot load are reported and skipped.
+func resolveServeTargets(configPath, larkAppID string, stderr io.Writer) ([]serveTarget, error) {
+	cfg, err := config.Load(configPath, larkAppID)
+	if err != nil {
+		return nil, err
+	}
+	if larkAppID != "" {
+		return []serveTarget{{name: cfg.AppName, cfg: cfg}}, nil
+	}
+	targets := make([]serveTarget, 0, len(cfg.Apps))
+	names := make([]string, 0, len(cfg.Apps))
+	for name := range cfg.Apps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		appCfg, err := config.Load(configPath, name)
+		if err != nil {
+			fmt.Fprintf(stderr, "跳过应用 %s: %v\n", name, err)
+			continue
+		}
+		targets = append(targets, serveTarget{name: appCfg.AppName, cfg: appCfg})
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("配置中没有可服务的应用")
+	}
+	return targets, nil
+}
+
+// serveOneApp runs one bridge instance (one Feishu long connection, its own
+// conversations and state file) until ctx is canceled.
+func serveOneApp(ctx context.Context, target serveTarget, stdout, stderr io.Writer) {
+	logger := log.New(stderr, "fx-lark["+target.name+"] ", log.LstdFlags)
+	store, err := state.Open(target.cfg.StatePath)
+	if err != nil {
+		logger.Fatalf("state: %v", err)
+	}
+	fc := feishu.NewClient(target.cfg.AppID, target.cfg.AppSecret, target.cfg.BaseURL())
+	b := bridge.New(target.cfg, fc, store, logger)
+
+	logger.Printf("starting: app=%s (%s) domain=%s workspace=%s permission=%s group=%s streaming=%v mcp=%s skills=%s",
+		target.cfg.AppID, target.cfg.AppName, target.cfg.Domain, target.cfg.Workspace,
+		target.cfg.PermissionMode, target.cfg.GroupPolicy, target.cfg.StreamingEnabled(), target.cfg.MCP, target.cfg.Skills)
+
+	if err := b.Run(ctx); err != nil && ctx.Err() == nil {
+		logger.Printf("run: %v", err)
+	}
+	logger.Printf("stopped")
+}
+
 func runServe(args []string, stdout, stderr io.Writer) int {
 	if wantsHelp(args) {
 		fmt.Fprint(stdout, serveUsage)
 		return 0
 	}
-	var opts commonFlags
 	fs := newFlagSet("serve", serveUsage, stderr)
-	opts.register(fs)
-	if err := opts.parse(fs, args); err != nil {
+	var configPath, larkAppID string
+	fs.StringVar(&configPath, "config", "", "配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）")
+	fs.StringVar(&larkAppID, "lark-appid", "", "只服务指定的应用（默认服务配置中的所有应用）")
+	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		fmt.Fprintf(stderr, "参数错误: %v\n", err)
 		return 2
 	}
-	cfg, err := opts.loadConfig()
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "参数错误: 多余参数: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	targets, err := resolveServeTargets(configPath, larkAppID, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "config: %v\n", err)
 		return 1
 	}
 
-	logger := log.New(stderr, "fx-lark ", log.LstdFlags)
-	store, err := state.Open(cfg.StatePath)
-	if err != nil {
-		logger.Fatalf("state: %v", err)
-	}
-	fc := feishu.NewClient(cfg.AppID, cfg.AppSecret, cfg.BaseURL())
-	b := bridge.New(cfg, fc, store, logger)
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger.Printf("starting fx-lark: app=%s (%s) domain=%s workspace=%s permission=%s group=%s streaming=%v mcp=%s skills=%s",
-		cfg.AppID, cfg.AppName, cfg.Domain, cfg.Workspace, cfg.PermissionMode, cfg.GroupPolicy, cfg.StreamingEnabled(), cfg.MCP, cfg.Skills)
-
-	if err := b.Run(ctx); err != nil && ctx.Err() == nil {
-		logger.Printf("run: %v", err)
-		return 1
+	var wg sync.WaitGroup
+	for _, target := range targets {
+		wg.Add(1)
+		go func(t serveTarget) {
+			defer wg.Done()
+			serveOneApp(ctx, t, stdout, stderr)
+		}(target)
 	}
-	logger.Printf("stopped")
+	wg.Wait()
+	fmt.Fprintln(stdout, "stopped")
 	return 0
 }
 

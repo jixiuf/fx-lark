@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -330,6 +331,59 @@ func TestRenderTable(t *testing.T) {
 		if got2, got3 := pos(line, row[1]), pos(line, row[2]); got2 != col2 || got3 != col3 {
 			t.Fatalf("line %d columns not aligned: %q (want col2=%d col3=%d, got %d/%d)", i+1, line, col2, col3, got2, got3)
 		}
+	}
+}
+
+func TestResolveServeTargets(t *testing.T) {
+	t.Setenv("FX_LARK_STATE_PATH", "")
+	t.Setenv("FX_LARK_CONFIG", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	content := `
+statePath = "` + filepath.Join(dir, "state.json") + `"
+fxBin = "` + filepath.Join(dir, "no-such-fx") + `"
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec"
+
+[apps.cli]
+appId = "cli_cli"
+appSecret = "sec"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default: every configured app, each with its own resolved config.
+	targets, err := resolveServeTargets(path, "", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("targets = %d", len(targets))
+	}
+	if targets[0].name != "cli" || targets[0].cfg.AppName != "cli" {
+		t.Fatalf("target0 = %+v", targets[0])
+	}
+	if got, _ := targets[0].cfg.StatePathFor("cli"); got != filepath.Join(dir, "state-cli.json") {
+		t.Fatalf("cli state path = %q", got)
+	}
+	byName := map[string]serveTarget{}
+	for _, tgt := range targets {
+		byName[tgt.name] = tgt
+	}
+	if got, _ := byName["default"].cfg.StatePathFor("default"); got != filepath.Join(dir, "state.json") {
+		t.Fatalf("default state path = %q", got)
+	}
+
+	// --lark-appid serves exactly one app.
+	targets, err = resolveServeTargets(path, "cli", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].name != "cli" {
+		t.Fatalf("single targets = %+v", targets)
 	}
 }
 

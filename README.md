@@ -223,14 +223,24 @@ feishu long connection ready (app=cli_xxxxxxxx domain=feishu)
 ```text
 fx-lark <command> [flags]
 
-  serve          启动桥接
+  serve          启动桥接（不带 --lark-appid 时服务所有应用）
   chat           用应用的机器人主动发消息
+  bot-info       查看机器人 open_id（--all 列出全部应用）
+  topics         列出会话及话题根 ID
   list-mcp       列出 MCP servers 及启用状态
   list-skills    列出 skills 及启用状态
   hooks          安装/卸载 fx skill guard hook
   version        打印版本
   help [command] 显示帮助
 ```
+
+## 多应用服务模式
+
+`fx-lark serve`（不带 `--lark-appid`）会在**同一进程**内为配置中的每个应用各起一个
+独立的桥接实例（各自的飞书长连接、会话队列、state 文件），日志带 `[应用名]` 前缀。
+只想服务一个应用时用 `--lark-appid`。两个应用的机器人同时在一个群里时，
+各自只处理 @ 自己的消息（groupPolicy=mention），互不干扰。
+某个应用配置无法加载时会在启动日志中跳过并继续服务其他应用。
 
 ### fx-lark chat：机器人主动发消息
 
