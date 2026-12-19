@@ -368,14 +368,14 @@ appSecret = "sec"
 	if targets[0].name != "cli" || targets[0].cfg.AppName != "cli" {
 		t.Fatalf("target0 = %+v", targets[0])
 	}
-	if got, _ := targets[0].cfg.StatePathFor("cli"); got != filepath.Join(dir, ".fx-lark", "state-cli.json") {
+	if got := targets[0].cfg.StatePathFor("cli"); got != filepath.Join(dir, ".fx-lark", "state-cli.json") {
 		t.Fatalf("cli state path = %q", got)
 	}
 	byName := map[string]serveTarget{}
 	for _, tgt := range targets {
 		byName[tgt.name] = tgt
 	}
-	if got, _ := byName["default"].cfg.StatePathFor("default"); got != filepath.Join(dir, ".fx-lark", "state.json") {
+	if got := byName["default"].cfg.StatePathFor("default"); got != filepath.Join(dir, ".fx-lark", "state.json") {
 		t.Fatalf("default state path = %q", got)
 	}
 

@@ -76,7 +76,6 @@ type Config struct {
 	Admins                []string             `toml:"-"`
 	SessionIdleTimeoutSec *int                 `toml:"sessionIdleTimeoutSec,omitempty"`
 	FXBin                 string               `toml:"fxBin"`
-	StatePath             string               `toml:"-"`
 	Debug                 bool                 `toml:"debug,omitempty"`
 
 	// Resolved from Apps + selector/env; never read from TOML directly.
@@ -526,7 +525,6 @@ func Load(path, selector string) (*Config, error) {
 	cfg := &Config{
 		FXBin: "fx",
 	}
-	perAppStatePath := false
 
 	if path == "" {
 		path = os.Getenv("FX_LARK_CONFIG")
@@ -573,11 +571,6 @@ func Load(path, selector string) (*Config, error) {
 		return nil, fmt.Errorf("app %s: %w", appName, err)
 	}
 	cfg.Apps[appName] = app
-	// Per-app state file: the top-level FX_LARK_STATE_PATH env keeps priority.
-	if os.Getenv("FX_LARK_STATE_PATH") == "" && strings.TrimSpace(app.StatePath) != "" {
-		cfg.StatePath = app.StatePath
-		perAppStatePath = true
-	}
 	// Per-app workspace: FX_LARK_WORKSPACE keeps priority (applied later).
 	if strings.TrimSpace(app.Workspace) != "" {
 		cfg.Workspace = strings.TrimSpace(app.Workspace)
@@ -680,26 +673,6 @@ func Load(path, selector string) (*Config, error) {
 	if cfg.FXBin == "" {
 		cfg.FXBin = "fx"
 	}
-	// State file isolation: with multiple configured apps every non-default
-	// app gets its own state file, so two serve processes never rewrite the
-	// same file. An explicit per-app [apps.<name>].statePath (applied above)
-	// always wins; the app named "default" keeps the configured top-level
-	// path for backward compatibility with existing bindings.
-	baseStatePath := cfg.StatePath
-	if baseStatePath == "" {
-		if cfg.AppName == "default" {
-			baseStatePath = DefaultStatePath()
-		} else {
-			baseStatePath = filepath.Join(filepath.Dir(DefaultStatePath()), "state-"+safeAppName(cfg.AppName)+".json")
-		}
-	}
-	if !perAppStatePath && len(cfg.Apps) > 1 && cfg.AppName != "default" {
-		baseStatePath = filepath.Join(filepath.Dir(baseStatePath), "state-"+safeAppName(cfg.AppName)+".json")
-	}
-	cfg.StatePath = baseStatePath
-	if strings.HasPrefix(cfg.StatePath, "~") {
-		cfg.StatePath = filepath.Join(HomeDir(), strings.TrimPrefix(cfg.StatePath, "~"))
-	}
 	if cfg.AppID == "" || cfg.AppSecret == "" {
 		return nil, fmt.Errorf("app %q: appId/appSecret not configured in %s (or FX_LARK_APP_ID/FX_LARK_APP_SECRET)", cfg.AppName, path)
 	}
@@ -733,40 +706,32 @@ func removedTopLevelKeys(raw []byte) []string {
 	return out
 }
 
-// StatePathFor resolves the state file path of any configured app without
-// selecting it, for tools that need to scan every app's bindings. It mirrors
-// Load's resolution for each app: FX_LARK_STATE_PATH > per-app statePath >
-// the default location, with non-default apps in multi-app configs isolated
-// as state-<app>.json.
-func (c *Config) StatePathFor(appName string) (string, error) {
-	app, ok := c.Apps[appName]
-	if !ok {
-		return "", fmt.Errorf("app %q not found", appName)
-	}
-	isolate := func(base string) string {
-		return filepath.Join(filepath.Dir(base), "state-"+safeAppName(appName)+".json")
-	}
+// StatePathFor resolves the state file path of one configured app. It is the
+// single source of truth for state file locations: FX_LARK_STATE_PATH > the
+// app's statePath > the default location. Under FX_LARK_STATE_PATH a
+// non-default app in a multi-app config is isolated next to the env path as
+// state-<app>.json; otherwise the default location already encodes that
+// layout (default: state.json, others: state-<app>.json). An appName that is
+// not in Apps (a programmatically built Config) resolves to the default
+// location.
+func (c *Config) StatePathFor(appName string) string {
 	if env := os.Getenv("FX_LARK_STATE_PATH"); env != "" {
 		base := expandTilde(env)
 		if appName != "default" && len(c.Apps) > 1 {
-			return isolate(base), nil
+			return filepath.Join(filepath.Dir(base), "state-"+safeAppName(appName)+".json")
 		}
-		return base, nil
+		return base
 	}
-	if strings.TrimSpace(app.StatePath) != "" {
-		return expandTilde(app.StatePath), nil
+	if app, ok := c.Apps[appName]; ok && strings.TrimSpace(app.StatePath) != "" {
+		return expandTilde(app.StatePath)
 	}
 	if appName == "default" {
-		return DefaultStatePath(), nil
+		return DefaultStatePath()
 	}
-	return filepath.Join(filepath.Dir(DefaultStatePath()), "state-"+safeAppName(appName)+".json"), nil
+	return filepath.Join(filepath.Dir(DefaultStatePath()), "state-"+safeAppName(appName)+".json")
 }
 
-// SafeAppName sanitizes an app name for file name use.
-func SafeAppName(name string) string {
-	return safeAppName(name)
-}
-
+// expandTilde expands a leading ~ to the home directory.
 func expandTilde(p string) string {
 	if strings.HasPrefix(p, "~") {
 		return filepath.Join(HomeDir(), strings.TrimPrefix(p, "~"))
@@ -938,9 +903,6 @@ func applyEnv(cfg *Config) {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.QuestionTimeoutSec = n
 		}
-	}
-	if v := os.Getenv("FX_LARK_STATE_PATH"); v != "" {
-		cfg.StatePath = v
 	}
 	if v := os.Getenv("FX_LARK_SESSION_IDLE_TIMEOUT_SEC"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {

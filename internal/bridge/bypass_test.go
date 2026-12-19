@@ -36,7 +36,10 @@ func newBypassTestBridge(t *testing.T) (*Bridge, *conversation, string) {
 		MCP:                "none",
 		Admins:             []string{"ou_admin"},
 		DeniedTools:        []string{"shell", "read_file"},
-		StatePath:          filepath.Join(dir, "state.json"),
+		AppName:            "default",
+		Apps: map[string]config.AppConfig{
+			"default": {StatePath: filepath.Join(dir, "state.json")},
+		},
 	}
 	fc := feishu.NewClient("app", "secret", apiSrv.URL)
 	b := New(cfg, fc, store, log.New(io.Discard, "", 0))

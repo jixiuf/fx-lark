@@ -68,8 +68,10 @@ groupPolicy = "open"
 	if helper.PermissionMode != "ask" || helper.GroupPolicy != "open" {
 		t.Fatalf("helper app permissions = %+v", helper)
 	}
-	if !strings.HasSuffix(def.StatePath, "/.fx-lark/state.json") || !strings.HasSuffix(helper.StatePath, "/.fx-lark/state-helper.json") {
-		t.Fatalf("state paths: default=%q helper=%q", def.StatePath, helper.StatePath)
+	defState := def.StatePathFor("default")
+	helperState := helper.StatePathFor("helper")
+	if !strings.HasSuffix(defState, "/.fx-lark/state.json") || !strings.HasSuffix(helperState, "/.fx-lark/state-helper.json") {
+		t.Fatalf("state paths: default=%q helper=%q", defState, helperState)
 	}
 
 	byID, err := Load(path, "cli_helper")
@@ -358,21 +360,16 @@ statePath = "` + filepath.Join(dir, "custom-helper.json") + `"
 		t.Fatal(err)
 	}
 	// The default app uses the default location.
-	if cfg.StatePath != defaultState {
-		t.Fatalf("default statePath = %q, want %q", cfg.StatePath, defaultState)
+	cfgState := cfg.StatePathFor("default")
+	if cfgState != defaultState {
+		t.Fatalf("default statePath = %q, want %q", cfgState, defaultState)
 	}
 	// Non-default apps get isolated files next to it, unless overridden.
-	cliPath, err := cfg.StatePathFor("cli")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cliPath := cfg.StatePathFor("cli")
 	if cliPath != filepath.Join(dir, ".fx-lark", "state-cli.json") {
 		t.Fatalf("cli statePath = %q", cliPath)
 	}
-	helperPath, err := cfg.StatePathFor("helper")
-	if err != nil {
-		t.Fatal(err)
-	}
+	helperPath := cfg.StatePathFor("helper")
 	if helperPath != filepath.Join(dir, "custom-helper.json") {
 		t.Fatalf("helper statePath = %q", helperPath)
 	}
@@ -390,8 +387,9 @@ appSecret = "sec"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg2.StatePath != filepath.Join(dir, ".fx-lark", "state-solo.json") {
-		t.Fatalf("single-app statePath = %q", cfg2.StatePath)
+	cfg2State := cfg2.StatePathFor("solo")
+	if cfg2State != filepath.Join(dir, ".fx-lark", "state-solo.json") {
+		t.Fatalf("single-app statePath = %q", cfg2State)
 	}
 }
 
@@ -422,21 +420,16 @@ statePath = "` + filepath.Join(dir, "custom-helper.json") + `"
 	// non-default app is isolated next to it; the per-app statePath is
 	// ignored (env keeps priority).
 	want := filepath.Join(dir, "state-helper.json")
-	if cfg.StatePath != want {
-		t.Fatalf("env statePath = %q, want %q", cfg.StatePath, want)
+	helperState := cfg.StatePathFor("helper")
+	if helperState != want {
+		t.Fatalf("env statePath = %q, want %q", helperState, want)
 	}
-	defPath, err := cfg.StatePathFor("default")
-	if err != nil {
-		t.Fatal(err)
-	}
+	defPath := cfg.StatePathFor("default")
 	if defPath != envPath {
 		t.Fatalf("StatePathFor(default) = %q, want %q", defPath, envPath)
 	}
 	// ... so StatePathFor must agree with serve, not read the per-app file.
-	helperPath, err := cfg.StatePathFor("helper")
-	if err != nil {
-		t.Fatal(err)
-	}
+	helperPath := cfg.StatePathFor("helper")
 	if helperPath != want {
 		t.Fatalf("StatePathFor(helper) = %q, want %q", helperPath, want)
 	}
@@ -518,8 +511,9 @@ appSecret = "sec"
 	if cfg.Workspace == filepath.Join(home, "old") {
 		t.Fatalf("top-level workspace should be ignored, got %q", cfg.Workspace)
 	}
-	if cfg.StatePath != filepath.Join(home, ".fx-lark", "state.json") {
-		t.Fatalf("statePath = %q, want default", cfg.StatePath)
+	cfgState := cfg.StatePathFor("default")
+	if cfgState != filepath.Join(home, ".fx-lark", "state.json") {
+		t.Fatalf("statePath = %q, want default", cfgState)
 	}
 	if got := cfg.AdminsForChat(""); len(got) != 0 {
 		t.Fatalf("top-level admins should be ignored, got %v", got)

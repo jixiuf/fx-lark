@@ -255,7 +255,7 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 	b.adminPlan = adminPlan
 	// Admin-approved group bypass grants persist next to the state file so
 	// they survive restarts; topic grants live in b.topicGrants only.
-	bypassPath := filepath.Join(filepath.Dir(cfg.StatePath), "bypasses.toml")
+	bypassPath := filepath.Join(filepath.Dir(cfg.StatePathFor(cfg.AppName)), "bypasses.toml")
 	if bpStore, err := bypass.Open(bypassPath); err != nil {
 		b.initErr = err
 		return b

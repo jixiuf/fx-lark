@@ -520,7 +520,7 @@ func resolveServeTargets(configPath, larkAppID string, stderr io.Writer) ([]serv
 // conversations and state file) until ctx is canceled.
 func serveOneApp(ctx context.Context, target serveTarget, stdout, stderr io.Writer) {
 	logger := log.New(stderr, "fx-lark["+target.name+"] ", log.LstdFlags)
-	store, err := state.Open(target.cfg.StatePath)
+	store, err := state.Open(target.cfg.StatePathFor(target.name))
 	if err != nil {
 		// log.Fatalf would kill every other app's bridge with it; this app
 		// stays down and the rest keep running.
@@ -1098,11 +1098,7 @@ func scanAppStates(cfg *config.Config) []appStateRow {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		path, err := cfg.StatePathFor(name)
-		if err != nil {
-			continue
-		}
-		store, err := state.Open(path)
+		store, err := state.Open(cfg.StatePathFor(name))
 		if err != nil {
 			continue
 		}
