@@ -805,7 +805,15 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	// mid-turn), interrupt the running turn, or queue behind it.
 	if conv.sess.Status().Busy {
 		textOnly := msg.MsgType == "text" && len(feishu.ExtractImageKeys(msg)) == 0 && len(feishu.ExtractFileRefs(msg)) == 0
-		switch nextTurnAction(b.effectiveQueuePolicy(msg.ChatID), textOnly, len(conv.jobs) == 0) {
+		// Steering forwards the message into the RUNNING turn, which keeps
+		// executing under its own capability plan. Only steer when the
+		// incoming message's plan matches the running one; a mismatch falls
+		// back to queue/interrupt so the plan switch happens between turns
+		// (a non-admin must not steer into an admin's wider plan, and an
+		// admin's steering must not silently run with narrower limits).
+		runningPlan, _ := conv.planKey.Load().(string)
+		steerEligible := textOnly && plan.Key() == runningPlan
+		switch nextTurnAction(b.effectiveQueuePolicy(msg.ChatID), steerEligible, len(conv.jobs) == 0) {
 		case "steer":
 			conv.addSteered(msg.MessageID)
 			if conv.sess.Steer(text) {
