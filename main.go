@@ -516,6 +516,29 @@ func resolveServeTargets(configPath, larkAppID string, stderr io.Writer) ([]serv
 	return targets, nil
 }
 
+// acquireServeLock takes an exclusive machine-level flock on serve.lock so
+// only one fx-lark serve runs per machine (duplicate serves mean duplicate
+// Feishu long connections and state races). The kernel releases the lock when
+// the holder exits or crashes, so no stale-lock cleanup is needed.
+func acquireServeLock() (*os.File, error) {
+	lockPath := config.ServeLockPath()
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return nil, fmt.Errorf("创建锁目录失败: %w", err)
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("创建锁文件 %s 失败: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("另一个 fx-lark serve 正在运行（锁: %s）；同一台机器只允许一个 serve 进程，请先停止旧进程再启动", lockPath)
+	}
+	f.Truncate(0)
+	f.Seek(0, 0)
+	fmt.Fprintf(f, "%d\n", os.Getpid())
+	return f, nil
+}
+
 // serveOneApp runs one bridge instance (one Feishu long connection, its own
 // conversations and state file) until ctx is canceled.
 func serveOneApp(ctx context.Context, target serveTarget, stdout, stderr io.Writer) {
@@ -565,6 +588,15 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "config: %v\n", err)
 		return 1
 	}
+
+	// One serve per machine: the lock guards the whole process and is held
+	// until this function returns.
+	lock, err := acquireServeLock()
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	defer lock.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

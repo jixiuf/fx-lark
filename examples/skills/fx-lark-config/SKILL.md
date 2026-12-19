@@ -200,7 +200,7 @@ fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --root 的
 - `--lark-appid <名称或 appId>` 选择用哪个应用的机器人发。
 - 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。
 - **`--agent` 注入话题会话**：`--root` 不带 `--agent` 仅是机器人通知（飞书不回推机器人自己的消息，助手收不到）；带 `--agent` 则先把内容以 `--lark-appid` 应用的机器人身份发到话题内作为提问记录，再在本进程内用**全新 fx 会话**触发助手处理，回复流式跟随该消息；注入时自动拉取话题根消息与线程内最近消息作为背景上下文。`--sender` 指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 默认 600 秒，超时退出会中断本轮；命令阻塞到处理完成。全新会话与运行中的 serve 零共享，无跨进程状态或 fx 会话并发问题；代价是不带话题内此前的 fx 对话上下文。
-- **多应用状态隔离**：多个应用时每个应用一个 serve，state 文件按应用隔离（`default` 用 `~/.fx-lark/state.json`，其他应用自动 `state-<应用名>.json`，`[apps.<名称>].statePath` 可显式覆盖，`FX_LARK_STATE_PATH` 优先），两个 serve 不会互相覆盖状态文件；`fx-lark topics` 会列出所有应用的会话并带「归属应用」列。workspace 同样是 app 级：`[apps.<名称>].workspace`（`FX_LARK_WORKSPACE` 优先）。
+- **多应用状态隔离**：一台机器只运行一个 serve（有运行锁），它服务所有应用；state 文件按应用隔离（`default` 用 `~/.fx-lark/state.json`，其他应用自动 `state-<应用名>.json`，`[apps.<名称>].statePath` 可显式覆盖，`FX_LARK_STATE_PATH` 优先）；`fx-lark topics` 会列出所有应用的会话并带「归属应用」列。workspace 同样是 app 级：`[apps.<名称>].workspace`（`FX_LARK_WORKSPACE` 优先）。
 - 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
 
@@ -292,6 +292,7 @@ system_prompt = ""
 3. **skill 不生效**：检查 `skills` 的 allow/deny 语法（`all,-x` 为排除）；确认 skill 存在于全局或工作区 skill 目录；注意 hook 不会隐藏 catalog 中的 skill 名称，只拦截实际加载和访问。
 4. **某个工具一直被拒**：查看返回值中的 `allowedTools` / `deniedTools` / `路径策略` / `域名策略` 原因；注意 `[]` 与不写的区别。
 5. **命令被拒**：检查完整命令和每个 `; && || |` 分段是否都匹配 `allowedCommands`；检查是否含 `$()`、反引号、`$VAR` 或命中 `deniedCommands`。
+6. **serve 提示锁占用 / exit 1**：同一台机器已有一个 fx-lark serve 在运行（锁文件 `~/.fx-lark/serve.lock`，一个 serve 服务所有应用）；`ps aux | grep fx-lark` 找到旧进程停止后再启动。
 6. **workspace 不对**：`workspace = ""` 取启动 `serve` 时的当前目录；`/status` 查看当前会话工作区；`/workspace <目录>` 切换并重置会话。
 7. **发消息失败（fx-lark chat）**：目标前缀（`ou_`/`oc_`/`om_`）是否正确；机器人是否在目标群里；开放平台是否开通消息发送权限（如 `im:message:send_as_bot`、群内 @所有人 权限）；`FX_LARK_BASE_URL` 是否指向了错误的地址。
 8. **绕过授权不生效**：`scope=topic` 重启后失效（内存记录）；`scope=group` 查看 `~/.fx-lark/bypasses.toml` 是否有对应 `[[grant]]`（chat_id/type/open_id 匹配发送者）；授权从批准后的下一条消息开始应用；未配置 `admins` 时无法发起审批。

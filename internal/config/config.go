@@ -294,6 +294,12 @@ func DefaultStatePath() string {
 	return filepath.Join(HomeDir(), ".fx-lark", "state.json")
 }
 
+// ServeLockPath is the machine-level lock file guarding a single fx-lark
+// serve process per machine.
+func ServeLockPath() string {
+	return filepath.Join(HomeDir(), ".fx-lark", "serve.lock")
+}
+
 const configTemplate = `# fx-lark configuration (TOML)
 # 配置文件路径: ~/.fx-lark/config.toml（或 --config / FX_LARK_CONFIG）
 # 权限建议 600。修改后需重启 fx-lark serve；已有会话发送 /new 使新策略/提示词生效。

@@ -8,9 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"fx-lark/internal/config"
 )
 
 func TestHelpAndVersion(t *testing.T) {
@@ -417,6 +420,31 @@ appSecret = "sec"
 	if targets[0].name != "alpha" || targets[1].name != "beta" {
 		t.Fatalf("targets = %+v", targets)
 	}
+}
+
+func TestServeLock(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	lock, err := acquireServeLock()
+	if err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
+	lockPath := config.ServeLockPath()
+	if raw, err := os.ReadFile(lockPath); err != nil || !strings.Contains(string(raw), strconv.Itoa(os.Getpid())) {
+		t.Fatalf("lock file should record the holder pid: raw=%q err=%v", raw, err)
+	}
+	if _, err := acquireServeLock(); err == nil || !strings.Contains(err.Error(), "另一个 fx-lark serve") {
+		t.Fatalf("second acquire should fail: %v", err)
+	}
+
+	// The lock is advisory via flock: closing the file releases it, so a
+	// crashed holder never leaves a stale lock behind.
+	lock.Close()
+	again, err := acquireServeLock()
+	if err != nil {
+		t.Fatalf("re-acquire after release: %v", err)
+	}
+	again.Close()
 }
 
 func TestUnknownCommand(t *testing.T) {
