@@ -78,7 +78,6 @@ fx-lark init --config ~/.fx-lark/config.toml
 模板生成的 `~/.fx-lark/config.toml` 结构如下，所有字段即使为空也会显式列出，方便手动编辑：
 
 ```toml
-workspace = ""
 streaming = true
 reactEmoji = "Get"
 questionTimeoutSec = 600
@@ -90,12 +89,14 @@ skills = "all"
 allowedCommands = []
 deniedCommands = []
 fxBin = "fx"
-statePath = "~/.fx-lark/state.json"
 debug = false
 
 [apps.default]
 appId = "cli_xxxxxxxx"
 appSecret = "<从飞书开发者后台 凭证与基础信息 复制>"
+admins = ["ou_xxxxxxxx"]   # 可选；管理员消息绕过限制
+# workspace 可取: 该应用的工作区；不写则用启动 serve 的当前目录
+# statePath 可取: 该应用的会话绑定文件；不写则默认 ~/.fx-lark/state.json（多 app 自动隔离）
 # domain 可取: feishu / lark
 domain = "feishu"
 # permissionMode 可取: auto（自动）/ ask（询问）/ full-access（完全权限）
@@ -141,8 +142,7 @@ system_prompt = ""
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `apps`（表） | - | 多应用配置，如 `[apps.default]` / `[apps.helper]`，key 为应用名（默认使用 `default`），每项含 `appId` / `appSecret` / `domain` / `permissionMode` / `groupPolicy` / `system_prompt` / `groups` |
-| `workspace` | 启动时当前目录 | `fx acp` 的工作目录；可用 `/workspace` 按会话切换 |
+| `apps`（表） | - | 多应用配置，如 `[apps.default]` / `[apps.helper]`，key 为应用名（默认使用 `default`），每项含 `appId` / `appSecret` / `domain` / `workspace` / `statePath` / `admins` / `permissionMode` / `groupPolicy` / `system_prompt` / `groups` |
 | `streaming` | `true` | CardKit 流式卡片；关闭后完成时一次性回复卡片 |
 | `reactEmoji` | `Get` | 收到消息后先点的表情回执（`none`/`off` 关闭） |
 | `questionTimeoutSec` | `600` | 交互问题卡片等待回答的超时秒数 |
@@ -157,14 +157,13 @@ system_prompt = ""
 | `writePaths` | `[]` | 可选写路径允许列表；非空时 `write_file` / `edit_file` 只能写这些路径（仍需满足 `allowedPaths`） |
 | `allowedDomains` | `[]` | 可选 `web_fetch` 域名允许列表，支持 `*.example.com` |
 | `deniedDomains` | `[]` | 可选 `web_fetch` 域名拒绝列表；命中即拒绝，优先于 `allowedDomains` |
-| `admins` | `[]` | 管理员 open_id（`ou_` 开头）列表；其消息绕过 skills / 工具 / 路径 / 域名 / 命令策略并按 `mcp = "all"` 加载 MCP；可在 app / 群级覆盖，群级 `[]` 关闭 |
 | `sessionIdleTimeoutSec` | `172800` | fx acp 会话空闲回收秒数（默认 2 天）；超时自动关闭进程，下次消息新建会话；`0` 关闭；可用环境变量 `FX_LARK_SESSION_IDLE_TIMEOUT_SEC` |
 | `fxBin` | `fx` | fx 可执行文件路径 |
-| `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
 | `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
-| `workspace`（app 内） | 继承顶层 `workspace` | 该应用的工作区；`FX_LARK_WORKSPACE` 优先，相对路径按启动目录解析，支持 `~` |
-| `statePath`（app 内） | 见「多应用状态隔离」 | 该应用独立的会话绑定文件；`FX_LARK_STATE_PATH` 优先 |
+| `admins`（app 内） | `[]` | 管理员 open_id（`ou_` 开头）列表；其消息绕过 skills / 工具 / 路径 / 域名 / 命令策略并按 `mcp = "all"` 加载 MCP；可用 `FX_LARK_ADMINS` 覆盖，群级 `[]` 关闭 |
+| `workspace`（app 内） | 启动时当前目录 | 该应用的工作区；`FX_LARK_WORKSPACE` 优先，相对路径按启动目录解析，支持 `~`；可用 `/workspace` 按会话切换 |
+| `statePath`（app 内） | `~/.fx-lark/state.json`（多 app 自动隔离） | 该应用独立的会话绑定文件；`FX_LARK_STATE_PATH` 优先 |
 | `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto`（自动）/ `ask`（询问）/ `full-access`（完全权限） |
 | `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人：`mention`（必须 @）/ `open`（处理群里所有消息，需后台开通“获取群组中所有消息”权限） |
 | `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示。多行内容使用 TOML `"""..."""` |
@@ -273,7 +272,7 @@ echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
 - 目标三选一：`--to`（ou_/oc_）、`--root`（om_ 话题根消息 / omt_ 话题 ID，自动解析出根消息）、`--admin`（配置的 `admins` 列表逐个单聊）。
 - `--root` 的 om_ ID 来源：`fx-lark topics` 列出（来自 state.json 的 topicRootId，输出含表头）；或 `debug = true` 时消息日志的 `root=` 字段；或成员消息的 `[飞书消息上下文]` 中 `root_id` / `thread_id`。
 - **`--agent`（注入话题会话）**：`chat --root` 不带 `--agent` 时只是以机器人身份发通知，**不会触发助手**（飞书不会把机器人自己发的消息推回给机器人）。加 `--agent` 则先把内容以 `--lark-appid` 应用的机器人身份发到话题内作为提问记录，再在本进程内用**全新 fx 会话**触发助手处理，回复流式卡片跟随该消息；注入时会拉取话题根消息与线程内最近消息作为背景上下文。`--sender ou_xxx` 可指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 控制等待秒数（默认 600，超时退出会中断本轮）。命令会阻塞到本轮处理完成。全新会话与运行中的 serve **零共享**，不存在跨进程状态或 fx 会话并发问题；代价是不带话题内此前的 fx 对话上下文（背景靠拉取的话题消息），话题内成员的后续回复仍由归属 serve 的会话继续承接。
-- **多应用与状态文件隔离**：配置多个应用时，每个应用一个 serve（`fx-lark serve --lark-appid <名称>`），**state 文件按应用隔离**——`default` 应用沿用配置的顶层 `statePath`，其他应用自动使用 `state-<应用名>.json`（同目录）；`[apps.<名称>].statePath` 可显式覆盖。这样两个 serve 不会互相覆盖状态文件。单应用配置保持原行为。
+- **多应用与状态文件隔离**：配置多个应用时，每个应用一个 serve（`fx-lark serve --lark-appid <名称>`），**state 文件按应用隔离**——`default` 应用使用 `~/.fx-lark/state.json`，其他应用自动使用 `state-<应用名>.json`（同目录）；`[apps.<名称>].statePath` 可显式覆盖（`FX_LARK_STATE_PATH` 优先）。这样两个 serve 不会互相覆盖状态文件。单应用配置保持原行为。workspace 同样是 app 级：`[apps.<名称>].workspace`（`FX_LARK_WORKSPACE` 优先）。
 - 内容用 `--text` 提供；省略或为 `-` 时从 stdin 读取。
 - **群内 @**：文本消息用 `<at user_id="ou_xxx"></at>` @ 指定成员（填 open_id），`<at user_id="all"></at>` 为 @所有人（需在飞书开放平台给机器人开通相应权限）；标签原样透传，仅群聊有意义。
 - `--lark-appid` 选择 `apps` 中的应用；机器人需要相应消息权限（如 `im:message:send_as_bot`）。

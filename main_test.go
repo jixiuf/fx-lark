@@ -156,15 +156,17 @@ appSecret = "sec_b"
 
 func TestTopicsCommand(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
 	configPath := filepath.Join(dir, "config.toml")
-	statePath := filepath.Join(dir, "state.json")
+	statePath := filepath.Join(dir, ".fx-lark", "state.json")
 	config := `
-statePath = "` + statePath + `"
-
 [apps.default]
 appId = "cli_test"
 appSecret = "sec"
 `
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -338,9 +340,9 @@ func TestResolveServeTargets(t *testing.T) {
 	t.Setenv("FX_LARK_STATE_PATH", "")
 	t.Setenv("FX_LARK_CONFIG", "")
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
 	path := filepath.Join(dir, "config.toml")
 	content := `
-statePath = "` + filepath.Join(dir, "state.json") + `"
 fxBin = "` + filepath.Join(dir, "no-such-fx") + `"
 
 [apps.default]
@@ -366,14 +368,14 @@ appSecret = "sec"
 	if targets[0].name != "cli" || targets[0].cfg.AppName != "cli" {
 		t.Fatalf("target0 = %+v", targets[0])
 	}
-	if got, _ := targets[0].cfg.StatePathFor("cli"); got != filepath.Join(dir, "state-cli.json") {
+	if got, _ := targets[0].cfg.StatePathFor("cli"); got != filepath.Join(dir, ".fx-lark", "state-cli.json") {
 		t.Fatalf("cli state path = %q", got)
 	}
 	byName := map[string]serveTarget{}
 	for _, tgt := range targets {
 		byName[tgt.name] = tgt
 	}
-	if got, _ := byName["default"].cfg.StatePathFor("default"); got != filepath.Join(dir, "state.json") {
+	if got, _ := byName["default"].cfg.StatePathFor("default"); got != filepath.Join(dir, ".fx-lark", "state.json") {
 		t.Fatalf("default state path = %q", got)
 	}
 
@@ -429,11 +431,10 @@ func writeChatConfig(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.toml")
 	content := `
-admins = ["ou_admin1", "ou_admin2"]
-
 [apps.default]
 appId = "cli_test"
 appSecret = "sec_test"
+admins = ["ou_admin1", "ou_admin2"]
 `
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)

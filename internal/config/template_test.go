@@ -34,19 +34,24 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, key := range []string{
-		"apps", "workspace", "streaming", "reactEmoji", "questionTimeoutSec",
+		"apps", "streaming", "reactEmoji", "questionTimeoutSec",
 		"mcp", "skills", "allowedCommands", "deniedCommands",
 		"allowedTools", "deniedTools", "allowedPaths", "deniedPaths", "writePaths",
-		"allowedDomains", "deniedDomains", "admins", "fxBin", "statePath", "debug",
+		"allowedDomains", "deniedDomains", "fxBin", "debug",
 	} {
 		if _, ok := parsed[key]; !ok {
 			t.Fatalf("template missing top-level field %q:\n%s", key, raw)
 		}
 	}
+	for _, removed := range []string{"workspace", "statePath", "admins"} {
+		if _, ok := parsed[removed]; ok {
+			t.Fatalf("template should not carry top-level %q anymore:\n%s", removed, raw)
+		}
+	}
 	apps := parsed["apps"].(map[string]any)
 	defaultApp := apps["default"].(map[string]any)
 	for _, key := range []string{
-		"appId", "appSecret", "domain", "permissionMode", "groupPolicy",
+		"appId", "appSecret", "domain", "permissionMode", "groupPolicy", "admins",
 		"system_prompt", "groups",
 	} {
 		if _, ok := defaultApp[key]; !ok {
@@ -80,7 +85,8 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"allowedDomains = []",
 		"deniedDomains = []",
 		"admins = []",
-		"# admins = [\"ou_xxxxxxxx\"]       # 覆盖 app/全局 admins；[] 关闭该群的管理员绕过",
+		"# 该应用的工作区；FX_LARK_WORKSPACE 优先。",
+		"# 该应用独立的会话绑定文件（FX_LARK_STATE_PATH 优先）。",
 		"[apps.default.groups]",
 		"该群/单聊的追加系统提示（追加到 app 级 system_prompt 之后，不是覆盖）",
 		"# mcp = \"all\"                    # 覆盖全局 mcp；可取: all / none / a,b / all,-a",

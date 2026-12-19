@@ -42,8 +42,9 @@ type AppConfig struct {
 	GroupPolicy    string   `toml:"groupPolicy,omitempty"`
 	Admins         []string `toml:"admins,omitempty"`
 	StatePath      string   `toml:"statePath,omitempty"`
-	// Workspace overrides the top-level workspace for this app; a relative
-	// path resolves against the serve process's working directory.
+	// Workspace is this app's working directory for fx acp; a relative path
+	// resolves against the serve process's working directory. FX_LARK_WORKSPACE
+	// keeps priority.
 	Workspace    string `toml:"workspace,omitempty"`
 	SystemPrompt string `toml:"system_prompt,omitempty"`
 	// Groups is keyed by chat_id (oc_...): group chat or p2p chat with the bot.
@@ -57,7 +58,7 @@ type AppConfig struct {
 // GroupPolicy.
 type Config struct {
 	Apps                  map[string]AppConfig `toml:"apps"`
-	Workspace             string               `toml:"workspace"`
+	Workspace             string               `toml:"-"`
 	Streaming             *bool                `toml:"streaming,omitempty"`
 	ReactEmoji            string               `toml:"reactEmoji,omitempty"`
 	QuestionTimeoutSec    int                  `toml:"questionTimeoutSec,omitempty"`
@@ -72,10 +73,10 @@ type Config struct {
 	WritePaths            []string             `toml:"writePaths,omitempty"`
 	AllowedDomains        []string             `toml:"allowedDomains,omitempty"`
 	DeniedDomains         []string             `toml:"deniedDomains,omitempty"`
-	Admins                []string             `toml:"admins,omitempty"`
+	Admins                []string             `toml:"-"`
 	SessionIdleTimeoutSec *int                 `toml:"sessionIdleTimeoutSec,omitempty"`
 	FXBin                 string               `toml:"fxBin"`
-	StatePath             string               `toml:"statePath"`
+	StatePath             string               `toml:"-"`
 	Debug                 bool                 `toml:"debug,omitempty"`
 
 	// Resolved from Apps + selector/env; never read from TOML directly.
@@ -87,9 +88,9 @@ type Config struct {
 	GroupPolicy     string                 `toml:"-"`
 	AppSystemPrompt string                 `toml:"-"`
 	GroupOverrides  map[string]GroupConfig `toml:"-"`
-	// statePathBase is the top-level statePath as parsed from TOML, before
-	// per-app selection and isolation; StatePathFor resolves any app from it.
-	statePathBase string `toml:"-"`
+	// Warnings holds migration notes, such as removed top-level keys found in
+	// the config file; main prints them after Load.
+	Warnings []string `toml:"-"`
 	// BaseURLOverride comes from FX_LARK_BASE_URL (testing / private deployments).
 	BaseURLOverride string `toml:"-"`
 }
@@ -239,15 +240,10 @@ func (c *Config) DeniedDomainsForChat(chatID string) []string {
 }
 
 // AdminsForChat returns the effective admin open_id list for chatID: a group
-// list overrides the app list, which overrides the global list. An explicit
-// empty group list disables admin bypass in that chat.
+// list overrides the app-level list (c.Admins, resolved from
+// [apps.<名称>].admins or FX_LARK_ADMINS). The top-level TOML admins key was
+// removed; an explicit empty group list disables admin bypass in that chat.
 func (c *Config) AdminsForChat(chatID string) []string {
-	if app := c.Apps[c.AppName]; app.Admins != nil {
-		if group := c.GroupConfigForChat(chatID); group.Admins != nil {
-			return group.Admins
-		}
-		return app.Admins
-	}
 	if group := c.GroupConfigForChat(chatID); group.Admins != nil {
 		return group.Admins
 	}
@@ -308,10 +304,6 @@ const configTemplate = `# fx-lark configuration (TOML)
 # ---------------------------------------------------------------------------
 # 全局配置
 # ---------------------------------------------------------------------------
-
-# fx acp 的默认工作目录；留空 "" 时使用启动 fx-lark serve 时的当前目录。
-# 可按会话用飞书命令 /workspace <目录> 切换。
-workspace = ""
 
 # 是否使用 CardKit 流式卡片回复；true = 流式更新，false = 完成后一次性回复。
 streaming = true
@@ -389,13 +381,6 @@ allowedDomains = []
 # 例: ["localhost", "127.0.0.1", "*.internal"]
 deniedDomains = []
 
-# 管理员 open_id 列表（ou_ 开头）:
-# 管理者发送的消息（群聊/单聊均可）绕过 skills / 工具 / 路径 / 域名 / shell 命令限制，
-# 并按全局 mcp 配置加载 MCP。sender_open_id 来自飞书服务端事件，不可由发送者伪造。
-# 可在 [apps.<名称>] 或 [apps.<名称>.groups.<chat_id>] 中覆盖；群级显式 [] = 该群关闭管理员绕过。
-# 例: ["ou_xxxxxxxx"]
-admins = []
-
 # fx acp 会话空闲回收秒数:
 # 会话超过该秒数无活动时自动关闭其 fx acp 进程（内存释放）；
 # 下一条消息自动创建新会话（不保留旧上下文）。
@@ -404,9 +389,6 @@ sessionIdleTimeoutSec = 172800
 
 # fx 可执行文件路径；默认 "fx"。
 fxBin = "fx"
-
-# 会话绑定持久化文件路径；单 app 默认 ~/.fx-lark/state.json，多 app 默认 ~/.fx-lark/state-<app>.json。
-statePath = "~/.fx-lark/state.json"
 
 # 是否打印 ACP / fx stderr 调试日志；默认 false。
 debug = false
@@ -420,12 +402,12 @@ debug = false
 appId = ""
 appSecret = ""
 
-# 该应用的工作区（覆盖顶层 workspace；FX_LARK_WORKSPACE 优先）。
-# 相对路径按启动 serve 的目录解析，支持 ~。不写则继承顶层 workspace。
+# 该应用的工作区；FX_LARK_WORKSPACE 优先。
+# 相对路径按启动 serve 的目录解析，支持 ~。留空则使用启动 serve 的当前目录。
 # workspace = "~/proj-default"
 
-# 该应用独立的会话绑定文件（FX_LARK_STATE_PATH 优先）。多 app 时非 default
-# 应用默认自动隔离为 state-<app>.json，一般无需手写。
+# 该应用独立的会话绑定文件（FX_LARK_STATE_PATH 优先）。默认 ~/.fx-lark/state.json，
+# 多 app 配置中非 default 应用自动用 state-<应用名>.json，一般无需手写。
 # statePath = "~/.fx-lark/state-default.json"
 
 # 飞书开放平台域名:
@@ -447,8 +429,9 @@ groupPolicy = "mention"
 
 # 管理员 open_id 列表（ou_ 开头）:
 # 管理者发送的消息绕过 skills / 工具 / 路径 / 域名 / shell 命令限制（群聊和单聊均生效）。
-# 留空继承全局 admins；显式 [] 表示本应用关闭管理员绕过。
-# admins = ["ou_xxxxxxxx"]
+# sender_open_id 来自飞书服务端事件，不可由发送者伪造。
+# 可在 [apps.<名称>.groups.<chat_id>] 中覆盖；群级显式 [] 表示该群关闭管理员绕过。
+admins = []
 
 # 传给 fx 的客户端系统提示词（完整内容，不是追加）；可自由修改或清空。
 # 清空后桥接不会附加任何默认客户端提示；fx 内置系统提示无法通过这里移除。
@@ -566,7 +549,7 @@ func Load(path, selector string) (*Config, error) {
 	if err := toml.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	cfg.statePathBase = cfg.StatePath
+	cfg.Warnings = removedTopLevelKeys(raw)
 	if len(cfg.Apps) == 0 {
 		return nil, fmt.Errorf("%s: no apps configured; add [apps.default] with appId/appSecret", path)
 	}
@@ -595,8 +578,7 @@ func Load(path, selector string) (*Config, error) {
 		cfg.StatePath = app.StatePath
 		perAppStatePath = true
 	}
-	// Per-app workspace: FX_LARK_WORKSPACE keeps priority (applied later), the
-	// top-level workspace is the fallback when the app does not set one.
+	// Per-app workspace: FX_LARK_WORKSPACE keeps priority (applied later).
 	if strings.TrimSpace(app.Workspace) != "" {
 		cfg.Workspace = strings.TrimSpace(app.Workspace)
 	}
@@ -622,6 +604,9 @@ func Load(path, selector string) (*Config, error) {
 	}
 
 	applyEnv(cfg)
+	// The resolved app-level admins (FX_LARK_ADMINS may have replaced the
+	// app's list above); AdminsForChat reads this as the app-level default.
+	cfg.Admins = cfg.Apps[appName].Admins
 
 	var errPattern error
 	if cfg.AllowedCommands, errPattern = normalizeCommandPatterns("allowedCommands", cfg.AllowedCommands); errPattern != nil {
@@ -649,9 +634,6 @@ func Load(path, selector string) (*Config, error) {
 		return nil, errPattern
 	}
 	if cfg.DeniedDomains, errPattern = normalizeList("deniedDomains", cfg.DeniedDomains); errPattern != nil {
-		return nil, errPattern
-	}
-	if cfg.Admins, errPattern = normalizeList("admins", cfg.Admins); errPattern != nil {
 		return nil, errPattern
 	}
 
@@ -724,11 +706,38 @@ func Load(path, selector string) (*Config, error) {
 	return cfg, nil
 }
 
+// removedTopLevelKeys reports top-level keys that were removed from the
+// config schema and are therefore ignored, so an old config does not silently
+// change behavior.
+func removedTopLevelKeys(raw []byte) []string {
+	probe := &Config{}
+	md, err := toml.Decode(string(raw), probe)
+	if err != nil {
+		return nil
+	}
+	removed := map[string]string{
+		"workspace": "[apps.<名称>].workspace",
+		"statePath": "[apps.<名称>].statePath",
+		"admins":    "[apps.<名称>].admins",
+	}
+	var out []string
+	for _, key := range md.Undecoded() {
+		if len(key) != 1 {
+			continue
+		}
+		if where, ok := removed[key[0]]; ok {
+			out = append(out, fmt.Sprintf("顶层 %q 已移除，已忽略；请改写为 %s", key[0], where))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // StatePathFor resolves the state file path of any configured app without
 // selecting it, for tools that need to scan every app's bindings. It mirrors
 // Load's resolution for each app: FX_LARK_STATE_PATH > per-app statePath >
-// top-level statePath (defaulted), with non-default apps isolated next to the
-// base when the config hosts several apps.
+// the default location, with non-default apps in multi-app configs isolated
+// as state-<app>.json.
 func (c *Config) StatePathFor(appName string) (string, error) {
 	app, ok := c.Apps[appName]
 	if !ok {
@@ -747,18 +756,10 @@ func (c *Config) StatePathFor(appName string) (string, error) {
 	if strings.TrimSpace(app.StatePath) != "" {
 		return expandTilde(app.StatePath), nil
 	}
-	base := expandTilde(c.statePathBase)
-	if base == "" {
-		if appName == "default" {
-			base = DefaultStatePath()
-		} else {
-			base = filepath.Join(filepath.Dir(DefaultStatePath()), "state-"+safeAppName(appName)+".json")
-		}
+	if appName == "default" {
+		return DefaultStatePath(), nil
 	}
-	if appName != "default" && len(c.Apps) > 1 {
-		return isolate(base), nil
-	}
-	return base, nil
+	return filepath.Join(filepath.Dir(DefaultStatePath()), "state-"+safeAppName(appName)+".json"), nil
 }
 
 // SafeAppName sanitizes an app name for file name use.

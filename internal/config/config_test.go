@@ -276,8 +276,6 @@ func TestLoadAdmins(t *testing.T) {
 	t.Setenv("HOME", home)
 	clearEnv(t)
 	path := writeConfig(t, home, `
-admins = ["ou_global"]
-
 [apps.default]
 appId = "cli_default"
 appSecret = "sec_default"
@@ -317,8 +315,8 @@ appSecret = "sec_other"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := other.AdminsForChat("oc_any"); len(got) != 1 || got[0] != "ou_global" {
-		t.Fatalf("global admins fallback = %v", got)
+	if got := other.AdminsForChat("oc_any"); len(got) != 0 {
+		t.Fatalf("app without admins = %v, want empty", got)
 	}
 
 	t.Setenv("FX_LARK_ADMINS", " ou_env1 , ou_env2 ,")
@@ -334,11 +332,9 @@ appSecret = "sec_other"
 func TestStatePathIsolation(t *testing.T) {
 	clearEnv(t)
 	dir := t.TempDir()
-	shared := filepath.Join(dir, "state.json")
+	t.Setenv("HOME", dir)
 	path := filepath.Join(dir, "config.toml")
 	content := `
-statePath = "` + shared + `"
-
 [apps.default]
 appId = "cli_default"
 appSecret = "sec"
@@ -355,22 +351,22 @@ statePath = "` + filepath.Join(dir, "custom-helper.json") + `"
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("FX_LARK_STATE_PATH", "")
+	defaultState := filepath.Join(dir, ".fx-lark", "state.json")
 
 	cfg, err := Load(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// default keeps the configured top-level path (existing bindings).
-	if cfg.StatePath != shared {
-		t.Fatalf("default statePath = %q, want %q", cfg.StatePath, shared)
+	// The default app uses the default location.
+	if cfg.StatePath != defaultState {
+		t.Fatalf("default statePath = %q, want %q", cfg.StatePath, defaultState)
 	}
 	// Non-default apps get isolated files next to it, unless overridden.
 	cliPath, err := cfg.StatePathFor("cli")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cliPath != filepath.Join(dir, "state-cli.json") {
+	if cliPath != filepath.Join(dir, ".fx-lark", "state-cli.json") {
 		t.Fatalf("cli statePath = %q", cliPath)
 	}
 	helperPath, err := cfg.StatePathFor("helper")
@@ -381,11 +377,9 @@ statePath = "` + filepath.Join(dir, "custom-helper.json") + `"
 		t.Fatalf("helper statePath = %q", helperPath)
 	}
 
-	// Single-app configs keep the explicit top-level path as-is.
+	// A single non-default app still gets its own file name.
 	single := filepath.Join(dir, "single.toml")
 	if err := os.WriteFile(single, []byte(`
-statePath = "`+filepath.Join(dir, "one.json")+`"
-
 [apps.solo]
 appId = "cli_solo"
 appSecret = "sec"
@@ -396,7 +390,7 @@ appSecret = "sec"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg2.StatePath != filepath.Join(dir, "one.json") {
+	if cfg2.StatePath != filepath.Join(dir, ".fx-lark", "state-solo.json") {
 		t.Fatalf("single-app statePath = %q", cfg2.StatePath)
 	}
 }
@@ -451,10 +445,9 @@ statePath = "` + filepath.Join(dir, "custom-helper.json") + `"
 func TestLoadAppWorkspace(t *testing.T) {
 	clearEnv(t)
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
 	path := filepath.Join(dir, "config.toml")
 	content := `
-workspace = "` + filepath.Join(dir, "global") + `"
-
 [apps.default]
 appId = "cli_default"
 appSecret = "sec"
@@ -463,34 +456,28 @@ appSecret = "sec"
 appId = "cli_helper"
 appSecret = "sec"
 workspace = "~/helper-proj"
-
-[apps.inherit]
-appId = "cli_inherit"
-appSecret = "sec"
 `
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
 		t.Fatal(err)
 	}
 	def, err := Load(path, "default")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if def.Workspace != filepath.Join(dir, "global") {
-		t.Fatalf("default workspace = %q", def.Workspace)
+	// Without an app workspace the working directory is used.
+	if def.Workspace != wd {
+		t.Fatalf("default workspace = %q, want %q", def.Workspace, wd)
 	}
 	helper, err := Load(path, "helper")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if helper.Workspace != filepath.Join(HomeDir(), "helper-proj") {
+	if helper.Workspace != filepath.Join(dir, "helper-proj") {
 		t.Fatalf("helper workspace = %q (want ~ expanded)", helper.Workspace)
-	}
-	inherit, err := Load(path, "inherit")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if inherit.Workspace != filepath.Join(dir, "global") {
-		t.Fatalf("inherit workspace = %q", inherit.Workspace)
 	}
 
 	// FX_LARK_WORKSPACE beats the per-app workspace.
@@ -501,6 +488,55 @@ appSecret = "sec"
 	}
 	if helper.Workspace != filepath.Join(dir, "env") {
 		t.Fatalf("env workspace = %q", helper.Workspace)
+	}
+}
+
+func TestRemovedTopLevelKeysWarn(t *testing.T) {
+	clearEnv(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := writeConfig(t, home, `
+workspace = "~/old"
+statePath = "~/.fx-lark/state.json"
+admins = ["ou_old"]
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec"
+`)
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(cfg.Warnings, "\n")
+	for _, key := range []string{"workspace", "statePath", "admins"} {
+		if !strings.Contains(joined, `顶层 "`+key+`" 已移除`) {
+			t.Fatalf("warnings missing %q: %v", key, cfg.Warnings)
+		}
+	}
+	// The removed keys are ignored, not honored.
+	if cfg.Workspace == filepath.Join(home, "old") {
+		t.Fatalf("top-level workspace should be ignored, got %q", cfg.Workspace)
+	}
+	if cfg.StatePath != filepath.Join(home, ".fx-lark", "state.json") {
+		t.Fatalf("statePath = %q, want default", cfg.StatePath)
+	}
+	if got := cfg.AdminsForChat(""); len(got) != 0 {
+		t.Fatalf("top-level admins should be ignored, got %v", got)
+	}
+
+	// A clean config produces no warnings.
+	clean := writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec"
+`)
+	cfg, err = Load(clean, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Fatalf("clean config warnings = %v", cfg.Warnings)
 	}
 }
 

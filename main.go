@@ -105,14 +105,14 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     writePaths = ["~/project/src"]              # 可选；写文件进一步限制
     allowedDomains = ["example.com", "*.example.com"] # 可选；web_fetch 域名白名单
     deniedDomains = ["localhost", "*.internal"]
-    admins = ["ou_your_open_id"]               # 可选；管理员消息绕过限制
     sessionIdleTimeoutSec = 172800   # 可选；fx acp 空闲回收秒数，默认 2 天，0 关闭
 
     [apps.default]
     appId = "cli_xxx"
     appSecret = "..."
     domain = "feishu"                 # feishu | lark
-    workspace = "~/proj-default"      # 可选；覆盖顶层 workspace（FX_LARK_WORKSPACE 优先）
+    admins = ["ou_your_open_id"]      # 可选；管理员消息绕过限制
+    workspace = "~/proj-default"      # 可选；该应用的工作区（FX_LARK_WORKSPACE 优先）
     statePath = "~/.fx-lark/state-default.json" # 可选；该应用独立的会话绑定文件
     permissionMode = "auto"           # auto | ask | full-access
     groupPolicy = "mention"           # mention | open
@@ -133,7 +133,7 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     writePaths = ["~/project/src"]
     allowedDomains = ["docs.example.com"]
     deniedDomains = ["bad.example.com"]
-    admins = ["ou_your_open_id"]      # 覆盖 app/全局 admins；[] 关闭该群绕过
+    admins = ["ou_your_open_id"]      # 覆盖 app 级 admins；[] 关闭该群绕过
   permissionMode / groupPolicy / domain / workspace / statePath / system_prompt / groups 跟随各自 app 配置。
   groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略 / admins，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
@@ -408,7 +408,20 @@ func (o *commonFlags) parse(fs *flag.FlagSet, args []string) error {
 }
 
 func (o *commonFlags) loadConfig() (*config.Config, error) {
-	return config.Load(o.config, o.larkAppID)
+	cfg, err := config.Load(o.config, o.larkAppID)
+	if err != nil {
+		return nil, err
+	}
+	printConfigWarnings(cfg, os.Stderr)
+	return cfg, nil
+}
+
+// printConfigWarnings surfaces migration notes from Load, such as removed
+// top-level keys that are now ignored.
+func printConfigWarnings(cfg *config.Config, stderr io.Writer) {
+	for _, warning := range cfg.Warnings {
+		fmt.Fprintf(stderr, "警告: %s\n", warning)
+	}
 }
 
 func newFlagSet(name, usage string, stderr io.Writer) *flag.FlagSet {
@@ -494,6 +507,7 @@ func resolveServeTargets(configPath, larkAppID string, stderr io.Writer) ([]serv
 			fmt.Fprintf(stderr, "跳过应用 %s: %v\n", name, err)
 			continue
 		}
+		printConfigWarnings(appCfg, stderr)
 		targets = append(targets, serveTarget{name: appCfg.AppName, cfg: appCfg})
 	}
 	if len(targets) == 0 {
