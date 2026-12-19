@@ -433,6 +433,7 @@ groupPolicy = "mention"
 admins = []
 
 # 传给 fx 的客户端系统提示词（完整内容，不是追加）；可自由修改或清空。
+# 各群的 groups.<chat_id>.system_prompt 会以追加语义拼接在本提示之后。
 # 清空后桥接不会附加任何默认客户端提示；fx 内置系统提示无法通过这里移除。
 # 多行使用 TOML 多行字符串。
 system_prompt = """
@@ -449,24 +450,28 @@ __SYSTEM_PROMPT__
 # 该表仅作占位和说明，不要在此处直接写字段。
 # 实际配置按 chat_id 新增子表，例如:
 #
+# 字段语义（重要）:
+#   system_prompt  追加语义 —— 拼接在 app 级 system_prompt 之后（app 在前、群在后，用空行分隔），不是覆盖
+#   其余全部字段    覆盖语义 —— 不写 = 继承 app 级 / 全局；写 [] = 清空对应的全局 / app 规则
+#
 # [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
 # system_prompt = """
-# 该群/单聊的追加系统提示（追加到 app 级 system_prompt 之后，不是覆盖）
+# 该群/单聊的追加系统提示（追加语义：与 app 级提示拼接，不是覆盖）
 # """
-# mcp = "all"                    # 覆盖全局 mcp；可取: all / none / a,b / all,-a
-# skills = "all"                 # 覆盖全局 skills；可取: all / none / a,b / all,-a
-# permissionMode = "auto"        # 覆盖 app 级 permissionMode；可取: auto / ask / full-access
-# groupPolicy = "mention"        # 覆盖 app 级 groupPolicy；可取: mention / open
-# allowedCommands = ["git *"]    # 覆盖全局 allowedCommands；[] 清空全局允许列表
-# deniedCommands = []            # 覆盖全局 deniedCommands；[] 清空全局拒绝列表
-# allowedTools = ["skill", "toolbox", "read_file"] # 覆盖全局 allowedTools；[] 清空
-# deniedTools = ["shell", "write_file", "edit_file"] # 覆盖全局 deniedTools；[] 清空
-# allowedPaths = ["~/project"]   # 覆盖全局 allowedPaths；[] 清空
-# deniedPaths = ["~/.fx"]        # 覆盖全局 deniedPaths；[] 清空
-# writePaths = ["~/project/src"] # 覆盖全局 writePaths；[] 清空
-# allowedDomains = ["example.com"] # 覆盖全局 allowedDomains；[] 清空
-# deniedDomains = ["localhost"]  # 覆盖全局 deniedDomains；[] 清空
-# admins = ["ou_xxxxxxxx"]       # 覆盖 app/全局 admins；[] 关闭该群的管理员绕过
+# mcp = "all"                    # 覆盖语义：覆盖全局 mcp，不写继承；可取: all / none / a,b / all,-a
+# skills = "all"                 # 覆盖语义：覆盖全局 skills，不写继承；可取: all / none / a,b / all,-a
+# permissionMode = "auto"        # 覆盖语义：覆盖 app 级 permissionMode，不写继承；可取: auto / ask / full-access
+# groupPolicy = "mention"        # 覆盖语义：覆盖 app 级 groupPolicy，不写继承；可取: mention / open
+# allowedCommands = ["git *"]    # 覆盖语义：覆盖全局 allowedCommands，不写继承；[] 清空全局允许列表
+# deniedCommands = []            # 覆盖语义：覆盖全局 deniedCommands，不写继承；[] 清空全局拒绝列表
+# allowedTools = ["skill", "toolbox", "read_file"] # 覆盖语义：覆盖全局 allowedTools，不写继承；[] 清空
+# deniedTools = ["shell", "write_file", "edit_file"] # 覆盖语义：覆盖全局 deniedTools，不写继承；[] 清空
+# allowedPaths = ["~/project"]   # 覆盖语义：覆盖全局 allowedPaths，不写继承；[] 清空
+# deniedPaths = ["~/.fx"]        # 覆盖语义：覆盖全局 deniedPaths，不写继承；[] 清空
+# writePaths = ["~/project/src"] # 覆盖语义：覆盖全局 writePaths，不写继承；[] 清空
+# allowedDomains = ["example.com"] # 覆盖语义：覆盖全局 allowedDomains，不写继承；[] 清空
+# deniedDomains = ["localhost"]  # 覆盖语义：覆盖全局 deniedDomains，不写继承；[] 清空
+# admins = ["ou_xxxxxxxx"]       # 覆盖语义：覆盖 app 级 admins，不写继承；[] 关闭该群的管理员绕过
 #
 # 严格隔离示例:
 # [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
@@ -481,6 +486,7 @@ __SYSTEM_PROMPT__
 # deniedDomains = ["localhost", "127.0.0.1", "*.internal"]
 # allowedCommands = ["curl *"]
 # deniedCommands = []
+# 注意: group 的 system_prompt 是追加语义，上面这段提示仍会拼接在 app 级提示之后。
 `
 
 // WriteTemplate writes a fully commented config.toml template containing every
