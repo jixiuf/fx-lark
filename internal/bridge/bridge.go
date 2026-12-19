@@ -73,6 +73,15 @@ type conversation struct {
 	sess     *fxsession.Session
 	jobs     chan job
 
+	// activeRep is the streaming reply of the running turn, stored by
+	// processPrompt so a steered message can append its receipt onto the card
+	// the user is already watching; nil when no turn is streaming.
+	activeRep atomic.Pointer[reply.Reply]
+	// steeredMsgs holds the message ids steered into the running turn; each
+	// gets a short completion reply when the turn ends. Guarded by steeredMu.
+	steeredMu   sync.Mutex
+	steeredMsgs []string
+
 	// lastActivity is the time of the last user-driven job (prompt, /new,
 	// /workspace). Guarded by the bridge mutex; idle reaping uses it.
 	lastActivity time.Time
@@ -798,11 +807,19 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		textOnly := msg.MsgType == "text" && len(feishu.ExtractImageKeys(msg)) == 0 && len(feishu.ExtractFileRefs(msg)) == 0
 		switch nextTurnAction(b.effectiveQueuePolicy(msg.ChatID), textOnly, len(conv.jobs) == 0) {
 		case "steer":
+			conv.addSteered(msg.MessageID)
 			if conv.sess.Steer(text) {
-				b.replyText(msg.MessageID, "已转达给正在进行的处理（当前回合会吸收这条消息）。")
+				// Surface the new message on the card the user is already
+				// watching; the turn absorbs it at its next step boundary.
+				if rep := conv.activeRep.Load(); rep != nil {
+					rep.Append("\n\n↩️ 收到新消息，已并入当前处理：" + truncateRunes(text, 200))
+				}
 				return
 			}
-			// The turn just ended: fall through to a normal new turn.
+			// The turn just ended (fx will run the steered text as the next
+			// turn itself): drop the marker and fall through to a normal new
+			// turn through the queue.
+			conv.removeSteered(msg.MessageID)
 		case "interrupt":
 			if old := conv.replyTarget(); old != "" && old != msg.MessageID {
 				b.replyText(old, "已被新消息打断，正在处理最新消息。")
@@ -814,6 +831,36 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	}
 	b.enqueuePlanChange(conv, plan, msg)
 	b.enqueue(conv, job{kind: jobPrompt, msg: msg, text: text})
+}
+
+// addSteered records a message id that was steered into the running turn.
+func (c *conversation) addSteered(msgID string) {
+	c.steeredMu.Lock()
+	c.steeredMsgs = append(c.steeredMsgs, msgID)
+	c.steeredMu.Unlock()
+}
+
+// removeSteered drops a message id from the steered list (the turn ended
+// before fx accepted the steer).
+func (c *conversation) removeSteered(msgID string) {
+	c.steeredMu.Lock()
+	kept := c.steeredMsgs[:0]
+	for _, id := range c.steeredMsgs {
+		if id != msgID {
+			kept = append(kept, id)
+		}
+	}
+	c.steeredMsgs = kept
+	c.steeredMu.Unlock()
+}
+
+// takeSteered drains the steered message ids of the running turn.
+func (c *conversation) takeSteered() []string {
+	c.steeredMu.Lock()
+	ids := c.steeredMsgs
+	c.steeredMsgs = nil
+	c.steeredMu.Unlock()
+	return ids
 }
 
 // enqueuePlanChange queues a capability-plan switch when the message sender's
@@ -1643,6 +1690,23 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	runID := fmt.Sprintf("%d", time.Now().UnixNano())
 	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.replyInThread(ctx, msg), b.logger.Printf)
 	rep.Start(ctx)
+	conv.activeRep.Store(rep)
+	// Steered messages are answered here (and the streaming card cleared) when
+	// this turn ends, whatever the outcome.
+	turnOutcome := ""
+	defer func() {
+		conv.activeRep.Store(nil)
+		steered := conv.takeSteered()
+		for _, id := range steered {
+			if turnOutcome == "ok" {
+				// A ✅ reaction marks the steered message as processed; the
+				// result lives in the reply above.
+				b.reactMessage(id, "DONE")
+			} else {
+				b.replyText(id, "本轮处理已结束，这条转达的消息可能未完成，需要时请重新发送。")
+			}
+		}
+	}()
 
 	workspace := b.conversationWorkspace(conv)
 	promptText, att := b.buildPrompt(ctx, workspace, msg, text)
@@ -1678,17 +1742,21 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 
 	if err != nil {
 		if ctx.Err() != nil {
+			turnOutcome = "stopped"
 			rep.Finish(finishCtx, "", card.StatusStopped, "")
 			return
 		}
+		turnOutcome = "failed"
 		b.logger.Printf("[%s] prompt failed: %v", conv.key, err)
 		rep.Finish(finishCtx, "", card.StatusFailed, err.Error())
 		return
 	}
 	switch result.StopReason {
 	case "cancelled":
+		turnOutcome = "stopped"
 		rep.Finish(finishCtx, "", card.StatusStopped, "")
 	case "end_turn", "max_tokens", "":
+		turnOutcome = "ok"
 		if hint := b.topicHint(msg); hint != "" {
 			rep.Append("\n\n" + hint)
 		}
@@ -1697,6 +1765,7 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 		}
 		rep.Finish(finishCtx, "", card.StatusDone, "")
 	default:
+		turnOutcome = "failed"
 		rep.Finish(finishCtx, "", card.StatusFailed, "停止原因: "+result.StopReason)
 	}
 }
@@ -2144,6 +2213,11 @@ func (b *Bridge) reactReceived(messageID string) {
 	if emoji == "" || strings.EqualFold(emoji, "none") || strings.EqualFold(emoji, "off") {
 		return
 	}
+	b.reactMessage(messageID, emoji)
+}
+
+// reactMessage adds one emoji reaction to a message, fire-and-forget.
+func (b *Bridge) reactMessage(messageID, emoji string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
