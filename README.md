@@ -162,6 +162,7 @@ system_prompt = ""
 | `sessionIdleTimeoutSec` | `172800` | fx acp 会话空闲回收秒数（默认 2 天）；超时自动关闭进程，下次消息新建会话；`0` 关闭；可用环境变量 `FX_LARK_SESSION_IDLE_TIMEOUT_SEC` |
 | `sessionMode` | `topic` | `topic` / `shared` | 会话组织方式：`topic`=每次 @ 创建新话题会话（非 @ 消息进共享会话）；`shared`=所有消息共享一个 fx 会话（`/new` 重置，不创建话题）。群聊和单聊均可配置；`/mode` 命令持久化优先于配置 |
 | `sessionGapAskSec` | `600` | 整数秒 / `0` | 共享会话间隔询问：新消息距上次处理超过该秒数时，先用 ask_user 卡片询问是否开启新会话；仅作用于共享会话（单聊普通消息、群聊 `shared` 模式），`0` 关闭 |
+| `sessionGapAutoReset` | `false` | `true` / `false` | 距上一条消息超过 `sessionGapAskSec` 时是否自动开启新会话：`false`=ask_user 卡片询问（默认），`true`=自动重置并在回复中注明，不询问 |
 | `fxBin` | `fx` | fx 可执行文件路径 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
 | `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
@@ -192,6 +193,7 @@ system_prompt = ""
 | `ignoreMessagePatterns` | 字符串数组 / `[]` | 覆盖 app 级消息忽略模式（通配符匹配整条消息文本，命中即静默忽略）；未写继承，显式 `[]` 关闭该群的消息忽略 |
 | `sessionMode` | `topic` / `shared` | 覆盖全局会话模式（群聊与单聊均可）；未写继承，`/mode` 命令持久化优先 |
 | `sessionGapAskSec` | 整数秒 / `0` | 覆盖全局共享会话间隔询问秒数；未写继承，`0` 关闭询问 |
+| `sessionGapAutoReset` | `true` / `false` | 覆盖全局自动重置开关；未写继承 |
 
 关于“两层”系统提示词：
 
@@ -466,7 +468,7 @@ fx 内置的 `ask_user_question` 在 ACP 模式下不可用，因此桥接在进
   - 群级：`/reply group mention|always|default`，或助手调用 `set_reply_mode`（scope=group）。**持久化**（`replymodes.toml`，重启保留）并**同时调整该群生效的 groupPolicy**：mention=整个群仅 @ 才回、always=回复所有消息；所有话题默认继承群级。仅管理员可调整。
   - `/reply` 查看当前模式；`/status` 的「回复模式」同时显示话题级与群级。
 - 单聊（p2p）：普通消息走共享会话（`p2p:<sender_open_id>`），直到 `/new`；在单聊里**主动 @ 助手**会开启全新会话并创建话题（`p2p:<sender>:thread:<message_id>`），在该话题内引用/回复即可延续上下文，各话题之间、话题与共享会话互不影响；机器人回复末尾会附提示。
-- **整群共享会话模式**：`sessionMode = "shared"`（配置，全局或按 `chat_id` 覆盖）或管理员 `/mode shared` 切换——即 p2p 方式：所有消息（@ 与否）共享同一上下文，`/new` 重置，机器人不再创建话题；`/mode topic` 切回话题模式，`/mode` 查看当前模式。**间隔询问**：新消息距上次处理的消息超过 `sessionGapAskSec`（默认 600 秒，`0` 关闭；单聊普通消息同样生效）时，机器人先用 ask_user 卡片询问是否开启新会话（超时或取消按“继续当前会话”处理，`/new` 会重置计时）。
+- **整群共享会话模式**：`sessionMode = "shared"`（配置，全局或按 `chat_id` 覆盖）或管理员 `/mode shared` 切换——即 p2p 方式：所有消息（@ 与否）共享同一上下文，`/new` 重置，机器人不再创建话题；`/mode topic` 切回话题模式，`/mode` 查看当前模式。**间隔处理**：新消息距上次处理的消息超过 `sessionGapAskSec`（默认 600 秒，`0` 关闭；单聊普通消息同样生效）时，按 `sessionGapAutoReset` 自动开启新会话（回复注明“已自动开启新会话”）或先用 ask_user 卡片询问（超时或取消按“继续当前会话”处理，`/new` 会重置计时）。
 - 前提：`groupPolicy = "mention"` 时以上规则才生效；“话题内免 @”仅对该机器人已参与过的话题生效（避免响应群里所有无关话题）。
 
 ### 机器人（自动化）发来的消息

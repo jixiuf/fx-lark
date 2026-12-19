@@ -600,6 +600,7 @@ func TestSessionModeAndGapConfig(t *testing.T) {
 	path := writeConfig(t, home, `
 sessionMode = "shared"
 sessionGapAskSec = 120
+sessionGapAutoReset = true
 
 [apps.default]
 appId = "cli_default"
@@ -608,6 +609,7 @@ appSecret = "sec_default"
 [apps.default.groups.oc_g]
 sessionMode = "topic"
 sessionGapAskSec = 0
+sessionGapAutoReset = false
 
 [apps.default.groups.oc_p2p]
 sessionGapAskSec = 30
@@ -630,6 +632,15 @@ sessionGapAskSec = 30
 	}
 	if got := cfg.SessionGapAskSecForChat("oc_unknown"); got != 120 {
 		t.Fatalf("global gap = %d", got)
+	}
+	if !cfg.SessionGapAutoResetForChat("oc_unknown") {
+		t.Fatal("global sessionGapAutoReset = false, want true")
+	}
+	if cfg.SessionGapAutoResetForChat("oc_g") {
+		t.Fatal("group sessionGapAutoReset override = true, want false")
+	}
+	if cfg.SessionGapAutoResetForChat("oc_p2p") == false {
+		t.Fatal("inherited sessionGapAutoReset = false, want global true")
 	}
 }
 

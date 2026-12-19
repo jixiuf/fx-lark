@@ -862,38 +862,38 @@ func TestGroupSharedSessionMode(t *testing.T) {
 	}
 }
 
-// TestSessionGapAskNeeded: the session-gap prompt fires on chat-wide shared
-// sessions — p2p plain messages and group shared mode — after the configured
-// gap; topic sessions and gapSec=0 never ask.
-func TestSessionGapAskNeeded(t *testing.T) {
+// TestSessionGapExceeded: the gap trigger fires on chat-wide shared sessions
+// — p2p plain messages and group shared mode — after the configured gap;
+// topic sessions and gapSec=0 never trigger it.
+func TestSessionGapExceeded(t *testing.T) {
 	b, _ := gateBridge(t)
 	gmsg := groupMsg("om_gap", "user", "ou_alice", nil, "继续")
 
-	// Group topic mode never asks, even with an old watermark.
+	// Group topic mode never triggers, even with an old watermark.
 	gconv := &conversation{key: "group:oc_g", chatID: "oc_g"}
 	if err := b.store.Set("group:oc_g", state.Conversation{LastMsgID: "om_old", LastMsgAt: time.Now().Add(-11 * time.Minute).UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	if b.sessionGapAskNeeded(gconv, gmsg) {
-		t.Fatal("group topic mode should never ask")
+	if b.sessionGapExceeded(gconv, gmsg) {
+		t.Fatal("group topic mode should never trigger")
 	}
 
-	// Group shared mode asks after the configured gap.
+	// Group shared mode triggers after the configured gap.
 	if err := b.replyModes.SetSessionMode("oc_g", "shared"); err != nil {
 		t.Fatal(err)
 	}
-	if !b.sessionGapAskNeeded(gconv, gmsg) {
-		t.Fatal("10min+ gap in shared mode should ask")
+	if !b.sessionGapExceeded(gconv, gmsg) {
+		t.Fatal("10min+ gap in shared mode should trigger")
 	}
 	// gapSec=0 disables.
 	zero := 0
 	b.cfg.SessionGapAskSec = &zero
-	if b.sessionGapAskNeeded(gconv, gmsg) {
-		t.Fatal("gapSec=0 should disable the ask")
+	if b.sessionGapExceeded(gconv, gmsg) {
+		t.Fatal("gapSec=0 should disable the trigger")
 	}
 	b.cfg.SessionGapAskSec = nil
 
-	// p2p: plain messages use the shared session and ask after the gap.
+	// p2p: plain messages use the shared session and trigger after the gap.
 	pconv := &conversation{key: "p2p:ou_owner", chatID: "oc_p2p_chat"}
 	pmsg := &feishu.Message{
 		MessageID: "om_p2p_gap", ChatID: "oc_p2p_chat", ChatType: "p2p",
@@ -902,19 +902,19 @@ func TestSessionGapAskNeeded(t *testing.T) {
 	if err := b.store.Set("p2p:ou_owner", state.Conversation{LastMsgID: "om_p0", LastMsgAt: time.Now().UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	if b.sessionGapAskNeeded(pconv, pmsg) {
-		t.Fatal("recent p2p turn should not ask")
+	if b.sessionGapExceeded(pconv, pmsg) {
+		t.Fatal("recent p2p turn should not trigger")
 	}
 	if err := b.store.Set("p2p:ou_owner", state.Conversation{LastMsgID: "om_p0", LastMsgAt: time.Now().Add(-11 * time.Minute).UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	if !b.sessionGapAskNeeded(pconv, pmsg) {
-		t.Fatal("p2p 10min+ gap should ask")
+	if !b.sessionGapExceeded(pconv, pmsg) {
+		t.Fatal("p2p 10min+ gap should trigger")
 	}
-	// Topic sessions are isolated and never ask.
+	// Topic sessions are isolated and never trigger.
 	tconv := &conversation{key: "p2p:ou_owner:thread:om_root"}
-	if b.sessionGapAskNeeded(tconv, pmsg) {
-		t.Fatal("topic sessions should never ask")
+	if b.sessionGapExceeded(tconv, pmsg) {
+		t.Fatal("topic sessions should never trigger")
 	}
 }
 

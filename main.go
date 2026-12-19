@@ -112,6 +112,7 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     sessionIdleTimeoutSec = 172800   # 可选；fx acp 空闲回收秒数，默认 2 天，0 关闭
     sessionMode = "topic"            # 可选；topic | shared，@ 是否创建话题会话的默认值（groups.<chat_id> 可覆盖）
     sessionGapAskSec = 600           # 可选；共享会话间隔询问秒数，默认 600，0 关闭
+    sessionGapAutoReset = false      # 可选；超过间隔时 true=自动开启新会话，false=ask_user 询问
 
     [apps.default]
     appId = "cli_xxx"
@@ -143,9 +144,10 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     admins = ["ou_your_open_id"]      # 覆盖 app 级 admins；[] 关闭该群绕过
     sessionMode = "shared"            # 覆盖全局 sessionMode；topic | shared，留空继承
     sessionGapAskSec = 300            # 覆盖全局 sessionGapAskSec；0 关闭询问
+    sessionGapAutoReset = true        # 覆盖全局；true 超间隔自动开新会话，false 询问
     ignoreMessagePatterns = ["签到*", "ok"] # 覆盖 app 级忽略模式；[] 关闭该群忽略
   permissionMode / groupPolicy / domain / workspace / statePath / system_prompt / groups 跟随各自 app 配置。
-  groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略 / admins / ignoreMessagePatterns / sessionMode / sessionGapAskSec，并追加 system_prompt。
+  groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略 / admins / ignoreMessagePatterns / sessionMode / sessionGapAskSec / sessionGapAutoReset，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
   groups 中留空的字段继承 app / 全局配置；其他未写字段同样继承。
   mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a；只能通过 config.toml 配置。

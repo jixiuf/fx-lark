@@ -1457,12 +1457,11 @@ func (b *Bridge) replyTextAuto(ctx context.Context, msg *feishu.Message, text st
 	b.replyText(msg.MessageID, text)
 }
 
-// sessionGapAskNeeded reports whether a turn should first ask the user
-// whether to start a new fx session: only on chat-wide shared sessions — p2p
-// plain-message sessions and group shared mode — and only when the previous
-// processed message is older than the configured gap (sessionGapAskSec; 0
-// disables). Topic sessions are isolated and never ask.
-func (b *Bridge) sessionGapAskNeeded(conv *conversation, msg *feishu.Message) bool {
+// sessionGapExceeded reports whether a turn follows a gap longer than the
+// configured sessionGapAskSec on a chat-wide shared session — p2p plain
+// message sessions and group shared mode. Topic sessions are isolated and
+// never trigger it.
+func (b *Bridge) sessionGapExceeded(conv *conversation, msg *feishu.Message) bool {
 	if msg == nil || strings.Contains(conv.key, ":thread:") {
 		return false
 	}
@@ -1537,11 +1536,19 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	defer conv.setReplyTarget("")
 	defer b.cancelPendingForConversation(conv.key, "已结束")
 
-	// A shared-session turn after a long gap first asks whether to start a
-	// fresh fx session, so unrelated follow-ups do not silently inherit stale
-	// context.
-	if b.sessionGapAskNeeded(conv, msg) {
-		if b.askSessionGap(ctx, conv, msg) {
+	// A shared-session turn after a long gap starts a fresh fx session —
+	// automatically when sessionGapAutoReset is set, otherwise after the
+	// user confirms via the ask_user card — so unrelated follow-ups do not
+	// silently inherit stale context.
+	autoResetNote := ""
+	if b.sessionGapExceeded(conv, msg) {
+		if b.cfg.SessionGapAutoResetForChat(msg.ChatID) {
+			if err := b.resetConversationSession(conv); err != nil {
+				b.logger.Printf("[%s] auto-reset fx session after gap failed: %v", conv.key, err)
+			} else {
+				autoResetNote = fmt.Sprintf("\n\n🔄 已自动开启新会话（距上一条消息超过 %s）。", gapHumanized(b.cfg.SessionGapAskSecForChat(msg.ChatID)))
+			}
+		} else if b.askSessionGap(ctx, conv, msg) {
 			if err := b.resetConversationSession(conv); err != nil {
 				b.logger.Printf("[%s] reset fx session after gap prompt failed: %v", conv.key, err)
 			}
@@ -1599,6 +1606,9 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	case "end_turn", "max_tokens", "":
 		if hint := b.topicHint(msg); hint != "" {
 			rep.Append("\n\n" + hint)
+		}
+		if autoResetNote != "" {
+			rep.Append(autoResetNote)
 		}
 		rep.Finish(finishCtx, "", card.StatusDone, "")
 	default:
@@ -2172,7 +2182,7 @@ const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建�
 /workspace <目录> — 切换工作区（会重置当前会话）
 /reply [always|mention|default] — 切换当前话题回复模式（内存内有效）
 /reply group [always|mention|default] — 切换整个群（持久化，管理员）
-/mode [topic|shared] — 切换会话模式（群聊需管理员；单聊可直接切换，持久化）：topic=@ 创建新话题会话（默认）；shared=所有消息共享一个会话，/new 重置，间隔超过 sessionGapAskSec 的新消息先询问是否开新会话
+/mode [topic|shared] — 切换会话模式（群聊需管理员；单聊可直接切换，持久化）：topic=@ 创建新话题会话（默认）；shared=所有消息共享一个会话，/new 重置，间隔超过 sessionGapAskSec 的新消息按 sessionGapAutoReset 自动开新会话或先询问
 /help — 显示帮助
 
 群聊上下文规则：

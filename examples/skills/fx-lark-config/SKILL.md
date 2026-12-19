@@ -99,6 +99,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 | `sessionIdleTimeoutSec` | `172800` | 正整数 | fx acp 空闲回收秒数；`0` 关闭 |
 | `sessionMode` | `"topic"` | `"topic"` / `"shared"` | 会话组织方式：`topic`=@ 创建新话题会话（非 @ 进共享会话）；`shared`=所有消息共享一个会话（`/new` 重置）；群聊和单聊均可配置，`/mode` 命令持久化优先 |
 | `sessionGapAskSec` | `600` | 整数秒 / `0` | 共享会话间隔询问秒数（单聊普通消息、群聊 `shared` 模式生效）：超过该间隔先用 ask_user 卡片询问是否开新会话；`0` 关闭 |
+| `sessionGapAutoReset` | `false` | `true` / `false` | 超过 `sessionGapAskSec` 时是否自动开启新会话：`false`=卡片询问（默认），`true`=自动重置并注明，不询问 |
 | `debug` | `false` | `true` / `false` | 打印 ACP/fx stderr 调试日志 |
 
 > 顶层 `workspace` / `statePath` / `admins` 已移除：分别写在 `[apps.<名称>]` 的 `workspace` / `statePath` / `admins`。旧配置里出现这些顶层键会被忽略并在启动时提示迁移。
@@ -160,7 +161,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 - `allowedCommands`、`deniedCommands`、`allowedTools`、`deniedTools`、`allowedPaths`、`deniedPaths`、`writePaths`、`allowedDomains`、`deniedDomains`：覆盖全局同名数组；**不写 = 继承，写 `[]` = 清空全局规则**。
 - `admins`：覆盖 app 级管理员；**不写 = 继承 app，写 `[]` = 该群关闭管理员绕过**（即使发送者是 app 管理员，也按该群的受限能力运行）。
 - `ignoreMessagePatterns`：覆盖 app 级消息忽略模式；**不写 = 继承 app，写 `[]` = 该群关闭消息忽略**。模式支持 `*`（任意字符）/ `?`（单字符），不区分大小写，匹配整条消息文本；命中即静默忽略（不回复、不加表情回执、不进会话），管理员消息同样被忽略，且会遮蔽同文本的斜杠命令。
-- `sessionMode`、`sessionGapAskSec`：覆盖全局会话模式（`topic`/`shared`）与共享会话间隔询问秒数；**不写 = 继承全局，`/mode` 命令持久化优先于配置**（群聊切换需管理员，单聊可直接切换）。
+- `sessionMode`、`sessionGapAskSec`、`sessionGapAutoReset`：覆盖全局会话模式（`topic`/`shared`）、共享会话间隔询问秒数与自动重置开关；**不写 = 继承全局，`/mode` 命令持久化优先于配置**（群聊切换需管理员，单聊可直接切换）。
 - `chat_id` 是 `oc_` 开头；群聊和与机器人的单聊（p2p）都适用。
 
 ### 管理员绕过 `admins`

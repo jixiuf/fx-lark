@@ -38,7 +38,7 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"mcp", "skills", "allowedCommands", "deniedCommands",
 		"allowedTools", "deniedTools", "allowedPaths", "deniedPaths", "writePaths",
 		"allowedDomains", "deniedDomains", "fxBin", "debug",
-		"sessionMode", "sessionGapAskSec",
+		"sessionMode", "sessionGapAskSec", "sessionGapAutoReset",
 	} {
 		if _, ok := parsed[key]; !ok {
 			t.Fatalf("template missing top-level field %q:\n%s", key, raw)
@@ -111,8 +111,10 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"ignoreMessagePatterns = []",
 		"sessionMode = \"topic\"",
 		"sessionGapAskSec = 600",
+		"sessionGapAutoReset = false",
 		"# sessionMode = \"shared\"         # 覆盖语义：覆盖全局 sessionMode，不写继承；可取: topic / shared",
 		"# sessionGapAskSec = 300         # 覆盖语义：覆盖全局 sessionGapAskSec，不写继承；0 关闭询问",
+		"# sessionGapAutoReset = true     # 覆盖语义：覆盖全局 sessionGapAutoReset，不写继承；true 自动开启新会话，false 询问",
 		"# allowedCommands = [\"curl *\"]",
 	} {
 		if !strings.Contains(text, want) {

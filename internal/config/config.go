@@ -43,6 +43,9 @@ type GroupConfig struct {
 	// SessionGapAskSec overrides the shared-session gap-ask threshold (see
 	// Config.SessionGapAskSec). nil inherits; 0 disables the prompt.
 	SessionGapAskSec *int `toml:"sessionGapAskSec,omitempty"`
+	// SessionGapAutoReset overrides the global sessionGapAutoReset for this
+	// chat. nil inherits.
+	SessionGapAutoReset *bool `toml:"sessionGapAutoReset,omitempty"`
 }
 
 // AppConfig is one Feishu/Lark application entry under "apps" in config.toml.
@@ -99,7 +102,11 @@ type Config struct {
 	// SessionGapAskSec is the shared-session gap-ask threshold in seconds
 	// (default 600 = 10 minutes; 0 disables the ask); SessionGapAskSecForChat
 	// applies group overrides.
-	SessionGapAskSec      *int   `toml:"sessionGapAskSec,omitempty"`
+	SessionGapAskSec *int `toml:"sessionGapAskSec,omitempty"`
+	// SessionGapAutoReset starts a fresh fx session automatically (without
+	// the ask_user prompt) when a shared-session turn follows a gap longer
+	// than sessionGapAskSec; false (default) asks the user first.
+	SessionGapAutoReset   bool   `toml:"sessionGapAutoReset,omitempty"`
 	SessionIdleTimeoutSec *int   `toml:"sessionIdleTimeoutSec,omitempty"`
 	FXBin                 string `toml:"fxBin"`
 	Debug                 bool   `toml:"debug,omitempty"`
@@ -233,6 +240,16 @@ func (c *Config) SessionGapAskSecForChat(chatID string) int {
 		return *c.SessionGapAskSec
 	}
 	return 600
+}
+
+// SessionGapAutoResetForChat reports whether a shared-session gap restarts
+// the fx session automatically (true) or asks the user first (false). A group
+// override wins over the global setting.
+func (c *Config) SessionGapAutoResetForChat(chatID string) bool {
+	if group := c.GroupConfigForChat(chatID); group.SessionGapAutoReset != nil {
+		return *group.SessionGapAutoReset
+	}
+	return c.SessionGapAutoReset
 }
 
 // AllowedCommandsForChat returns the effective shell command allowlist.
@@ -466,6 +483,11 @@ sessionMode = "topic"
 # （单聊普通消息、群聊 shared 模式），话题会话不询问。
 sessionGapAskSec = 600
 
+# 距上一条消息超过 sessionGapAskSec 时，是否自动开启新会话:
+#   false = 用 ask_user 卡片询问（默认）
+#   true  = 自动重置 fx 会话，不询问
+sessionGapAutoReset = false
+
 # fx 可执行文件路径；默认 "fx"。
 fxBin = "fx"
 
@@ -561,6 +583,7 @@ __SYSTEM_PROMPT__
 # ignoreMessagePatterns = ["签到*", "ok"] # 覆盖语义：覆盖 app 级忽略模式，不写继承；[] 关闭该群的消息忽略
 # sessionMode = "shared"         # 覆盖语义：覆盖全局 sessionMode，不写继承；可取: topic / shared
 # sessionGapAskSec = 300         # 覆盖语义：覆盖全局 sessionGapAskSec，不写继承；0 关闭询问
+# sessionGapAutoReset = true     # 覆盖语义：覆盖全局 sessionGapAutoReset，不写继承；true 自动开启新会话，false 询问
 #
 # 严格隔离示例:
 # [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
@@ -990,6 +1013,7 @@ func normalizeGroupPolicy(group GroupConfig) (GroupConfig, error) {
 		IgnoreMessagePatterns: ignoreMessagePatterns,
 		SessionMode:           strings.TrimSpace(group.SessionMode),
 		SessionGapAskSec:      group.SessionGapAskSec,
+		SessionGapAutoReset:   group.SessionGapAutoReset,
 	}, nil
 }
 
