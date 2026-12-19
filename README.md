@@ -33,7 +33,7 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 
 | 场景 | 会话 key |
 | --- | --- |
-| 单聊 | `p2p:<sender_open_id>` |
+| 单聊 | `p2p:<sender_open_id>`；单聊里 @机器人 的顶层消息与其话题/回复串为 `p2p:<sender_open_id>:thread:<message_id / root_id>` |
 | 群聊普通消息（未 @机器人，open 策略） | `group:<chat_id>` |
 | 群聊里 @机器人的顶层消息（潜在话题首句） | `group:<chat_id>:thread:<message_id>` |
 | 群聊话题 / 回复串 | `group:<chat_id>:thread:<thread_id / root_id / parent_id>` |
@@ -41,6 +41,8 @@ fx（本机 Agent，原生 Zig，走你已登录的模型）
 引用/回复消息：事件本身不包含被引用正文，只有 `parent_id` / `root_id`；桥接收到后调用飞书获取消息接口拉取被引用消息内容，并以 `[引用消息] ... [当前消息] ...` 的形式附在 prompt 前传给 fx（拉取失败时退回原消息文本），引用消息里的图片和文件也会一并拉取。
 
 话题根消息注入：话题形式群中，话题根消息的事件可能不带 `thread_id`/`root_id`/`parent_id`（会被归到群会话），而首条回复才带话题/根消息 ID 并创建话题会话。桥接在话题会话首轮会自动根据 `root_id`（或 `thread_id` 查询话题首条消息、`parent_id` 兜底）拉取并注入 `[话题根消息]`，已注入状态记录在 `state.json` 的 `topicRootId`，`/new` 后会重新注入。可通过日志 `inject topic root message ...` 观察。
+
+话题内补足上下文：话题会话每轮处理时，桥接会拉取该话题内「上次处理的消息之后」新产生的消息（mention-only 下未 @ 的闲聊、自动化通知等），剔除机器人自己的回复、话题根和被引用消息后，以 `[话题内未处理的消息]` 注入本轮 prompt（最多 20 条、约 6000 字符）。水位记录在 `state.json` 的 `lastTopicMsgID`，按成功处理的轮次推进；`/new` 重置会话但保留水位，重置后的第一轮会补足 `/new` 之后的增量。可通过日志 `inject N missed topic messages` 观察。
 
 消息上下文与卡片缓存：每条发给 fx 的 prompt 前会附带 `[飞书消息上下文]`，包含 `message_id`、`chat_id`、`chat_name`、`chat_mode`、`chat_type`、`sender_open_id`、`thread_id`、`root_id`、`parent_id`、`quoted_message_id`、`topic_root_id`，方便 fx 直接用这些 ID 调飞书接口或 lark-cli 拉上下文。桥接还会在内存中缓存自己发送的消息/卡片 `message_id -> 正文`；当用户引用机器人此前的回复卡片时，直接还原缓存的真实正文，而不是消息接口返回的“请升级至最新版本客户端”卡片占位。
 
@@ -158,6 +160,8 @@ system_prompt = ""
 | `allowedDomains` | `[]` | 可选 `web_fetch` 域名允许列表，支持 `*.example.com` |
 | `deniedDomains` | `[]` | 可选 `web_fetch` 域名拒绝列表；命中即拒绝，优先于 `allowedDomains` |
 | `sessionIdleTimeoutSec` | `172800` | fx acp 会话空闲回收秒数（默认 2 天）；超时自动关闭进程，下次消息新建会话；`0` 关闭；可用环境变量 `FX_LARK_SESSION_IDLE_TIMEOUT_SEC` |
+| `sessionMode` | `topic` | `topic` / `shared` | 会话组织方式：`topic`=每次 @ 创建新话题会话（非 @ 消息进共享会话）；`shared`=所有消息共享一个 fx 会话（`/new` 重置，不创建话题）。群聊和单聊均可配置；`/mode` 命令持久化优先于配置 |
+| `sessionGapAskSec` | `600` | 整数秒 / `0` | 共享会话间隔询问：新消息距上次处理超过该秒数时，先用 ask_user 卡片询问是否开启新会话；仅作用于共享会话（单聊普通消息、群聊 `shared` 模式），`0` 关闭 |
 | `fxBin` | `fx` | fx 可执行文件路径 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
 | `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
@@ -166,8 +170,9 @@ system_prompt = ""
 | `statePath`（app 内） | `~/.fx-lark/state.json`（多 app 自动隔离） | 该应用独立的会话绑定文件；`FX_LARK_STATE_PATH` 优先 |
 | `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto`（自动）/ `ask`（询问）/ `full-access`（完全权限） |
 | `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人：`mention`（必须 @）/ `open`（处理群里所有消息，需后台开通“获取群组中所有消息”权限） |
+| `ignoreMessagePatterns`（app 内） | `[]` | 消息忽略模式列表：`*` 任意字符、`?` 单字符，不区分大小写，匹配整条消息文本；命中任一模式的消息被静默忽略（不回复、不加表情回执、不进会话），群聊和单聊生效，管理员消息同样忽略。可在 `groups.<chat_id>` 覆盖，群级 `[]` 关闭 |
 | `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示。多行内容使用 TOML `"""..."""` |
-| `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 覆盖/追加配置。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头）**。支持字段：`system_prompt`（追加）、`mcp`、`skills`、`permissionMode`、`groupPolicy`、`allowedCommands`、`deniedCommands`、`allowedTools`、`deniedTools`、`allowedPaths`、`deniedPaths`、`writePaths`、`allowedDomains`、`deniedDomains`；未写或留空的字段继承 app / 全局配置 |
+| `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 覆盖/追加配置。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头）**。支持字段：`system_prompt`（追加）、`mcp`、`skills`、`permissionMode`、`groupPolicy`、`allowedCommands`、`deniedCommands`、`allowedTools`、`deniedTools`、`allowedPaths`、`deniedPaths`、`writePaths`、`allowedDomains`、`deniedDomains`、`ignoreMessagePatterns`、`sessionMode`、`sessionGapAskSec`；未写或留空的字段继承 app / 全局配置 |
 
 群级 `groups.<chat_id>` 可用字段汇总：
 
@@ -184,6 +189,9 @@ system_prompt = ""
 | `allowedPaths` / `deniedPaths` / `writePaths` | 字符串数组 / `[]` | 覆盖全局路径策略；未写继承全局，显式 `[]` 清空 |
 | `allowedDomains` / `deniedDomains` | 字符串数组 / `[]` | 覆盖全局 `web_fetch` 域名策略；未写继承全局，显式 `[]` 清空 |
 | `admins` | open_id 数组 / `[]` | 覆盖 app/全局管理员；未写继承，显式 `[]` 关闭该群的管理员绕过 |
+| `ignoreMessagePatterns` | 字符串数组 / `[]` | 覆盖 app 级消息忽略模式（通配符匹配整条消息文本，命中即静默忽略）；未写继承，显式 `[]` 关闭该群的消息忽略 |
+| `sessionMode` | `topic` / `shared` | 覆盖全局会话模式（群聊与单聊均可）；未写继承，`/mode` 命令持久化优先 |
+| `sessionGapAskSec` | 整数秒 / `0` | 覆盖全局共享会话间隔询问秒数；未写继承，`0` 关闭询问 |
 
 关于“两层”系统提示词：
 
@@ -263,8 +271,10 @@ fx-lark chat --to oc_xxxxxxxx --text "告警恢复"
 fx-lark chat --root om_xxxxxxxx --text "补充说明"
 # 话题根 ID 从哪拿：fx-lark topics 列出桥接绑定的所有话题（含表头）
 fx-lark topics
-# 把内容交给话题绑定的助手会话处理（先发内容，再触发助手）
-fx-lark chat --root om_xxxxxxxx --agent --text "分析刚才的告警"
+# 以另一个配置应用的机器人身份发送（alias 即 apps.<名称> 的 key），触发助手处理
+fx-lark chat --root om_xxx --sender public --text "分析刚才的告警"
+# 以某用户的身份发进话题（需该用户的 user_access_token）
+fx-lark chat --root om_xxx --sender ou_xxx --token "$USER_TOKEN" --text "以该用户身份发送"
 # 群内 @ 某人 / @ 所有人（文本消息用 <at> 标签，原样透传）
 fx-lark chat --to oc_xxxxxxxx --text '<at user_id="ou_xxxxxxxx"></at> 请查看'
 fx-lark chat --to oc_xxxxxxxx --text '<at user_id="all"></at> 全员注意'
@@ -276,10 +286,10 @@ echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
 
 - 目标三选一：`--to`（ou_/oc_）、`--root`（om_ 话题根消息 / omt_ 话题 ID，自动解析出根消息）、`--admin`（配置的 `admins` 列表逐个单聊）。
 - `--root` 的 om_ ID 来源：`fx-lark topics` 列出（来自 state.json 的 topicRootId，输出含表头）；或 `debug = true` 时消息日志的 `root=` 字段；或成员消息的 `[飞书消息上下文]` 中 `root_id` / `thread_id`。
-- **`--agent`（注入话题会话）**：`chat --root` 不带 `--agent` 时只是以机器人身份发通知，**不会触发助手**（飞书不会把机器人自己发的消息推回给机器人）。加 `--agent` 则先把内容以 `--lark-appid` 应用的机器人身份发到话题内作为提问记录，再在本进程内用**全新 fx 会话**触发助手处理，回复流式卡片跟随该消息；注入时会拉取话题根消息与线程内最近消息作为背景上下文。`--sender ou_xxx` 可指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 控制等待秒数（默认 600，超时退出会中断本轮）。命令会阻塞到本轮处理完成。全新会话与运行中的 serve **零共享**，不存在跨进程状态或 fx 会话并发问题；代价是不带话题内此前的 fx 对话上下文（背景靠拉取的话题消息），话题内成员的后续回复仍由归属 serve 的会话继续承接。
+- **`--sender`（以其他配置应用的机器人发送）**：取值为 `apps.<名称>` 的 key（如 `default`/`public`）、appId、或该应用机器人 open_id（`bot-info --all` 查看）。消息由那个应用的机器人真实发出，serve 收到的是 `sender_type=bot` 的消息并按正常逻辑处理（群聊 @ / 话题规则、能力计划按 chat 配置生效）——这是自动化触发助手的推荐方式，无需任何 token。该应用机器人必须在目标群里。`--sender ou_xxx` + `--token`（用户 `user_access_token`）可以人类用户身份发送，token 约 2 小时过期。两者都不带时以 `--lark-appid` 应用的机器人发送（不会触发助手）。
 - **多应用与状态文件隔离**：一台机器只运行一个 serve（有运行锁），它服务所有应用；**state 文件按应用隔离**——`default` 应用使用 `~/.fx-lark/state.json`，其他应用自动使用 `state-<应用名>.json`（同目录）；`[apps.<名称>].statePath` 可显式覆盖（`FX_LARK_STATE_PATH` 优先）。workspace 同样是 app 级：`[apps.<名称>].workspace`（`FX_LARK_WORKSPACE` 优先）。
 - 内容用 `--text` 提供；省略或为 `-` 时从 stdin 读取。
-- **群内 @**：文本消息用 `<at user_id="ou_xxx"></at>` @ 指定成员（填 open_id），`<at user_id="all"></at>` 为 @所有人（需在飞书开放平台给机器人开通相应权限）；标签原样透传，仅群聊有意义。
+- **群内 @**：文本消息用 `<at user_id="ou_xxx"></at>` @ 指定成员（填 open_id），`<at user_id="all"></at>` 为 @所有人（需在飞书开放平台给机器人开通相应权限）；标签原样透传，仅群聊有意义。`user_id` 也可以填已配置应用的别名（`default`/`public`）或 appId，发送时自动解析成该应用的机器人 open_id，例如 `<at user_id="default"></at>` 直接 @ 助手。
 - `--lark-appid` 选择 `apps` 中的应用；机器人需要相应消息权限（如 `im:message:send_as_bot`）。
 - 群级绕过授权（`scope=group` 的 request_bypass）也可以直接手写进 `~/.fx-lark/bypasses.toml`。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
@@ -437,20 +447,31 @@ fx 内置的 `ask_user_question` 在 ACP 模式下不可用，因此桥接在进
 | 命令 | 说明 |
 | --- | --- |
 | 直接发文字 | 发送给当前会话的 fx，队列串行处理 |
-| `/stop` | 停止当前正在运行的一轮（卡片上的「停止」按钮等效） |
+| `/stop` | 停止当前会话正在运行的一轮（卡片上的「停止」按钮等效）；在话题外发送时会停止同一群/单聊下所有正在处理的会话 |
 | `/new` | 结束当前 fx 会话并立即创建新会话，工作区回落到全局配置的 `workspace`，回复新会话 ID 和工作区 |
+| `/mode [topic\|shared]` | 切换群会话模式（管理员，持久化）：`topic`=每次 @ 新建话题会话（默认）；`shared`=整群共享一个会话（p2p 方式，`/new` 重置，间隔超 10 分钟先询问是否开新会话） |
 | `/status` | 查看会话 key、工作区、fx 会话 ID、模型、是否处理中/排队数 |
 | `/workspace <目录>` | 切换该飞书会话的工作区并重置会话 |
 | `/help` | 命令列表 |
 
-## 群聊上下文与话题
+## 上下文与话题（群聊 / 单聊）
 
 - **话题内回复不需要 @**：机器人回复后自动创建话题，在该话题内直接发言即可，上下文延续。
 - **引用/回复**机器人的消息：同样延续该会话上下文。
 - **直接 @** 机器人（不在话题/引用内）：开启**全新会话**并自动创建新话题；机器人回复末尾会附提示。
-- 需要明确开新话题：发 `/new` 后，在该话题内直接回复；或在飞书客户端“创建话题”后在该话题内 @ 机器人一次。
-- 单聊（p2p）：整个会话共享上下文，直到 `/new`，无需话题。
+- **@ 了别人则不打扰**：消息里 @ 了具体成员但不是本机器人（人或机器人发的都一样），机器人忽略该消息，即使话题已参与。
+- **需要明确开新话题**：发 `/new` 后，在该话题内直接回复；或在飞书客户端“创建话题”后在该话题内 @ 机器人一次。
+- **让机器人安静**：两级回复模式，话题继承群级。
+  - 话题级：`/reply mention`（仅 @ 才回）、`/reply always`（恢复）、`/reply default`（清除覆盖），内存内有效；也可让助手调用 `set_reply_mode` 工具（scope=topic）。
+  - 群级：`/reply group mention|always|default`，或助手调用 `set_reply_mode`（scope=group）。**持久化**（`replymodes.toml`，重启保留）并**同时调整该群生效的 groupPolicy**：mention=整个群仅 @ 才回、always=回复所有消息；所有话题默认继承群级。仅管理员可调整。
+  - `/reply` 查看当前模式；`/status` 的「回复模式」同时显示话题级与群级。
+- 单聊（p2p）：普通消息走共享会话（`p2p:<sender_open_id>`），直到 `/new`；在单聊里**主动 @ 助手**会开启全新会话并创建话题（`p2p:<sender>:thread:<message_id>`），在该话题内引用/回复即可延续上下文，各话题之间、话题与共享会话互不影响；机器人回复末尾会附提示。
+- **整群共享会话模式**：`sessionMode = "shared"`（配置，全局或按 `chat_id` 覆盖）或管理员 `/mode shared` 切换——即 p2p 方式：所有消息（@ 与否）共享同一上下文，`/new` 重置，机器人不再创建话题；`/mode topic` 切回话题模式，`/mode` 查看当前模式。**间隔询问**：新消息距上次处理的消息超过 `sessionGapAskSec`（默认 600 秒，`0` 关闭；单聊普通消息同样生效）时，机器人先用 ask_user 卡片询问是否开启新会话（超时或取消按“继续当前会话”处理，`/new` 会重置计时）。
 - 前提：`groupPolicy = "mention"` 时以上规则才生效；“话题内免 @”仅对该机器人已参与过的话题生效（避免响应群里所有无关话题）。
+
+### 机器人（自动化）发来的消息
+
+其他机器人/自动化（`sender_type = "bot"`）发进群或会话的消息与用户消息**遵守完全相同的规则**：@ 机器人才响应（或话题内免 @），@ 了别人则忽略——可以用另一个机器人在群里模拟正常人验证规则。用 `chat --sender <应用别名>` 发送时，消息文本里带 `<at user_id="default"></at>` 即可 @ 助手触发处理。
 
 ## 验证与测试
 

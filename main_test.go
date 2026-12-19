@@ -226,19 +226,21 @@ appSecret = "sec"
 	}
 }
 
-func TestChatAgentInjection(t *testing.T) {
+func TestChatSendToTopicWithSender(t *testing.T) {
 	t.Setenv("FX_LARK_CONFIG", "")
 	t.Setenv("FX_LARK_APP_ID", "")
 	t.Setenv("FX_LARK_APP_SECRET", "")
+	t.Setenv("FX_LARK_USER_TOKEN", "")
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
 	cfgContent := `
-admins = ["ou_admin"]
-fxBin = "` + filepath.Join(dir, "no-such-fx") + `"
-
 [apps.default]
 appId = "cli_default_app"
 appSecret = "sec_default"
+
+[apps.public]
+appId = "cli_public"
+appSecret = "sec_public"
 `
 	if err := os.WriteFile(configPath, []byte(cfgContent), 0o600); err != nil {
 		t.Fatal(err)
@@ -246,28 +248,36 @@ appSecret = "sec_default"
 
 	var mu sync.Mutex
 	replies := make([]string, 0)
+	auths := make([]string, 0)
+	bodies := make([]string, 0)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		auth := r.Header.Get("Authorization")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
-		case strings.HasSuffix(r.URL.Path, "/cardkit/v1/cards") && r.Method == http.MethodPost:
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"card_id": "card_1"}})
+			var req struct {
+				AppID string `json:"app_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			token := map[string]string{
+				"cli_default_app": "tok_default",
+				"cli_public":      "tok_public",
+			}[req.AppID]
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": token, "expire": 7200})
+		case strings.HasSuffix(r.URL.Path, "/bot/v3/info"):
+			openID := map[string]string{
+				"Bearer tok_default": "ou_bot_default",
+				"Bearer tok_public":  "ou_bot_public",
+			}[auth]
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "bot": map[string]any{"open_id": openID}})
 		case strings.HasSuffix(r.URL.Path, "/reply"):
 			replies = append(replies, r.URL.Path)
+			auths = append(auths, auth)
+			raw, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, string(raw))
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": "om_reply"}})
-		case strings.HasSuffix(r.URL.Path, "/im/v1/messages/om_root9"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{map[string]any{
-				"message_id": "om_root9", "chat_id": "oc_g1", "thread_id": "omt_t1", "msg_type": "text",
-				"body": map[string]any{"content": `{"text":"告警详情"}`},
-			}}}})
-		case r.URL.Query().Get("container_id_type") == "thread":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{
-				map[string]any{"message_id": "om_root9", "msg_type": "text", "body": map[string]any{"content": `{"text":"告警详情"}`}},
-				map[string]any{"message_id": "om_m2", "msg_type": "text", "body": map[string]any{"content": `{"text":"已定位"}`}},
-			}}})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 		}
@@ -275,31 +285,111 @@ appSecret = "sec_default"
 	defer srv.Close()
 	t.Setenv("FX_LARK_BASE_URL", srv.URL)
 
-	var out, errOut bytes.Buffer
-	code := run([]string{
-		"chat", "--config", configPath,
-		"--root", "om_root9", "--agent", "--text", "分析刚才的告警",
-	}, &out, &errOut)
-	if code != 0 {
-		t.Fatalf("code=%d stderr=%q", code, errOut.String())
-	}
-	if !strings.Contains(out.String(), "已注入话题会话") ||
-		!strings.Contains(out.String(), "处理完成") {
-		t.Fatalf("output = %q stderr = %q", out.String(), errOut.String())
-	}
-	// The prompt is posted first, then the response card follows it.
-	if len(replies) != 2 ||
-		!strings.HasSuffix(replies[0], "/im/v1/messages/om_root9/reply") ||
-		!strings.HasSuffix(replies[1], "/im/v1/messages/om_reply/reply") {
-		t.Fatalf("agent should post the prompt then stream the reply card into the thread: %v", replies)
+	runOK := func(sender, token string) (string, string) {
+		t.Helper()
+		args := []string{"chat", "--config", configPath, "--root", "om_root9", "--text", "分析刚才的告警"}
+		if sender != "" {
+			args = append(args, "--sender", sender)
+		}
+		if token != "" {
+			args = append(args, "--token", token)
+		}
+		var out, errOut bytes.Buffer
+		code := run(args, &out, &errOut)
+		if code != 0 {
+			t.Fatalf("sender=%q token=%q: code=%d stderr=%q", sender, token, code, errOut.String())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(replies) == 0 {
+			mu.Unlock()
+			t.Fatalf("sender=%q: no reply recorded", sender)
+		}
+		last := len(replies) - 1
+		path, auth, body := replies[last], auths[last], bodies[last]
+		if !strings.HasSuffix(path, "/im/v1/messages/om_root9/reply") {
+			mu.Unlock()
+			t.Fatalf("sender=%q: reply path = %q", sender, path)
+		}
+		return auth, body
 	}
 
-	// A root message the API cannot resolve fails clearly.
+	// App alias: the message goes out as that app's bot via its own tenant
+	// token; serve receives it as a bot-sender message.
+	auth, body := runOK("public", "")
+	if auth != "Bearer tok_public" {
+		t.Fatalf("alias sender auth = %q", auth)
+	}
+	if !strings.Contains(body, "分析刚才的告警") || strings.Contains(body, "【来自") {
+		t.Fatalf("content = %q", body)
+	}
+
+	// The selected app's own name works too.
+	if _, body := runOK("default", ""); !strings.Contains(body, "分析刚才的告警") {
+		t.Fatalf("default alias content = %q", body)
+	}
+
+	// A bot open_id from bot-info resolves through bot/v3/info.
+	auth, _ = runOK("ou_bot_public", "")
+	if auth != "Bearer tok_public" {
+		t.Fatalf("open_id sender auth = %q", auth)
+	}
+
+	// An unknown ou_ sender with a user token sends as that user.
+	auth, _ = runOK("ou_human", "ut_1")
+	if auth != "Bearer ut_1" {
+		t.Fatalf("user token sender auth = %q", auth)
+	}
+
+	// Alias + token together is a mistake: the alias already picks a bot.
+	var out, errOut bytes.Buffer
+	code := run([]string{"chat", "--config", configPath, "--root", "om_root9", "--sender", "public", "--token", "ut_1", "--text", "hi"}, &out, &errOut)
+	if code != 2 || !strings.Contains(errOut.String(), "省略 --token") {
+		t.Fatalf("alias with token code=%d stderr=%q", code, errOut.String())
+	}
+
+	// At-tag user_id may name a configured app; it resolves to that bot's
+	// open_id before sending.
 	out.Reset()
 	errOut.Reset()
-	code = run([]string{"chat", "--config", configPath, "--root", "om_unbound", "--agent", "--text", "hi"}, &out, &errOut)
-	if code != 1 || !strings.Contains(errOut.String(), "获取话题根消息") {
-		t.Fatalf("unresolvable root code=%d stderr=%q", code, errOut.String())
+	code = run([]string{
+		"chat", "--config", configPath, "--root", "om_root9", "--sender", "public",
+		"--text", `<at user_id="default"></at> 请查看`,
+	}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("at-tag alias code=%d stderr=%q", code, errOut.String())
+	}
+	mu.Lock()
+	last := len(replies) - 1
+	body = bodies[last]
+	mu.Unlock()
+	if !strings.Contains(body, "ou_bot_default") || strings.Contains(body, `user_id=\\\"default`) {
+		t.Fatalf("at-tag alias not resolved: %q", body)
+	}
+
+	// An at-tag naming nothing configured passes through verbatim (it may be
+	// an id fx-lark cannot resolve), with a note on stderr.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{
+		"chat", "--config", configPath, "--root", "om_root9",
+		"--text", `<at user_id="nope"></at> hi`,
+	}, &out, &errOut)
+	if code != 0 || !strings.Contains(errOut.String(), "保持原值") {
+		t.Fatalf("unknown at-tag app code=%d stderr=%q out=%q", code, errOut.String(), out.String())
+	}
+	mu.Lock()
+	if len(replies) == 0 || !strings.Contains(bodies[len(bodies)-1], "nope") {
+		mu.Unlock()
+		t.Fatalf("unresolved at-tag should pass through: %v", bodies)
+	}
+	mu.Unlock()
+
+	// An unknown sender without a token fails with a hint.
+	errOut.Reset()
+	code = run([]string{"chat", "--config", configPath, "--root", "om_root9", "--sender", "ou_unknown", "--text", "hi"}, &out, &errOut)
+	if code != 2 || !strings.Contains(errOut.String(), "未匹配任何已配置应用") {
+		t.Fatalf("unknown sender code=%d stderr=%q", code, errOut.String())
 	}
 }
 

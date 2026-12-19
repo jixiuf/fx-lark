@@ -1,0 +1,160 @@
+package state
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/BurntSushi/toml"
+)
+
+// GroupReplyMode is one persisted group-level reply mode override.
+type GroupReplyMode struct {
+	ChatID      string `toml:"chat_id"`
+	MentionOnly bool   `toml:"mention_only"`
+}
+
+// GroupSessionMode is one persisted group session-mode override: "topic"
+// (default: each @ opens its own topic session) or "shared" (one chat-wide
+// session, /new resets).
+type GroupSessionMode struct {
+	ChatID string `toml:"chat_id"`
+	Mode   string `toml:"mode"`
+}
+
+// ReplyModeStore persists group-level reply modes and session modes in
+// replymodes.toml next to the state file, mirroring the bypasses.toml pattern.
+// A chat id present in the reply-mode store overrides the configured
+// groupPolicy: mention_only=true answers only @-mentions, false answers
+// everything (open); a missing entry follows the configuration. Session modes
+// live in a separate table and default to "topic".
+type ReplyModeStore struct {
+	mu       sync.Mutex
+	path     string
+	modes    map[string]bool
+	sessions map[string]string
+	loadErr  error
+}
+
+// OpenReplyModes loads the persisted group reply/session modes. A missing file
+// starts empty; a broken file keeps modes empty and refuses writes.
+func OpenReplyModes(path string) (*ReplyModeStore, error) {
+	s := &ReplyModeStore{path: path, modes: map[string]bool{}, sessions: map[string]string{}}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return s, nil
+		}
+		s.loadErr = err
+		return s, nil
+	}
+	var parsed struct {
+		Modes        []GroupReplyMode   `toml:"mode"`
+		SessionModes []GroupSessionMode `toml:"session_mode"`
+	}
+	if err := toml.Unmarshal(raw, &parsed); err != nil {
+		s.loadErr = fmt.Errorf("parse %s: %w", path, err)
+		return s, nil
+	}
+	for _, mode := range parsed.Modes {
+		if mode.ChatID != "" {
+			s.modes[mode.ChatID] = mode.MentionOnly
+		}
+	}
+	for _, mode := range parsed.SessionModes {
+		if mode.ChatID != "" && (mode.Mode == "topic" || mode.Mode == "shared") {
+			s.sessions[mode.ChatID] = mode.Mode
+		}
+	}
+	return s, nil
+}
+
+// LoadErr reports why the persisted file could not be read; writes are
+// refused while it is set.
+func (s *ReplyModeStore) LoadErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadErr
+}
+
+// Get returns the group reply mode for chatID and whether an override exists.
+func (s *ReplyModeStore) Get(chatID string) (mentionOnly, set bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.modes[chatID]
+	return v, ok
+}
+
+// SessionMode returns the persisted session-mode override for chatID
+// ("topic" / "shared") and whether one exists.
+func (s *ReplyModeStore) SessionMode(chatID string) (mode string, set bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mode, set = s.sessions[chatID]
+	return mode, set
+}
+
+// SetSessionMode persists the group session-mode override for chatID.
+func (s *ReplyModeStore) SetSessionMode(chatID, mode string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if mode != "topic" && mode != "shared" {
+		return fmt.Errorf("invalid session mode %q (want topic or shared)", mode)
+	}
+	s.sessions[chatID] = mode
+	return s.writeLocked()
+}
+
+// Set persists the group reply mode override for chatID.
+func (s *ReplyModeStore) Set(chatID string, mentionOnly bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	s.modes[chatID] = mentionOnly
+	return s.writeLocked()
+}
+
+// Clear removes the group reply mode override, so the chat follows its
+// configured groupPolicy again.
+func (s *ReplyModeStore) Clear(chatID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if _, ok := s.modes[chatID]; !ok {
+		return nil
+	}
+	delete(s.modes, chatID)
+	return s.writeLocked()
+}
+
+// writeLocked persists the store; s.mu must be held.
+func (s *ReplyModeStore) writeLocked() error {
+	out := make([]GroupReplyMode, 0, len(s.modes))
+	for chatID, mentionOnly := range s.modes {
+		out = append(out, GroupReplyMode{ChatID: chatID, MentionOnly: mentionOnly})
+	}
+	sessions := make([]GroupSessionMode, 0, len(s.sessions))
+	for chatID, mode := range s.sessions {
+		sessions = append(sessions, GroupSessionMode{ChatID: chatID, Mode: mode})
+	}
+	raw, err := toml.Marshal(map[string]any{"mode": out, "session_mode": sessions})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+		return err
+	}
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}

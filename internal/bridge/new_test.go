@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -355,6 +356,58 @@ func TestInjectTopicRootOnce(t *testing.T) {
 	}
 }
 
+func TestBotSenderMessagesProcessed(t *testing.T) {
+	b, _, fake := newTestBridge(t)
+	b.cfg.GroupPolicy = "mention"
+	b.botOpenID = "ou_bot"
+
+	// Another bot's slash command is processed even without a mention:
+	// sender_type "bot" must pass the sender gate.
+	msg := &feishu.Message{
+		MessageID:    "om_bot_status",
+		ChatID:       "oc_group",
+		ChatType:     "group",
+		SenderOpenID: "ou_other_bot",
+		SenderType:   "bot",
+		MsgType:      "text",
+		Content:      `{"text":"/status"}`,
+	}
+	b.handleMessage(msg)
+
+	deadline := time.Now().Add(5 * time.Second)
+	processed := false
+	for time.Now().Before(deadline) {
+		fake.mu.Lock()
+		replies := fake.replies
+		fake.mu.Unlock()
+		if replies > 0 {
+			processed = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !processed {
+		t.Fatal("bot sender message was not processed")
+	}
+
+	// The bot's own messages are dropped to avoid reply loops.
+	self := &feishu.Message{
+		MessageID:    "om_self_status",
+		ChatID:       "oc_group",
+		ChatType:     "group",
+		SenderOpenID: "ou_bot",
+		SenderType:   "bot",
+		MsgType:      "text",
+		Content:      `{"text":"/status"}`,
+	}
+	b.handleMessage(self)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.replies != 1 {
+		t.Fatalf("self message should not be processed, replies=%d", fake.replies)
+	}
+}
+
 func TestGroupNewWithoutMention(t *testing.T) {
 	if _, err := exec.LookPath("fx"); err != nil {
 		t.Skip("fx binary not in PATH")
@@ -447,23 +500,31 @@ func TestIdleReapConfig(t *testing.T) {
 func ptrInt(v int) *int { return &v }
 
 func TestTopicHint(t *testing.T) {
-	if got := topicHint(&feishu.Message{ChatType: "p2p"}); got != "" {
+	b := New(&config.Config{}, nil, nil, nil)
+	if got := b.topicHint(&feishu.Message{ChatType: "p2p"}); got != "" {
 		t.Fatalf("p2p should have no hint, got %q", got)
 	}
-	if got := topicHint(&feishu.Message{ChatType: "group", ThreadID: "om_t"}); got != "" {
+	if got := b.topicHint(&feishu.Message{ChatType: "group", ThreadID: "om_t"}); got != "" {
 		t.Fatalf("thread reply should have no hint, got %q", got)
 	}
-	if got := topicHint(&feishu.Message{ChatType: "group", RootID: "om_r"}); got != "" {
+	if got := b.topicHint(&feishu.Message{ChatType: "group", RootID: "om_r"}); got != "" {
 		t.Fatalf("quoted reply should have no hint, got %q", got)
 	}
-	if got := topicHint(&feishu.Message{ChatType: "group", ParentID: "om_p"}); got != "" {
+	if got := b.topicHint(&feishu.Message{ChatType: "group", ParentID: "om_p"}); got != "" {
 		t.Fatalf("nested reply should have no hint, got %q", got)
 	}
-	if got := topicHint(&feishu.Message{ChatType: "group"}); got == "" || !strings.Contains(got, "创建话题") {
+	if got := b.topicHint(&feishu.Message{ChatType: "group"}); got == "" || !strings.Contains(got, "创建话题") {
 		t.Fatalf("bare mention should get hint, got %q", got)
 	}
-	if got := topicHint(nil); got != "" {
+	if got := b.topicHint(nil); got != "" {
 		t.Fatalf("nil message should have no hint, got %q", got)
+	}
+	// Shared session mode never creates topics.
+	if err := b.replyModes.SetSessionMode("oc_shared", "shared"); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.topicHint(&feishu.Message{ChatType: "group", ChatID: "oc_shared"}); got != "" {
+		t.Fatalf("shared session mode should have no hint, got %q", got)
 	}
 }
 
@@ -491,9 +552,16 @@ func TestReplyInThreadDecision(t *testing.T) {
 	if b.replyInThread(ctx, &feishu.Message{ChatType: "group", ChatID: "oc_a", ThreadID: "omt_x"}) {
 		t.Fatal("thread reply should not force reply_in_thread")
 	}
-	// P2P never.
+	// P2P: a plain message keeps the shared session; a bare @-mention opens
+	// its own topic; an in-thread reply never re-creates one.
 	if b.replyInThread(ctx, &feishu.Message{ChatType: "p2p", ChatID: "oc_p2p"}) {
-		t.Fatal("p2p should not force reply_in_thread")
+		t.Fatal("plain p2p message should not force reply_in_thread")
+	}
+	if !b.replyInThread(ctx, &feishu.Message{ChatType: "p2p", ChatID: "oc_p2p", MessageID: "om_x", Mentions: []feishu.Mention{{OpenID: "ou_bot"}}}) {
+		t.Fatal("p2p @-mention should create a topic")
+	}
+	if b.replyInThread(ctx, &feishu.Message{ChatType: "p2p", ChatID: "oc_p2p", MessageID: "om_y", RootID: "om_root", Mentions: []feishu.Mention{{OpenID: "ou_bot"}}}) {
+		t.Fatal("in-thread p2p reply should not re-create a topic")
 	}
 }
 
@@ -524,5 +592,371 @@ func TestEngagedTopicBypassesMention(t *testing.T) {
 	}
 	if !b.engagedTopic(key) {
 		t.Fatal("persisted session should engage the topic")
+	}
+}
+
+// TestMessageIgnoredMatching: ignoreMessagePatterns use case-insensitive
+// wildcard matching over the whole parsed text; a group list overrides the
+// app-level list and an explicit [] disables ignoring.
+func TestMessageIgnoredMatching(t *testing.T) {
+	cfg := &config.Config{
+		MCP:                   "none",
+		Skills:                "all",
+		PermissionMode:        "auto",
+		GroupPolicy:           "mention",
+		IgnoreMessagePatterns: []string{"签到*", "已读 *"},
+		GroupOverrides: map[string]config.GroupConfig{
+			"oc_group": {IgnoreMessagePatterns: []string{"ok"}},
+			"oc_clear": {IgnoreMessagePatterns: []string{}},
+		},
+	}
+	b := New(cfg, nil, nil, nil)
+	if b.initErr != nil {
+		t.Fatal(b.initErr)
+	}
+	cases := []struct {
+		chatID, text string
+		want         bool
+	}{
+		{"oc_other", "签到机", true},
+		{"oc_other", "签到", true},
+		{"oc_other", "已读 请忽略", true},
+		{"oc_other", "已读", false},
+		{"oc_other", "早上好", false},
+		{"oc_group", "OK", true},   // group override, case-insensitive
+		{"oc_group", "签到机", false}, // override replaces the app list
+		{"oc_clear", "签到机", false}, // explicit [] disables ignoring
+		{"oc_clear", "OK", false},
+	}
+	for _, tc := range cases {
+		if got := b.messageIgnored(tc.chatID, tc.text); got != tc.want {
+			t.Fatalf("messageIgnored(%s, %q) = %v, want %v", tc.chatID, tc.text, got, tc.want)
+		}
+	}
+}
+
+// TestIgnoreMessagePatternsDropsMessages: a matching message is dropped
+// silently — no reply, no conversation — while other messages in the same
+// engaged topic still go through.
+func TestIgnoreMessagePatternsDropsMessages(t *testing.T) {
+	b, fake := gateBridge(t)
+	b.cfg.GroupOverrides = map[string]config.GroupConfig{
+		"oc_g": {IgnoreMessagePatterns: []string{"签到*", "ok"}},
+	}
+	key := "group:oc_g:thread:om_root"
+	engagedTopic(b, key)
+
+	b.handleMessage(groupMsg("om_ignore_sign", "user", "ou_member", nil, "签到啦"))
+	b.handleMessage(groupMsg("om_ignore_ok", "user", "ou_member", nil, "OK"))
+	if got := replyCount(fake); got != 0 {
+		t.Fatalf("ignored messages produced %d replies", got)
+	}
+	if b.lookupConversation(key) != nil {
+		t.Fatal("ignored message must not create a conversation")
+	}
+
+	// A message matching no pattern is processed normally.
+	b.handleMessage(groupMsg("om_ignore_status", "user", "ou_alice", nil, "/status"))
+	waitReplyCount(t, fake, 1)
+}
+
+// TestP2PTopicSessions: a bare @-mention in p2p opens its own topic session
+// (the reply asks Feishu to anchor a topic on it), replies inside that thread
+// continue it, and plain messages keep the chat-wide shared session.
+func TestP2PTopicSessions(t *testing.T) {
+	b, fake := gateBridge(t)
+
+	mentionMsg := func(id, content string, mentions []feishu.Mention, rootID string) *feishu.Message {
+		return &feishu.Message{
+			MessageID:    id,
+			ChatID:       "oc_p2p",
+			ChatType:     "p2p",
+			SenderOpenID: "ou_owner",
+			SenderType:   "user",
+			MsgType:      "text",
+			Content:      content,
+			Mentions:     mentions,
+			RootID:       rootID,
+		}
+	}
+	botMention := []feishu.Mention{{Key: "@_user_1", OpenID: "ou_bot", MentionedType: "bot"}}
+
+	// The @-mention opens its own topic session and the bot's reply asks
+	// Feishu to create a topic anchored on it.
+	b.handleMessage(mentionMsg("om_p2p_mention", `{"text":"@_user_1 帮我做个事"}`, botMention, ""))
+	key := "p2p:ou_owner:thread:om_p2p_mention"
+	conv := b.lookupConversation(key)
+	if conv == nil {
+		t.Fatal("p2p @-mention should create its own topic conversation")
+	}
+	waitReplyCount(t, fake, 1)
+	fake.mu.Lock()
+	body := fake.replyBody[0]
+	fake.mu.Unlock()
+	if !strings.Contains(body, `"reply_in_thread":true`) {
+		t.Fatalf("p2p @-mention reply should ask for a topic: %s", body)
+	}
+
+	// A reply inside that thread lands in the same session.
+	b.handleMessage(mentionMsg("om_p2p_reply", `{"text":"继续这个话题"}`, nil, "om_p2p_mention"))
+	if b.lookupConversation(key) != conv {
+		t.Fatal("p2p thread reply should continue the topic session")
+	}
+
+	// A plain p2p message keeps the chat-wide shared session.
+	b.handleMessage(mentionMsg("om_p2p_plain", `{"text":"普通消息"}`, nil, ""))
+	if b.lookupConversation("p2p:ou_owner") == nil {
+		t.Fatal("plain p2p message should use the shared session")
+	}
+	if b.lookupConversation(key) != conv {
+		t.Fatal("plain p2p message must not disturb the topic session")
+	}
+}
+
+// TestStopOutsideBusyTopic: a bare /stop (chat-wide key) reaches a busy topic
+// conversation of the same chat instead of reporting nothing to stop.
+func TestStopOutsideBusyTopic(t *testing.T) {
+	b, fake := gateBridge(t)
+
+	// A busy topic: a pending ask_user question in its own topic session.
+	key := "group:oc_g:thread:om_root"
+	conv := b.getConversation(key, "oc_g", b.planForChat("oc_g"))
+	conv.feishuMCP.Store(true)
+	conv.setReplyTarget("om_ask")
+	raw := json.RawMessage(`{"questions":[{"header":"部署","question":"选择方案？","options":[{"label":"蓝绿"}]}]}`)
+	go func() {
+		_, _ = b.handleAskTool(context.Background(), key, raw)
+	}()
+	waitPending(t, b, key)
+
+	// A bare /stop (not inside the topic) still stops the busy topic.
+	b.handleMessage(&feishu.Message{
+		MessageID:    "om_stop_bare",
+		ChatID:       "oc_g",
+		ChatType:     "group",
+		SenderOpenID: "ou_alice",
+		SenderType:   "user",
+		MsgType:      "text",
+		Content:      `{"text":"/stop"}`,
+	})
+	if p := b.pendingForKey(key); p != nil {
+		t.Fatal("bare /stop should cancel the busy topic's pending question")
+	}
+	fake.mu.Lock()
+	body := fake.replyBody[len(fake.replyBody)-1]
+	fake.mu.Unlock()
+	if !strings.Contains(body, "已发送停止请求") {
+		t.Fatalf("bare /stop reply = %q", body)
+	}
+
+	// Nothing busy left: /stop reports it.
+	b.handleMessage(&feishu.Message{
+		MessageID:    "om_stop_idle",
+		ChatID:       "oc_g",
+		ChatType:     "group",
+		SenderOpenID: "ou_alice",
+		SenderType:   "user",
+		MsgType:      "text",
+		Content:      `{"text":"/stop"}`,
+	})
+	fake.mu.Lock()
+	idle := fake.replyBody[len(fake.replyBody)-1]
+	fake.mu.Unlock()
+	if !strings.Contains(idle, "当前没有进行中的处理") {
+		t.Fatalf("idle /stop reply = %q", idle)
+	}
+}
+
+// TestMissedTopicMessagesInjection: a processed turn in a topic prepends the
+// topic messages produced after the last processed message — excluding the
+// topic root, the bot's own replies and already-processed messages.
+func TestMissedTopicMessagesInjection(t *testing.T) {
+	b, _ := gateBridge(t)
+	key := "group:oc_g:thread:om_m_root"
+	if err := b.store.Set(key, state.Conversation{SessionID: "s1", LastMsgID: "om_m_1"}); err != nil {
+		t.Fatal(err)
+	}
+	msg := &feishu.Message{
+		MessageID:    "om_m_4",
+		ChatID:       "oc_g",
+		ChatType:     "group",
+		ThreadID:     "omt_missed",
+		RootID:       "om_m_root",
+		SenderOpenID: "ou_alice",
+		SenderType:   "user",
+		MsgType:      "text",
+		Content:      `{"text":"当前消息"}`,
+	}
+	conv := &conversation{key: key}
+	prompt, _ := b.injectMissedTopicMessages(context.Background(), conv, msg, "正文", promptAttachments{})
+	if !strings.HasPrefix(prompt, "[话题内未处理的消息]") || !strings.HasSuffix(prompt, "正文") {
+		t.Fatalf("missed block should wrap the prompt: %q", prompt)
+	}
+	if !strings.Contains(prompt, "错过的闲聊") || !strings.Contains(prompt, "<ou_bob>") {
+		t.Fatalf("missed message missing from prompt: %s", prompt)
+	}
+	for _, unwanted := range []string{"已处理的闲聊", "机器人的回复", "话题开头", "当前消息"} {
+		if strings.Contains(prompt, unwanted) {
+			t.Fatalf("prompt should not contain %q: %s", unwanted, prompt)
+		}
+	}
+
+	// Without a watermark the whole thread counts as missed (root excepted).
+	if err := b.store.Set(key, state.Conversation{SessionID: "s2"}); err != nil {
+		t.Fatal(err)
+	}
+	prompt, _ = b.injectMissedTopicMessages(context.Background(), conv, msg, "正文", promptAttachments{})
+	if !strings.Contains(prompt, "已处理的闲聊") || !strings.Contains(prompt, "错过的闲聊") {
+		t.Fatalf("fresh conversation should catch up from the thread start: %s", prompt)
+	}
+	if strings.Contains(prompt, "机器人的回复") || strings.Contains(prompt, "话题开头") {
+		t.Fatalf("fresh catch-up should still skip own replies and the root: %s", prompt)
+	}
+}
+
+// TestGroupSharedSessionMode: /mode shared (admin-only, persisted) collapses
+// every group message — @ mentions included — into the chat-wide session, and
+// the bot stops creating topics.
+func TestGroupSharedSessionMode(t *testing.T) {
+	b, fake := gateBridge(t)
+
+	// Non-admin cannot switch.
+	b.handleMessage(groupMsg("om_mode_denied", "user", "ou_member", nil, "/mode shared"))
+	fake.mu.Lock()
+	body := fake.replyBody[len(fake.replyBody)-1]
+	fake.mu.Unlock()
+	if !strings.Contains(body, "仅管理员") {
+		t.Fatalf("non-admin /mode reply = %q", body)
+	}
+	if mode, _ := b.replyModes.SessionMode("oc_g"); mode != "" {
+		t.Fatalf("non-admin switch persisted %q", mode)
+	}
+
+	// Admin switches to shared mode.
+	b.handleMessage(groupMsg("om_mode_shared", "user", "ou_alice", nil, "/mode shared"))
+	if mode, _ := b.replyModes.SessionMode("oc_g"); mode != "shared" {
+		t.Fatalf("session mode = %q, want shared", mode)
+	}
+
+	// A bare @-mention now lands in the chat-wide session and gets no topic.
+	b.handleMessage(groupMsg("om_shared_mention", "user", "ou_alice",
+		[]feishu.Mention{{Key: "@_user_1", OpenID: "ou_bot"}}, "帮我做件事"))
+	if b.lookupConversation("group:oc_g") == nil {
+		t.Fatal("shared mode should use the chat-wide session")
+	}
+	if b.lookupConversation("group:oc_g:thread:om_shared_mention") != nil {
+		t.Fatal("shared mode must not create a topic session")
+	}
+	waitReplyCount(t, fake, 3)
+	fake.mu.Lock()
+	reply := fake.replyBody[len(fake.replyBody)-1]
+	fake.mu.Unlock()
+	if strings.Contains(reply, `"reply_in_thread":true`) || strings.Contains(reply, "创建话题") {
+		t.Fatalf("shared mode reply should be plain without topic hint: %s", reply)
+	}
+
+	// /mode topic restores the default.
+	b.handleMessage(groupMsg("om_mode_topic", "user", "ou_alice", nil, "/mode topic"))
+	if mode, _ := b.replyModes.SessionMode("oc_g"); mode != "topic" {
+		t.Fatalf("session mode = %q, want topic", mode)
+	}
+}
+
+// TestSessionGapAskNeeded: the session-gap prompt fires on chat-wide shared
+// sessions — p2p plain messages and group shared mode — after the configured
+// gap; topic sessions and gapSec=0 never ask.
+func TestSessionGapAskNeeded(t *testing.T) {
+	b, _ := gateBridge(t)
+	gmsg := groupMsg("om_gap", "user", "ou_alice", nil, "继续")
+
+	// Group topic mode never asks, even with an old watermark.
+	gconv := &conversation{key: "group:oc_g", chatID: "oc_g"}
+	if err := b.store.Set("group:oc_g", state.Conversation{LastMsgID: "om_old", LastMsgAt: time.Now().Add(-11 * time.Minute).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if b.sessionGapAskNeeded(gconv, gmsg) {
+		t.Fatal("group topic mode should never ask")
+	}
+
+	// Group shared mode asks after the configured gap.
+	if err := b.replyModes.SetSessionMode("oc_g", "shared"); err != nil {
+		t.Fatal(err)
+	}
+	if !b.sessionGapAskNeeded(gconv, gmsg) {
+		t.Fatal("10min+ gap in shared mode should ask")
+	}
+	// gapSec=0 disables.
+	zero := 0
+	b.cfg.SessionGapAskSec = &zero
+	if b.sessionGapAskNeeded(gconv, gmsg) {
+		t.Fatal("gapSec=0 should disable the ask")
+	}
+	b.cfg.SessionGapAskSec = nil
+
+	// p2p: plain messages use the shared session and ask after the gap.
+	pconv := &conversation{key: "p2p:ou_owner", chatID: "oc_p2p_chat"}
+	pmsg := &feishu.Message{
+		MessageID: "om_p2p_gap", ChatID: "oc_p2p_chat", ChatType: "p2p",
+		SenderOpenID: "ou_owner", SenderType: "user", MsgType: "text", Content: `{"text":"继续"}`,
+	}
+	if err := b.store.Set("p2p:ou_owner", state.Conversation{LastMsgID: "om_p0", LastMsgAt: time.Now().UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if b.sessionGapAskNeeded(pconv, pmsg) {
+		t.Fatal("recent p2p turn should not ask")
+	}
+	if err := b.store.Set("p2p:ou_owner", state.Conversation{LastMsgID: "om_p0", LastMsgAt: time.Now().Add(-11 * time.Minute).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if !b.sessionGapAskNeeded(pconv, pmsg) {
+		t.Fatal("p2p 10min+ gap should ask")
+	}
+	// Topic sessions are isolated and never ask.
+	tconv := &conversation{key: "p2p:ou_owner:thread:om_root"}
+	if b.sessionGapAskNeeded(tconv, pmsg) {
+		t.Fatal("topic sessions should never ask")
+	}
+}
+
+// TestP2PSharedSessionMode: config sessionMode=shared collapses p2p @
+// messages into the shared session (no topics), and /mode works in p2p
+// without an admin requirement.
+func TestP2PSharedSessionMode(t *testing.T) {
+	b, fake := gateBridge(t)
+	b.cfg.SessionMode = "shared"
+
+	p2pMsg := func(id, text string, mentions []feishu.Mention) *feishu.Message {
+		content, _ := json.Marshal(map[string]string{"text": text})
+		return &feishu.Message{
+			MessageID: id, ChatID: "oc_p2p_chat", ChatType: "p2p",
+			SenderOpenID: "ou_owner", SenderType: "user", MsgType: "text",
+			Content: string(content), Mentions: mentions,
+		}
+	}
+	botMention := []feishu.Mention{{Key: "@_user_1", OpenID: "ou_bot", MentionedType: "bot"}}
+
+	b.handleMessage(p2pMsg("om_p2p_s1", "@_user_1 帮我做个事", botMention))
+	if b.lookupConversation("p2p:ou_owner") == nil {
+		t.Fatal("p2p shared mode should use the shared session")
+	}
+	if b.lookupConversation("p2p:ou_owner:thread:om_p2p_s1") != nil {
+		t.Fatal("p2p shared mode must not create a topic session")
+	}
+	waitReplyCount(t, fake, 1)
+	fake.mu.Lock()
+	reply := fake.replyBody[len(fake.replyBody)-1]
+	fake.mu.Unlock()
+	if strings.Contains(reply, `"reply_in_thread":true`) || strings.Contains(reply, "创建话题") {
+		t.Fatalf("p2p shared mode reply should be plain without topic hint: %s", reply)
+	}
+
+	// /mode works in p2p without an admin requirement and restores topics.
+	b.handleMessage(p2pMsg("om_p2p_mode", "/mode topic", nil))
+	if mode, _ := b.replyModes.SessionMode("oc_p2p_chat"); mode != "topic" {
+		t.Fatalf("p2p /mode topic persisted %q", mode)
+	}
+	b.handleMessage(p2pMsg("om_p2p_s2", "@_user_1 再来一件事", botMention))
+	if b.lookupConversation("p2p:ou_owner:thread:om_p2p_s2") == nil {
+		t.Fatal("p2p topic mode should create a topic session for @ mentions")
 	}
 }

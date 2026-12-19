@@ -39,19 +39,34 @@ var mentionPlaceholder = regexp.MustCompile(`@_user_\d+`)
 // Reply chains and topics are keyed by the topic/reply root message id: a
 // topic's root message is the message the topic was created on, and every
 // later message inside that topic carries root_id pointing at it. A bare
-// top-level group message that mentions the bot is a potential topic root
-// (Feishu does not attach thread_id/root_id to it until the first reply), so
-// it is keyed by its own message_id; replies created by reply_in_thread anchor
-// on that same message and continue the same session.
+// top-level group message that mentions the bot — and a bare p2p message that
+// actively @-mentions the bot — is a potential topic root (Feishu does not
+// attach thread_id/root_id to it until the first reply), so it is keyed by its
+// own message_id; replies created by reply_in_thread anchor on that same
+// message and continue the same session. A bare p2p message without any
+// mention keeps the chat-wide shared session.
 func ConversationKey(m *Message) string {
 	if m.ChatType == "p2p" {
+		if thread := threadRoot(m); thread != "" {
+			return fmt.Sprintf("p2p:%s:thread:%s", m.SenderOpenID, thread)
+		}
 		return "p2p:" + m.SenderOpenID
 	}
+	if thread := threadRoot(m); thread != "" {
+		return fmt.Sprintf("group:%s:thread:%s", m.ChatID, thread)
+	}
+	return "group:" + m.ChatID
+}
+
+// threadRoot returns the topic-root message id the message belongs to, or ""
+// when the message is outside any topic: replies carry root_id; a topic root
+// message (thread_id set, no root_id) keys by its own message_id so replies
+// inside the topic (which carry root_id = this message_id) land in the same
+// session instead of a thread_id-keyed one; a bare message with mentions is a
+// potential topic root keyed by itself.
+func threadRoot(m *Message) string {
 	thread := m.RootID
 	if thread == "" && m.ThreadID != "" {
-		// The message itself is the topic root; key by its own message_id so
-		// replies inside the topic (which carry root_id = this message_id)
-		// land in the same session instead of a thread_id-keyed one.
 		thread = m.MessageID
 		if thread == "" {
 			thread = m.ThreadID
@@ -63,10 +78,7 @@ func ConversationKey(m *Message) string {
 	if thread == "" && len(m.Mentions) > 0 && m.MessageID != "" {
 		thread = m.MessageID
 	}
-	if thread != "" {
-		return fmt.Sprintf("group:%s:thread:%s", m.ChatID, thread)
-	}
-	return "group:" + m.ChatID
+	return thread
 }
 
 // IsMentioned reports whether this message @mentions the bot. When botOpenID
@@ -87,6 +99,29 @@ func (m *Message) IsMentioned(botOpenID string) bool {
 		if mention.OpenID == botOpenID || mention.UnionID == botOpenID || mention.UserID == botOpenID {
 			return true
 		}
+	}
+	return false
+}
+
+// AddressesOthers reports whether the message @-mentions someone other than
+// this bot — a concrete member id (user or bot) that is not ours. A mention
+// without a member id (@所有人) does not count.
+func (m *Message) AddressesOthers(botOpenID string) bool {
+	for _, mention := range m.Mentions {
+		id := mention.OpenID
+		if id == "" {
+			id = mention.UnionID
+		}
+		if id == "" {
+			id = mention.UserID
+		}
+		if id == "" {
+			continue
+		}
+		if botOpenID != "" && id == botOpenID {
+			continue
+		}
+		return true
 	}
 	return false
 }

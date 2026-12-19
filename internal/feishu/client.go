@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -191,10 +192,6 @@ func (c *Client) BotOpenID(ctx context.Context) (string, error) {
 // are assembled into Children (preserving API order).
 type FetchedMessage struct {
 	MessageID      string
-	ChatID         string
-	ThreadID       string
-	RootID         string
-	ParentID       string
 	MsgType        string
 	Content        string
 	Deleted        bool
@@ -204,10 +201,6 @@ type FetchedMessage struct {
 
 type rawMessageItem struct {
 	MessageID      string `json:"message_id"`
-	ChatID         string `json:"chat_id"`
-	ThreadID       string `json:"thread_id"`
-	RootID         string `json:"root_id"`
-	ParentID       string `json:"parent_id"`
 	MsgType        string `json:"msg_type"`
 	Deleted        bool   `json:"deleted"`
 	UpperMessageID string `json:"upper_message_id"`
@@ -219,10 +212,6 @@ type rawMessageItem struct {
 func (item rawMessageItem) fetched() FetchedMessage {
 	return FetchedMessage{
 		MessageID:      item.MessageID,
-		ChatID:         item.ChatID,
-		ThreadID:       item.ThreadID,
-		RootID:         item.RootID,
-		ParentID:       item.ParentID,
 		MsgType:        item.MsgType,
 		Content:        item.Body.Content,
 		Deleted:        item.Deleted,
@@ -306,6 +295,76 @@ func (c *Client) GetMessage(ctx context.Context, messageID string) (*FetchedMess
 	return &result, nil
 }
 
+// ThreadMessage is one message inside a topic/reply thread, from the
+// thread-container message listing (chronological, oldest first).
+type ThreadMessage struct {
+	MessageID  string
+	RootID     string
+	ParentID   string
+	MsgType    string
+	Content    string
+	SenderID   string
+	SenderType string
+	CreateTime int64 // milliseconds
+	Deleted    bool
+}
+
+// ListThreadMessages lists every message of a topic/reply thread, oldest
+// first, following page tokens (capped at 200 items).
+func (c *Client) ListThreadMessages(ctx context.Context, threadID string) ([]ThreadMessage, error) {
+	var out []ThreadMessage
+	pageToken := ""
+	for {
+		query := url.Values{}
+		query.Set("container_id_type", "thread")
+		query.Set("container_id", threadID)
+		query.Set("sort_type", "ByCreateTimeAsc")
+		query.Set("page_size", "50")
+		if pageToken != "" {
+			query.Set("page_token", pageToken)
+		}
+		raw, err := c.doAPI(ctx, http.MethodGet, "/open-apis/im/v1/messages?"+query.Encode(), nil, true)
+		if err != nil {
+			return nil, err
+		}
+		var resp struct {
+			Items []struct {
+				rawMessageItem
+				RootID     string `json:"root_id"`
+				ParentID   string `json:"parent_id"`
+				CreateTime string `json:"create_time"`
+				Sender     struct {
+					ID         string `json:"id"`
+					SenderType string `json:"sender_type"`
+				} `json:"sender"`
+			} `json:"items"`
+			HasMore   bool   `json:"has_more"`
+			PageToken string `json:"page_token"`
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return nil, fmt.Errorf("parse thread %s messages: %w", threadID, err)
+		}
+		for _, item := range resp.Items {
+			createTime, _ := strconv.ParseInt(item.CreateTime, 10, 64)
+			out = append(out, ThreadMessage{
+				MessageID:  item.MessageID,
+				RootID:     item.RootID,
+				ParentID:   item.ParentID,
+				MsgType:    item.MsgType,
+				Content:    item.Body.Content,
+				SenderID:   item.Sender.ID,
+				SenderType: item.Sender.SenderType,
+				CreateTime: createTime,
+				Deleted:    item.Deleted,
+			})
+		}
+		if !resp.HasMore || resp.PageToken == "" || len(out) >= 200 {
+			return out, nil
+		}
+		pageToken = resp.PageToken
+	}
+}
+
 // GetThreadRootMessage fetches the first (root) message of a Feishu thread.
 func (c *Client) GetThreadRootMessage(ctx context.Context, threadID string) (*FetchedMessage, error) {
 	query := url.Values{}
@@ -328,34 +387,6 @@ func (c *Client) GetThreadRootMessage(ctx context.Context, threadID string) (*Fe
 	}
 	info := resp.Items[0].fetched()
 	return &info, nil
-}
-
-// GetThreadMessages fetches up to pageSize messages of one thread, oldest
-// first. threadID is the thread's omt_ id.
-func (c *Client) GetThreadMessages(ctx context.Context, threadID string, pageSize int) ([]FetchedMessage, error) {
-	if pageSize <= 0 {
-		pageSize = 20
-	}
-	query := url.Values{}
-	query.Set("container_id_type", "thread")
-	query.Set("container_id", threadID)
-	query.Set("sort_type", "ByCreateTimeAsc")
-	query.Set("page_size", fmt.Sprintf("%d", pageSize))
-	raw, err := c.doAPI(ctx, http.MethodGet, "/open-apis/im/v1/messages?"+query.Encode(), nil, true)
-	if err != nil {
-		return nil, err
-	}
-	var resp struct {
-		Items []rawMessageItem `json:"items"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("parse thread %s messages: %w", threadID, err)
-	}
-	out := make([]FetchedMessage, 0, len(resp.Items))
-	for _, item := range resp.Items {
-		out = append(out, item.fetched())
-	}
-	return out, nil
 }
 
 const maxResourceBytes = 20 << 20
@@ -460,6 +491,55 @@ func (c *Client) Send(ctx context.Context, receiveIDType, receiveID, msgType, co
 		"content":    content,
 	}
 	raw, err := c.doAPI(ctx, http.MethodPost, path, body, true)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		MessageID string `json:"message_id"`
+	}
+	_ = json.Unmarshal(raw, &resp)
+	return resp.MessageID, nil
+}
+
+// SendAsUser sends a message with a user access token, so Feishu attributes it
+// to that user instead of the bot. The bot then receives it as a normal user
+// message event.
+func (c *Client) SendAsUser(ctx context.Context, userToken, receiveIDType, receiveID, msgType, content string) (string, error) {
+	if receiveIDType != "open_id" && receiveIDType != "chat_id" {
+		return "", fmt.Errorf("unsupported receive_id_type: %s", receiveIDType)
+	}
+	if userToken == "" {
+		return "", fmt.Errorf("empty user access token")
+	}
+	path := "/open-apis/im/v1/messages?receive_id_type=" + url.QueryEscape(receiveIDType)
+	body := map[string]any{
+		"receive_id": receiveID,
+		"msg_type":   msgType,
+		"content":    content,
+	}
+	raw, err := c.doAPIWithToken(ctx, http.MethodPost, path, body, userToken)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		MessageID string `json:"message_id"`
+	}
+	_ = json.Unmarshal(raw, &resp)
+	return resp.MessageID, nil
+}
+
+// ReplyAsUser replies to a message with a user access token, so Feishu
+// attributes the reply to that user instead of the bot.
+func (c *Client) ReplyAsUser(ctx context.Context, userToken, messageID, msgType, content string) (string, error) {
+	if userToken == "" {
+		return "", fmt.Errorf("empty user access token")
+	}
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reply"
+	body := map[string]any{
+		"msg_type": msgType,
+		"content":  content,
+	}
+	raw, err := c.doAPIWithToken(ctx, http.MethodPost, path, body, userToken)
 	if err != nil {
 		return "", err
 	}
@@ -590,6 +670,12 @@ func (c *Client) doAPI(ctx context.Context, method, path string, body any, auth 
 			return nil, err
 		}
 	}
+	return c.doAPIWithToken(ctx, method, path, body, token)
+}
+
+// doAPIWithToken calls the API with an explicit bearer token. A user access
+// token sends messages as that user instead of the bot.
+func (c *Client) doAPIWithToken(ctx context.Context, method, path string, body any, token string) (json.RawMessage, error) {
 	raw, err := c.postJSON(ctx, method, path, body, token)
 	if err != nil {
 		return nil, err

@@ -25,6 +25,7 @@ type fakeFeishu struct {
 	cardCreates int
 	cardUpdates int
 	replies     int
+	replyBody   []string
 	lastCard    map[string]any
 }
 
@@ -61,6 +62,8 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 		case strings.HasSuffix(r.URL.Path, "/reply"):
 			f.replies++
+			raw, _ := io.ReadAll(r.Body)
+			f.replyBody = append(f.replyBody, string(raw))
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": fmt.Sprintf("om_out_%d", f.replies)}})
 		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_parent":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
@@ -72,13 +75,20 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 			}})
 		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages" && r.URL.Query().Get("container_id_type") == "thread":
 			threadID := r.URL.Query().Get("container_id")
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
-				"items": []any{map[string]any{
-					"message_id": "om_thread_root",
-					"msg_type":   "text",
-					"body":       map[string]any{"content": fmt.Sprintf(`{"text":"这是%s 的第1 条消息"}`, threadID)},
-				}},
-			}})
+			items := []any{map[string]any{
+				"message_id": "om_thread_root",
+				"msg_type":   "text",
+				"body":       map[string]any{"content": fmt.Sprintf(`{"text":"这是%s 的第1 条消息"}`, threadID)},
+			}}
+			if threadID == "omt_missed" {
+				items = []any{
+					map[string]any{"message_id": "om_m_root", "root_id": "om_m_root", "msg_type": "text", "create_time": "1000", "sender": map[string]any{"id": "ou_alice", "sender_type": "user"}, "body": map[string]any{"content": `{"text":"话题开头"}`}},
+					map[string]any{"message_id": "om_m_1", "root_id": "om_m_root", "msg_type": "text", "create_time": "2000", "sender": map[string]any{"id": "ou_alice", "sender_type": "user"}, "body": map[string]any{"content": `{"text":"已处理的闲聊"}`}},
+					map[string]any{"message_id": "om_m_2", "root_id": "om_m_root", "msg_type": "text", "create_time": "3000", "sender": map[string]any{"id": "ou_bot", "sender_type": "app"}, "body": map[string]any{"content": `{"text":"机器人的回复"}`}},
+					map[string]any{"message_id": "om_m_3", "root_id": "om_m_root", "msg_type": "text", "create_time": "4000", "sender": map[string]any{"id": "ou_bob", "sender_type": "user"}, "body": map[string]any{"content": `{"text":"错过的闲聊"}`}},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": items}})
 		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/messages/om_topic_root":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
 				"items": []any{map[string]any{
@@ -138,6 +148,8 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 			_, _ = w.Write([]byte("PNGDATA"))
 		case strings.HasSuffix(r.URL.Path, "/reply"):
 			f.replies++
+			raw, _ := io.ReadAll(r.Body)
+			f.replyBody = append(f.replyBody, string(raw))
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": fmt.Sprintf("om_out_%d", f.replies)}})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})

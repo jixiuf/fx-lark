@@ -127,6 +127,7 @@ appId = "cli_default"
 appSecret = "sec_default"
 permissionMode = "auto"
 groupPolicy = "mention"
+ignoreMessagePatterns = ["签到*", "已读 *"]
 
 [apps.default.groups.oc_group]
 mcp = "feishu"
@@ -136,6 +137,7 @@ groupPolicy = "open"
 system_prompt = "group prompt"
 allowedCommands = ["go test *"]
 deniedCommands = ["curl *"]
+ignoreMessagePatterns = ["ok"]
 
 [apps.default.groups.oc_inherit]
 system_prompt = "inherit capabilities"
@@ -143,6 +145,7 @@ system_prompt = "inherit capabilities"
 [apps.default.groups.oc_clear]
 allowedCommands = []
 deniedCommands = []
+ignoreMessagePatterns = []
 `)
 	cfg, err := Load(path, "")
 	if err != nil {
@@ -189,6 +192,18 @@ deniedCommands = []
 	}
 	if got := cfg.DeniedCommandsForChat("oc_clear"); len(got) != 0 {
 		t.Fatalf("cleared deniedCommands = %v", got)
+	}
+	if got := cfg.IgnoreMessagePatternsForChat("oc_group"); strings.Join(got, ",") != "ok" {
+		t.Fatalf("group ignoreMessagePatterns = %v", got)
+	}
+	if got := cfg.IgnoreMessagePatternsForChat("oc_inherit"); strings.Join(got, ",") != "签到*,已读 *" {
+		t.Fatalf("inherited ignoreMessagePatterns = %v", got)
+	}
+	if got := cfg.IgnoreMessagePatternsForChat("oc_clear"); len(got) != 0 {
+		t.Fatalf("cleared ignoreMessagePatterns = %v", got)
+	}
+	if got := cfg.IgnoreMessagePatternsForChat("oc_unknown"); strings.Join(got, ",") != "签到*,已读 *" {
+		t.Fatalf("unknown chat ignoreMessagePatterns = %v", got)
 	}
 	if got := cfg.MCPForChat("oc_unknown"); got != cfg.MCP {
 		t.Fatalf("unknown chat mcp = %q", got)
@@ -552,6 +567,106 @@ appSecret = "sec_default"
 		if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "groups[oc_group]") {
 			t.Fatalf("%s err = %v", body, err)
 		}
+	}
+}
+
+// TestLoadRejectsEmptyIgnoreMessagePattern covers group and app level: blank
+// patterns cannot be distinguished from "ignore nothing".
+func TestLoadRejectsEmptyIgnoreMessagePattern(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{name: "group", body: "\n[apps.default.groups.oc_group]\nignoreMessagePatterns = [\" \"]\n"},
+		{name: "app", body: "ignoreMessagePatterns = [\"\"]\n"},
+	} {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		clearEnv(t)
+		path := writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+`+tc.body)
+		if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "ignoreMessagePatterns") {
+			t.Fatalf("%s: err = %v", tc.name, err)
+		}
+	}
+}
+
+// TestSessionModeAndGapConfig: sessionMode / sessionGapAskSec parse at global
+// level with per-chat overrides (groups cover p2p chats too).
+func TestSessionModeAndGapConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `
+sessionMode = "shared"
+sessionGapAskSec = 120
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+
+[apps.default.groups.oc_g]
+sessionMode = "topic"
+sessionGapAskSec = 0
+
+[apps.default.groups.oc_p2p]
+sessionGapAskSec = 30
+`)
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.SessionModeForChat("oc_unknown"); got != "shared" {
+		t.Fatalf("global sessionMode = %q", got)
+	}
+	if got := cfg.SessionModeForChat("oc_g"); got != "topic" {
+		t.Fatalf("group sessionMode override = %q", got)
+	}
+	if got := cfg.SessionGapAskSecForChat("oc_g"); got != 0 {
+		t.Fatalf("group gap override = %d", got)
+	}
+	if got := cfg.SessionGapAskSecForChat("oc_p2p"); got != 30 {
+		t.Fatalf("group gap override = %d", got)
+	}
+	if got := cfg.SessionGapAskSecForChat("oc_unknown"); got != 120 {
+		t.Fatalf("global gap = %d", got)
+	}
+}
+
+func TestLoadRejectsInvalidSessionModeAndGap(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	clearEnv(t)
+	path := writeConfig(t, home, `
+sessionMode = "yolo"
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+`)
+	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "invalid sessionMode") {
+		t.Fatalf("global sessionMode err = %v", err)
+	}
+	path = writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+
+[apps.default.groups.oc_g]
+sessionMode = "yolo"
+`)
+	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "groups[oc_g]") {
+		t.Fatalf("group sessionMode err = %v", err)
+	}
+	path = writeConfig(t, home, `
+sessionGapAskSec = -5
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+`)
+	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "sessionGapAskSec") {
+		t.Fatalf("negative gap err = %v", err)
 	}
 }
 

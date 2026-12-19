@@ -9,6 +9,18 @@ func TestConversationKey(t *testing.T) {
 	if got := ConversationKey(&Message{ChatType: "p2p", SenderOpenID: "ou_1"}); got != "p2p:ou_1" {
 		t.Fatalf("p2p key = %q", got)
 	}
+	// A bare p2p message that actively @-mentions the bot is a potential
+	// topic root: the bot's reply_in_thread answer anchors a topic on it, so
+	// it keys by its own message_id and replies to it share the session.
+	if got := ConversationKey(&Message{ChatType: "p2p", SenderOpenID: "ou_1", MessageID: "om_1", Mentions: []Mention{{OpenID: "ou_bot"}}}); got != "p2p:ou_1:thread:om_1" {
+		t.Fatalf("p2p mention root key = %q", got)
+	}
+	if got := ConversationKey(&Message{ChatType: "p2p", SenderOpenID: "ou_1", MessageID: "om_2", RootID: "om_1"}); got != "p2p:ou_1:thread:om_1" {
+		t.Fatalf("p2p reply to root key = %q", got)
+	}
+	if got := ConversationKey(&Message{ChatType: "p2p", SenderOpenID: "ou_1", MessageID: "om_3"}); got != "p2p:ou_1" {
+		t.Fatalf("plain p2p key = %q", got)
+	}
 	if got := ConversationKey(&Message{ChatType: "group", ChatID: "oc_1"}); got != "group:oc_1" {
 		t.Fatalf("group key = %q", got)
 	}
@@ -112,5 +124,28 @@ func TestParseUnsupported(t *testing.T) {
 	m := &Message{MsgType: "audio", Content: `{}`}
 	if _, err := ParseContent(m, "ou_bot"); err == nil {
 		t.Fatal("expected error for audio message")
+	}
+}
+
+func TestAddressesOthers(t *testing.T) {
+	bot := "ou_bot"
+	cases := []struct {
+		name     string
+		mentions []Mention
+		want     bool
+	}{
+		{"no mentions", nil, false},
+		{"mentions the bot", []Mention{{OpenID: bot}}, false},
+		{"mentions another user", []Mention{{OpenID: "ou_alice"}}, true},
+		{"mentions the bot and another user", []Mention{{OpenID: bot}, {OpenID: "ou_alice"}}, true},
+		{"@all has no member id", []Mention{{Name: "所有人"}}, false},
+		{"bot and @all", []Mention{{OpenID: bot}, {Name: "所有人"}}, false},
+		{"union id of another user", []Mention{{UnionID: "un_alice"}}, true},
+	}
+	for _, tc := range cases {
+		m := &Message{Mentions: tc.mentions}
+		if got := m.AddressesOthers(bot); got != tc.want {
+			t.Fatalf("%s: AddressesOthers = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -136,46 +136,58 @@ func (b *Bridge) handleAskTool(ctx context.Context, key string, rawArgs json.Raw
 
 	answers := make([]string, 0, len(args.Questions))
 	for i, q := range args.Questions {
-		p := &pendingQuestion{
-			qid:      mcphttp.RandomToken(),
-			key:      key,
-			qi:       i,
-			total:    len(args.Questions),
-			question: q,
-			kind:     pendingKindAsk,
-			selected: make(map[int]bool),
-			ch:       make(chan questionOutcome, 1),
-		}
-		if err := b.registerPending(p); err != nil {
+		answer, cancelled, err := b.askQuestionCard(ctx, key, replyTo, q, i, len(args.Questions))
+		if err != nil {
 			return "", err
 		}
-		if err := b.sendQuestionCard(ctx, replyTo, p); err != nil {
-			b.dropPending(p)
-			return "", err
-		}
-
-		timeout := time.Duration(b.cfg.QuestionTimeoutSec) * time.Second
-		if timeout <= 0 {
-			timeout = 10 * time.Minute
-		}
-		timer := time.NewTimer(timeout)
-		select {
-		case outcome := <-p.ch:
-			timer.Stop()
-			if outcome.cancelled {
-				return ask.CancelSentinel, nil
-			}
-			answers = append(answers, outcome.answer)
-		case <-timer.C:
-			b.resolvePending(p, "", true, "等待超时", "")
+		if cancelled {
 			return ask.CancelSentinel, nil
-		case <-ctx.Done():
-			timer.Stop()
-			b.resolvePending(p, "", true, "已取消", "")
-			return "", ctx.Err()
 		}
+		answers = append(answers, answer)
 	}
 	return ask.EncodeAnswers(args.Questions, answers), nil
+}
+
+// askQuestionCard renders one ask_user card and waits for a button click,
+// multi-select submit, or a text reply from the conversation. cancelled is
+// true when the card was cancelled or the wait timed out. The MCP tool adds
+// the feishuMCP capability gate on top; internal callers (session-gap prompt)
+// may ask without it.
+func (b *Bridge) askQuestionCard(ctx context.Context, key, replyTo string, q ask.Question, qi, total int) (answer string, cancelled bool, err error) {
+	p := &pendingQuestion{
+		qid:      mcphttp.RandomToken(),
+		key:      key,
+		qi:       qi,
+		total:    total,
+		question: q,
+		kind:     pendingKindAsk,
+		selected: make(map[int]bool),
+		ch:       make(chan questionOutcome, 1),
+	}
+	if err := b.registerPending(p); err != nil {
+		return "", false, err
+	}
+	if err := b.sendQuestionCard(ctx, replyTo, p); err != nil {
+		b.dropPending(p)
+		return "", false, err
+	}
+
+	timeout := time.Duration(b.cfg.QuestionTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case outcome := <-p.ch:
+		return outcome.answer, outcome.cancelled, nil
+	case <-timer.C:
+		b.resolvePending(p, "", true, "等待超时", "")
+		return "", true, nil
+	case <-ctx.Done():
+		b.resolvePending(p, "", true, "已取消", "")
+		return "", false, ctx.Err()
+	}
 }
 
 // handleBypassRequest is the MCP request_bypass tool implementation: it sends

@@ -20,6 +20,7 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
+	"fx-lark/internal/ask"
 	"fx-lark/internal/bypass"
 	"fx-lark/internal/caps"
 	"fx-lark/internal/card"
@@ -67,9 +68,7 @@ type conversation struct {
 	feishuMCP atomic.Bool
 	// sender is the open_id of the message the worker is currently
 	// processing, used to attribute bypass requests.
-	sender atomic.Value
-	// turns counts completed prompt turns for WaitTurns.
-	turns    atomic.Int64
+	sender   atomic.Value
 	mcpToken string
 	sess     *fxsession.Session
 	jobs     chan job
@@ -160,7 +159,13 @@ type Bridge struct {
 	adminPlan   capabilityPlan
 	bypass      *bypass.Store
 	topicGrants map[string][]bypass.Grant
-	initErr     error
+	// replyModes persists group-level reply modes (replymodes.toml); a chat
+	// present there overrides its configured groupPolicy. topicReplyModes
+	// holds per-topic overrides for this run (memory only); topics without
+	// one inherit the group mode.
+	replyModes      *state.ReplyModeStore
+	topicReplyModes map[string]bool
+	initErr         error
 
 	chatMu    sync.Mutex
 	chatCache map[string]feishu.ChatInfo
@@ -265,7 +270,80 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 			b.logger.Printf("bypass grants load failed (grants stay empty, writes refused): %v", loadErr)
 		}
 	}
+	// Group-level reply modes persist next to the state file; topics inherit
+	// them, and they adjust the chat's effective groupPolicy.
+	replyModePath := filepath.Join(filepath.Dir(cfg.StatePathFor(cfg.AppName)), "replymodes.toml")
+	if rmStore, err := state.OpenReplyModes(replyModePath); err != nil {
+		b.initErr = err
+		return b
+	} else {
+		b.replyModes = rmStore
+		if loadErr := rmStore.LoadErr(); loadErr != nil {
+			b.logger.Printf("reply modes load failed (modes stay empty, writes refused): %v", loadErr)
+		}
+	}
+	b.topicReplyModes = map[string]bool{}
 	return b
+}
+
+// groupReplyMentionOnly returns the group-level reply mode for chatID and
+// whether an override exists.
+func (b *Bridge) groupReplyMentionOnly(chatID string) (bool, bool) {
+	return b.replyModes.Get(chatID)
+}
+
+// effectiveGroupPolicy returns the group chat's effective groupPolicy: the
+// group-level reply mode override when present (mention/always mapped to
+// mention/open), otherwise the configured policy.
+func (b *Bridge) effectiveGroupPolicy(chatID string) string {
+	if mentionOnly, set := b.groupReplyMentionOnly(chatID); set {
+		if mentionOnly {
+			return "mention"
+		}
+		return "open"
+	}
+	return b.cfg.GroupPolicyForChat(chatID)
+}
+
+// effectiveSessionMode returns how the chat organizes fx sessions: "topic"
+// (default: each @ opens its own topic session) or "shared" (one chat-wide
+// session, /new resets). Precedence: /mode command override (replymodes.toml)
+// > groups.<chat_id>.sessionMode > global sessionMode config.
+func (b *Bridge) effectiveSessionMode(chatID string) string {
+	if mode, set := b.replyModes.SessionMode(chatID); set {
+		return mode
+	}
+	return b.cfg.SessionModeForChat(chatID)
+}
+
+// messageIgnored reports whether the message text matches the chat's
+// ignoreMessagePatterns: case-insensitive wildcard match (* any sequence,
+// ? one rune) against the whole parsed text. Matched messages are dropped
+// silently before any reaction, reply, or session work.
+func (b *Bridge) messageIgnored(chatID, text string) bool {
+	patterns := b.cfg.IgnoreMessagePatternsForChat(chatID)
+	if len(patterns) == 0 {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for _, pattern := range patterns {
+		if skillhook.WildcardMatch(strings.ToLower(pattern), lower) {
+			return true
+		}
+	}
+	return false
+}
+
+// topicReplyMentionOnly returns the topic-level reply mode: the in-memory
+// topic override when set, otherwise the inherited group mode.
+func (b *Bridge) topicReplyMentionOnly(key, chatID string) (mentionOnly bool, set bool) {
+	b.mu.Lock()
+	v, ok := b.topicReplyModes[key]
+	b.mu.Unlock()
+	if ok {
+		return v, true
+	}
+	return b.groupReplyMentionOnly(chatID)
 }
 
 func (b *Bridge) planForChat(chatID string) capabilityPlan {
@@ -470,21 +548,44 @@ func (b *Bridge) engagedTopic(key string) bool {
 }
 
 func (b *Bridge) handleMessage(msg *feishu.Message) {
-	if msg.SenderType != "" && msg.SenderType != "user" {
+	// Feishu reports sender_type "bot" for messages other bots/apps sent into
+	// a chat. They are processed like user messages so automations can talk
+	// to the assistant — except this bot's own messages, which would loop
+	// back into the conversation. Group messages still pass the mention /
+	// engaged-topic gating below, same as user senders.
+	if msg.SenderType != "" && msg.SenderType != "user" && msg.SenderType != "bot" && msg.SenderType != "app" {
 		b.debugf("ignore %s sender message=%s", msg.SenderType, msg.MessageID)
+		return
+	}
+	if (msg.SenderType == "bot" || msg.SenderType == "app") && msg.SenderOpenID != "" && msg.SenderOpenID == b.botOpenID {
+		b.debugf("ignore self message=%s", msg.MessageID)
 		return
 	}
 	if !b.claim(msg.MessageID) {
 		b.debugf("duplicate message ignored: %s", msg.MessageID)
 		return
 	}
-	groupPolicy := b.cfg.GroupPolicyForChat(msg.ChatID)
+	key := feishu.ConversationKey(msg)
+	if b.effectiveSessionMode(msg.ChatID) == "shared" {
+		// Shared session mode: every message of the chat lands in the
+		// chat-wide session instead of per-topic sessions.
+		if msg.ChatType == "group" {
+			key = "group:" + msg.ChatID
+		} else if msg.ChatType == "p2p" {
+			key = "p2p:" + msg.SenderOpenID
+		}
+	}
 	text, err := feishu.ParseContent(msg, b.botOpenID)
-	engaged := b.engagedTopic(feishu.ConversationKey(msg))
+	engaged := b.engagedTopic(key)
+	policy := b.effectiveGroupPolicy(msg.ChatID)
 	if err != nil {
 		if msg.ChatType == "group" {
 			mentioned := msg.IsMentioned(b.botOpenID)
-			if groupPolicy != "open" && !mentioned && !engaged {
+			if !mentioned && msg.AddressesOthers(b.botOpenID) {
+				b.debugf("group message addressed to others, ignored: %s", msg.MessageID)
+				return
+			}
+			if policy != "open" && !mentioned && !engaged {
 				b.debugf("group message ignored (not mentioned): %s", msg.MessageID)
 				return
 			}
@@ -497,10 +598,32 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	cmd := strings.ToLower(text)
 	if msg.ChatType == "group" {
 		mentioned := msg.IsMentioned(b.botOpenID)
-		if groupPolicy != "open" && !mentioned && !engaged && !isSlashCommand(text) {
-			b.debugf("group message ignored (not mentioned): %s", msg.MessageID)
+		// A message that @-addresses a concrete member other than us is not
+		// for this bot — whoever sent it (a human or another bot simulating
+		// a person). It is left alone even in an engaged topic or an open
+		// group.
+		if !mentioned && msg.AddressesOthers(b.botOpenID) {
+			b.debugf("group message addressed to others, ignored: %s", msg.MessageID)
 			return
 		}
+		// Reply mode: the topic override (memory) when set, else the
+		// inherited group mode. mention-only answers only @-mentions and
+		// slash commands. The effective groupPolicy (adjusted by the group
+		// reply mode) still quiets non-engaged conversations.
+		mentionOnly, _ := b.topicReplyMentionOnly(key, msg.ChatID)
+		if !mentioned && !isSlashCommand(text) {
+			if mentionOnly || (policy != "open" && !engaged) {
+				b.debugf("group message ignored (mention-only=%v policy=%s engaged=%v): %s", mentionOnly, policy, engaged, msg.MessageID)
+				return
+			}
+		}
+	}
+
+	// Messages matching the chat's ignoreMessagePatterns are dropped
+	// silently, before the emoji reaction and any session/command handling.
+	if b.messageIgnored(msg.ChatID, text) {
+		b.debugf("message ignored by ignoreMessagePatterns: %s", msg.MessageID)
+		return
 	}
 
 	// Acknowledge receipt with one emoji reaction before processing.
@@ -511,21 +634,30 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		rawPreview = rawPreview[:500] + "…"
 	}
 	b.debugf("message %s key=%s chat=%s type=%s len=%d parent=%s root=%s thread=%s raw=%q",
-		msg.MessageID, feishu.ConversationKey(msg), msg.ChatType, msg.MsgType, len(text),
+		msg.MessageID, key, msg.ChatType, msg.MsgType, len(text),
 		msg.ParentID, msg.RootID, msg.ThreadID, rawPreview)
-
-	key := feishu.ConversationKey(msg)
 
 	// Immediate commands, handled even while a turn runs.
 	if cmd == "/stop" {
-		pendingCancelled := b.cancelPendingForConversation(key, "已停止")
-		cancelled := pendingCancelled
+		// The /stop may arrive outside the busy topic (a bare message maps to
+		// the chat-wide key); cancel this conversation first, then every other
+		// conversation of the same chat so the request still reaches a running
+		// topic session.
+		cancelled := b.cancelPendingForConversation(key, "已停止")
 		if conv := b.lookupConversation(key); conv != nil && conv.sess.Cancel() {
 			cancelled = true
 		}
+		stopped := 0
 		if cancelled {
+			stopped = 1
+		}
+		stopped += b.stopChatBusy(key, chatPrefix(msg))
+		switch {
+		case stopped > 1:
+			b.replyText(msg.MessageID, fmt.Sprintf("已发送停止请求（%d 个会话）。", stopped))
+		case stopped == 1:
 			b.replyText(msg.MessageID, "已发送停止请求。")
-		} else {
+		default:
 			b.replyText(msg.MessageID, "当前没有进行中的处理。")
 		}
 		return
@@ -538,6 +670,16 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		b.replyText(msg.MessageID, helpText)
 		return
 	}
+	if cmd == "/reply" || strings.HasPrefix(cmd, "/reply ") {
+		arg := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(text), "/reply"))
+		b.replyText(msg.MessageID, b.handleReplyCommand(key, msg, arg))
+		return
+	}
+	if cmd == "/mode" || strings.HasPrefix(cmd, "/mode ") {
+		arg := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(text), "/mode"))
+		b.replyText(msg.MessageID, b.handleModeCommand(msg, arg))
+		return
+	}
 
 	admin := b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID)
 	plan := b.planForMessage(msg.ChatID, key, msg.SenderOpenID, admin)
@@ -546,6 +688,11 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		b.cancelPendingForConversation(key, "已开始新会话")
 		b.enqueuePlanChange(conv, plan, msg)
 		conv.sess.Cancel()
+		if msg.MessageID != "" {
+			// /new resets the gap clock so the next turn does not ask about a
+			// session that was just reset explicitly.
+			b.store.MarkLastMessage(key, msg.MessageID)
+		}
 		b.enqueue(conv, job{kind: jobReset, msg: msg})
 		return
 	}
@@ -624,10 +771,10 @@ func (b *Bridge) enqueuePlanChange(conv *conversation, plan capabilityPlan, msg 
 func isSlashCommand(text string) bool {
 	cmd := strings.ToLower(strings.TrimSpace(text))
 	switch cmd {
-	case "/new", "/stop", "/status", "/help", "/commands":
+	case "/new", "/stop", "/status", "/help", "/commands", "/reply", "/mode":
 		return true
 	}
-	return strings.HasPrefix(cmd, "/workspace")
+	return strings.HasPrefix(cmd, "/workspace") || strings.HasPrefix(cmd, "/reply ") || strings.HasPrefix(cmd, "/mode ")
 }
 
 func (b *Bridge) enqueue(conv *conversation, j job) {
@@ -907,10 +1054,11 @@ func (b *Bridge) newSession(key, chatID string, plan capabilityPlan, workspace s
 	return sess
 }
 
-// registerBridgeMCP attaches a fresh loopback MCP endpoint (ask_user and
-// request_bypass) for one conversation key. It returns the endpoint URL and
-// its token. The endpoint is attached for every plan so request_bypass stays
-// reachable even in mcp=none chats; ask_user itself is gated by feishuMCP.
+// registerBridgeMCP attaches a fresh loopback MCP endpoint (ask_user,
+// request_bypass and set_reply_mode) for one conversation key. It returns the
+// endpoint URL and its token. The endpoint is attached for every plan so
+// request_bypass and set_reply_mode stay reachable even in mcp=none chats;
+// ask_user itself is gated by feishuMCP.
 func (b *Bridge) registerBridgeMCP(key string) (string, string) {
 	qSrv, err := b.ensureQuestionServer()
 	if err != nil {
@@ -921,6 +1069,8 @@ func (b *Bridge) registerBridgeMCP(key string) (string, string) {
 		switch name {
 		case "request_bypass":
 			return b.handleBypassRequest(ctx, key, args)
+		case "set_reply_mode":
+			return b.handleSetReplyMode(ctx, key, args)
 		default:
 			return b.handleAskTool(ctx, key, args)
 		}
@@ -928,63 +1078,189 @@ func (b *Bridge) registerBridgeMCP(key string) (string, string) {
 	return qSrv.URL(token), token
 }
 
-// UseContext binds ctx as the bridge root context for direct API use (CLI
-// prompt injection) before conversations are created; Run binds its own.
-func (b *Bridge) UseContext(ctx context.Context) {
-	b.rootCtx, b.cancelRoot = context.WithCancel(ctx)
+// handleSetReplyMode is the MCP set_reply_mode tool: the agent toggles how a
+// conversation answers. scope=topic (default) switches the current topic in
+// memory; scope=group switches the whole group — persisted next to the state
+// file and adjusting the chat's effective groupPolicy — and topics inherit it.
+func (b *Bridge) handleSetReplyMode(ctx context.Context, key string, rawArgs json.RawMessage) (string, error) {
+	_ = ctx
+	var args struct {
+		Mode  string `json:"mode"`
+		Scope string `json:"scope"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return "", fmt.Errorf("解析参数失败: %w", err)
+	}
+	mode := strings.ToLower(strings.TrimSpace(args.Mode))
+	scope := strings.ToLower(strings.TrimSpace(args.Scope))
+	if scope == "" {
+		scope = "topic"
+	}
+	if scope != "topic" && scope != "group" {
+		return "", fmt.Errorf(`scope 必须是 "topic"（当前话题，内存内有效）或 "group"（整个群，持久化并调整 groupPolicy）`)
+	}
+	if mode != "always" && mode != "mention" && mode != "default" {
+		return "", fmt.Errorf("mode 必须是 always（回复所有消息）、mention（仅 @ 我才回复）或 default（跟随群级/配置）")
+	}
+	conv := b.lookupConversation(key)
+	if conv == nil {
+		return "", fmt.Errorf("conversation not found")
+	}
+	if strings.HasPrefix(key, "p2p:") {
+		return "", fmt.Errorf("单聊会话始终回复所有消息，不支持切换回复模式")
+	}
+	if scope == "group" {
+		return b.setGroupReplyMode(key, conv.chatID, conv.currentSender(), mode)
+	}
+	// Topic scope: in-memory override for this conversation.
+	mentionOnly := mode == "mention"
+	b.mu.Lock()
+	if mode == "default" {
+		delete(b.topicReplyModes, key)
+	} else {
+		b.topicReplyModes[key] = mentionOnly
+	}
+	b.mu.Unlock()
+	if mode == "mention" {
+		return "已切换：当前话题内仅 @ 我才回复（内存内有效，重启或恢复默认后继承群级模式）。请告知用户已生效。", nil
+	}
+	if mode == "always" {
+		return "已恢复：当前话题内所有消息都会回复（覆盖群级模式）。", nil
+	}
+	return "已清除话题覆盖：当前话题继承群级回复模式。", nil
 }
 
-// InitErr reports the error that made the bridge unusable, if any.
-func (b *Bridge) InitErr() error {
-	return b.initErr
-}
-
-// InjectUserPrompt enqueues a synthetic user message into the conversation it
-// maps to, as if the user had sent it in Feishu: topic/thread sessions resolve
-// from msg.RootID, the capability plan follows the sender (admins and bypass
-// grants apply), the response streams anchored at msg.MessageID, and message
-// deduplication is skipped so the same anchor can be reused. Returns the
-// conversation key.
-func (b *Bridge) InjectUserPrompt(msg *feishu.Message, text string) (string, error) {
-	if b.initErr != nil {
-		return "", b.initErr
+// setGroupReplyMode applies the group-level reply mode: it persists the
+// override and adjusts the chat's effective groupPolicy (mention/always map
+// to mention/open). Group scope is admin-only.
+func (b *Bridge) setGroupReplyMode(key, chatID, sender, mode string) (string, error) {
+	if sender == "" {
+		return "", fmt.Errorf("无法确定发送者身份")
 	}
-	if msg == nil || msg.ChatID == "" {
-		return "", fmt.Errorf("message missing chat id")
+	if !b.cfg.IsAdminForChat(chatID, sender) {
+		return "", fmt.Errorf("仅管理员可调整群级回复模式")
 	}
-	if msg.SenderType == "" {
-		msg.SenderType = "user"
-	}
-	key := feishu.ConversationKey(msg)
-	admin := b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID)
-	plan := b.planForMessage(msg.ChatID, key, msg.SenderOpenID, admin)
-	conv := b.getConversation(key, msg.ChatID, plan)
-	b.enqueuePlanChange(conv, plan, msg)
-	b.enqueue(conv, job{kind: jobPrompt, msg: msg, text: strings.TrimSpace(text)})
-	return key, nil
-}
-
-// CompletedTurns reports how many prompt turns have finished for key.
-func (b *Bridge) CompletedTurns(key string) int64 {
-	if conv := b.lookupConversation(key); conv != nil {
-		return conv.turns.Load()
-	}
-	return 0
-}
-
-// WaitTurns blocks until key completes at least n more prompt turns than
-// baseline (take the baseline from CompletedTurns before injecting); returns
-// false when the deadline passes first.
-func (b *Bridge) WaitTurns(key string, baseline int64, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for {
-		if b.CompletedTurns(key) >= baseline+1 {
-			return true
+	var replyText string
+	switch mode {
+	case "mention":
+		if err := b.replyModes.Set(chatID, true); err != nil {
+			return "", fmt.Errorf("保存群级回复模式失败: %w", err)
 		}
-		if time.Now().After(deadline) {
-			return false
+		replyText = "群级回复模式已切换：整个群仅 @ 我才回复（groupPolicy 调整为 mention），所有话题默认继承；重启后仍生效。当前话题也已随之安静。"
+	case "always":
+		if err := b.replyModes.Set(chatID, false); err != nil {
+			return "", fmt.Errorf("保存群级回复模式失败: %w", err)
 		}
-		time.Sleep(200 * time.Millisecond)
+		replyText = "群级回复模式已切换：整个群回复所有消息（groupPolicy 调整为 open），所有话题默认继承；重启后仍生效。"
+	case "default":
+		if err := b.replyModes.Clear(chatID); err != nil {
+			return "", fmt.Errorf("清除群级回复模式失败: %w", err)
+		}
+		replyText = "群级覆盖已清除：该群跟随配置中的 groupPolicy。"
+	}
+	b.mu.Lock()
+	delete(b.topicReplyModes, key)
+	b.mu.Unlock()
+	return replyText, nil
+}
+
+// handleReplyCommand implements the /reply slash command. In a topic it
+// switches the topic mode (memory); /reply group ... switches the whole group
+// (persisted, admin-only); /reply shows the current modes.
+func (b *Bridge) handleReplyCommand(key string, msg *feishu.Message, arg string) string {
+	if msg.ChatType != "group" {
+		return "/reply 仅群聊会话支持；单聊始终回复所有消息。"
+	}
+	fields := strings.Fields(strings.ToLower(arg))
+	rest := strings.Join(fields, " ")
+	if rest == "group" || strings.HasPrefix(rest, "group ") {
+		if msg.SenderOpenID == "" || !b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID) {
+			return "仅管理员可调整群级回复模式。"
+		}
+		mode := strings.TrimSpace(strings.TrimPrefix(rest, "group"))
+		switch mode {
+		case "mention", "always", "default":
+			if res, err := b.setGroupReplyMode(key, msg.ChatID, msg.SenderOpenID, mode); err != nil {
+				return err.Error()
+			} else {
+				return res
+			}
+		case "":
+			if mentionOnly, set := b.groupReplyMentionOnly(msg.ChatID); set {
+				if mentionOnly {
+					return "群级回复模式：仅 @ 我才回复（/reply group always 恢复；/reply group default 跟随配置）。"
+				}
+				return "群级回复模式：回复所有消息（/reply group mention 收紧；/reply group default 跟随配置）。"
+			}
+			return "群级回复模式：跟随配置中的 groupPolicy（/reply group mention|always|default 调整）。"
+		default:
+			return "用法：/reply group [always|mention|default]"
+		}
+	}
+	isTopic := strings.Contains(key, ":thread:")
+	switch rest {
+	case "always", "mention", "default":
+		if !isTopic {
+			return "当前会话不是话题：请用 /reply group [always|mention|default] 调整群级模式。"
+		}
+		// Topic scope is in-memory and needs no active fx session, so /reply
+		// works as the very first command of a fresh topic.
+		b.mu.Lock()
+		switch rest {
+		case "mention":
+			b.topicReplyModes[key] = true
+		default:
+			delete(b.topicReplyModes, key)
+		}
+		b.mu.Unlock()
+		if rest == "mention" {
+			return "已切换：当前话题内仅 @ 我才回复（内存内有效，恢复默认后继承群级模式）。"
+		}
+		if rest == "always" {
+			return "已恢复：当前话题内所有消息都会回复（覆盖群级模式）。"
+		}
+		return "已清除话题覆盖：当前话题继承群级回复模式。"
+	case "":
+		mentionOnly, _ := b.topicReplyMentionOnly(key, msg.ChatID)
+		if mentionOnly {
+			return "当前话题回复模式：仅 @ 我才回复（/reply always 恢复；/reply group ... 调整群级）。"
+		}
+		return "当前话题回复模式：回复所有消息（/reply mention 切换为仅 @ 响应；/reply group ... 调整群级）。"
+	default:
+		return "用法：/reply [always|mention|default]（当前话题）；/reply group [always|mention|default]（整个群，管理员）。"
+	}
+}
+
+// handleModeCommand switches the chat session mode: topic (default, each @
+// opens its own topic session) or shared (one chat-wide session, /new
+// resets). Works for groups (admin-only, persisted in replymodes.toml like
+// the /reply group mode) and p2p chats (the peer may switch freely).
+func (b *Bridge) handleModeCommand(msg *feishu.Message, arg string) string {
+	switch arg {
+	case "":
+		if b.effectiveSessionMode(msg.ChatID) == "shared" {
+			if msg.ChatType == "p2p" {
+				return "当前会话模式：共享会话（单聊所有消息共享一个会话，/new 重置；/mode topic 恢复 @ 创建话题）。"
+			}
+			return "当前会话模式：共享会话（整群一个会话，/new 重置；/mode topic 切回话题模式）。"
+		}
+		if msg.ChatType == "p2p" {
+			return "当前会话模式：话题（@ 创建新话题会话，普通消息走共享会话；/mode shared 切换为全部共享）。"
+		}
+		return "当前会话模式：话题（每次 @ 创建新话题会话；/mode shared 切换为整群共享会话）。"
+	case "topic", "shared":
+		if msg.ChatType == "group" && !b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID) {
+			return "仅管理员可切换群会话模式。"
+		}
+		if err := b.replyModes.SetSessionMode(msg.ChatID, arg); err != nil {
+			return "保存会话模式失败：" + err.Error()
+		}
+		if arg == "shared" {
+			return "已切换：共享会话模式（所有消息共享一个会话，/new 重置；间隔超过阈值的新消息会先询问是否开启新会话；/mode topic 切回）。"
+		}
+		return "已切换：话题模式（@ 创建新话题会话，普通消息走共享会话；/mode shared 切换为全部共享）。"
+	default:
+		return "用法：/mode [topic|shared]。topic=@ 创建新话题会话（默认）；shared=所有消息共享一个会话（/new 重置，间隔超阈值先询问）。"
 	}
 }
 
@@ -1000,28 +1276,20 @@ func (b *Bridge) runWorker(conv *conversation) {
 			case jobPrompt:
 				b.touchActivity(conv)
 				b.processPrompt(b.rootCtx, conv, j.msg, j.text)
-				conv.turns.Add(1)
 			case jobReset:
 				b.touchActivity(conv)
 				// /new is a full reset: fall back to the configured global
 				// workspace, so changing workspace in config.toml applies to
 				// existing conversations with /new instead of being pinned to
 				// the saved per-conversation workspace forever.
-				if b.cfg.Workspace != "" {
-					conv.sess.SetWorkspace(b.cfg.Workspace)
-				}
-				conv.sess.Reset(b.rootCtx)
-				ctx, cancel := context.WithTimeout(b.rootCtx, 90*time.Second)
-				err := conv.sess.Connect(ctx)
-				cancel()
-				if err != nil {
+				if err := b.resetConversationSession(conv); err != nil {
 					b.replyText(j.msg.MessageID, "已结束旧会话，但新建 fx 会话失败："+err.Error())
 					break
 				}
 				st := conv.sess.Status()
 				if st.SessionID != "" {
 					reply := fmt.Sprintf("已开始新会话。\n会话 ID: %s\n工作区: %s", st.SessionID, st.Workspace)
-					if hint := topicHint(j.msg); hint != "" {
+					if hint := b.topicHint(j.msg); hint != "" {
 						reply += "\n" + hint
 					}
 					b.replyTextAuto(b.rootCtx, j.msg, reply)
@@ -1033,7 +1301,7 @@ func (b *Bridge) runWorker(conv *conversation) {
 				conv.sess.Reset(b.rootCtx)
 				conv.sess.SetWorkspace(j.workspace)
 				reply := fmt.Sprintf("已切换工作区：%s\n下一条消息将使用新工作区并创建新会话。", j.workspace)
-				if hint := topicHint(j.msg); hint != "" {
+				if hint := b.topicHint(j.msg); hint != "" {
 					reply += "\n" + hint
 				}
 				b.replyTextAuto(b.rootCtx, j.msg, reply)
@@ -1047,25 +1315,29 @@ func (b *Bridge) runWorker(conv *conversation) {
 	}
 }
 
-// topicHint returns a reminder appended to bot replies in group chats when the
-// user message is a bare top-level mention (no thread/root/parent): the bot
-// creates a topic with its reply, and replying inside that topic keeps the
-// context while another bare mention starts a fresh session. P2P chats and
-// in-thread replies share context already and get no hint.
-func topicHint(msg *feishu.Message) string {
-	if msg == nil || msg.ChatType == "p2p" {
+// topicHint returns a reminder appended to bot replies when the user message
+// is a bare top-level mention (no thread/root/parent): the bot creates a topic
+// with its reply, and replying inside that topic keeps the context while
+// another bare mention starts a fresh session. In p2p chats only an explicit
+// @-mention creates a topic; plain messages keep the shared session and get
+// no hint. Shared session mode never creates topics, so no hint either.
+// In-thread replies already carry their topic.
+func (b *Bridge) topicHint(msg *feishu.Message) string {
+	if msg == nil {
 		return ""
 	}
 	if msg.ThreadID != "" || msg.RootID != "" || msg.ParentID != "" {
 		return ""
 	}
+	if msg.ChatType == "p2p" && len(msg.Mentions) == 0 {
+		return ""
+	}
+	if b.effectiveSessionMode(msg.ChatID) == "shared" {
+		return ""
+	}
 	return "💡 已为本次对话创建话题：在该话题内引用/回复即可继续（无需 @），上下文会延续；直接再次 @ 机器人会创建新话题（全新会话）。"
 }
 
-// replyInThread reports whether the bot's reply should ask Feishu to create a
-// topic (reply_in_thread=true). Only bare top-level group mentions qualify;
-// p2p chats have one shared session, replies and threads already carry their
-// topic, and topic-form groups make every message a topic by itself.
 // applyCapabilities switches a conversation's fx process to the message
 // sender's capability plan. Widening the plan (a bypass grant or admin
 // takeover) restarts the process but keeps the fx session context; narrowing
@@ -1113,11 +1385,31 @@ func (b *Bridge) applyCapabilities(conv *conversation, plan capabilityPlan) {
 		conv.key, conv.admin.Load(), plan.mcpFilter.String(), plan.skillsFilter.String(), !widening)
 }
 
+// replyInThread reports whether the bot's reply should ask Feishu to create a
+// topic (reply_in_thread=true). Qualifying messages: bare top-level group
+// mentions (normal groups), and bare p2p messages that actively @-mention the
+// bot — both open their own topic session. Plain p2p messages keep the shared
+// session, in-thread replies already carry their topic, and topic-form groups
+// make every message a topic by itself.
 func (b *Bridge) replyInThread(ctx context.Context, msg *feishu.Message) bool {
-	if msg == nil || msg.ChatType != "group" {
+	if msg == nil {
 		return false
 	}
 	if msg.ThreadID != "" || msg.RootID != "" || msg.ParentID != "" {
+		return false
+	}
+	if msg.ChatType == "p2p" {
+		if b.effectiveSessionMode(msg.ChatID) == "shared" {
+			// Shared session mode: plain replies, no topic creation.
+			return false
+		}
+		return len(msg.Mentions) > 0
+	}
+	if msg.ChatType != "group" {
+		return false
+	}
+	if b.effectiveSessionMode(msg.ChatID) == "shared" {
+		// Shared session mode: plain replies, no topic creation.
 		return false
 	}
 	if info := b.cachedChatInfo(ctx, msg.ChatID); info != nil {
@@ -1165,12 +1457,96 @@ func (b *Bridge) replyTextAuto(ctx context.Context, msg *feishu.Message, text st
 	b.replyText(msg.MessageID, text)
 }
 
+// sessionGapAskNeeded reports whether a turn should first ask the user
+// whether to start a new fx session: only on chat-wide shared sessions — p2p
+// plain-message sessions and group shared mode — and only when the previous
+// processed message is older than the configured gap (sessionGapAskSec; 0
+// disables). Topic sessions are isolated and never ask.
+func (b *Bridge) sessionGapAskNeeded(conv *conversation, msg *feishu.Message) bool {
+	if msg == nil || strings.Contains(conv.key, ":thread:") {
+		return false
+	}
+	shared := msg.ChatType == "p2p" ||
+		(msg.ChatType == "group" && b.effectiveSessionMode(msg.ChatID) == "shared")
+	if !shared {
+		return false
+	}
+	gapSec := b.cfg.SessionGapAskSecForChat(msg.ChatID)
+	if gapSec <= 0 {
+		return false
+	}
+	saved := b.store.Get(conv.key)
+	if saved.LastMsgAt == 0 {
+		return false
+	}
+	return time.Since(time.UnixMilli(saved.LastMsgAt)) > time.Duration(gapSec)*time.Second
+}
+
+// gapHumanized renders a gap threshold in seconds for user-visible text.
+func gapHumanized(sec int) string {
+	if sec >= 60 && sec%60 == 0 {
+		return fmt.Sprintf("%d 分钟", sec/60)
+	}
+	return fmt.Sprintf("%d 秒", sec)
+}
+
+// askSessionGap renders an ask_user card asking whether to start a new fx
+// session, returning the user's choice; timeouts and cancellations keep the
+// current session.
+func (b *Bridge) askSessionGap(ctx context.Context, conv *conversation, msg *feishu.Message) bool {
+	replyTo := conv.replyTarget()
+	if replyTo == "" {
+		return false
+	}
+	question := ask.Question{
+		Header:   "新会话",
+		Question: fmt.Sprintf("距离上一条消息已超过 %s，是否开启新会话？", gapHumanized(b.cfg.SessionGapAskSecForChat(msg.ChatID))),
+		Options: []ask.Option{
+			{Label: "开启新会话", Description: "清空上下文后处理本条消息"},
+			{Label: "继续当前会话", Description: "沿用现有上下文"},
+		},
+	}
+	answer, cancelled, err := b.askQuestionCard(ctx, conv.key, replyTo, question, 0, 1)
+	if err != nil {
+		b.logger.Printf("[%s] session gap prompt failed: %v", conv.key, err)
+		return false
+	}
+	if cancelled {
+		return false
+	}
+	return strings.Contains(answer, "开启新会话")
+}
+
+// resetConversationSession restarts the conversation's fx session with /new
+// semantics (workspace falls back to the configured global workspace).
+func (b *Bridge) resetConversationSession(conv *conversation) error {
+	if b.cfg.Workspace != "" {
+		conv.sess.SetWorkspace(b.cfg.Workspace)
+	}
+	conv.sess.Reset(b.rootCtx)
+	ctx, cancel := context.WithTimeout(b.rootCtx, 90*time.Second)
+	err := conv.sess.Connect(ctx)
+	cancel()
+	return err
+}
+
 func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *feishu.Message, text string) {
 	conv.setCurrentSender(msg.SenderOpenID)
 	defer conv.setCurrentSender("")
 	conv.setReplyTarget(msg.MessageID)
 	defer conv.setReplyTarget("")
 	defer b.cancelPendingForConversation(conv.key, "已结束")
+
+	// A shared-session turn after a long gap first asks whether to start a
+	// fresh fx session, so unrelated follow-ups do not silently inherit stale
+	// context.
+	if b.sessionGapAskNeeded(conv, msg) {
+		if b.askSessionGap(ctx, conv, msg) {
+			if err := b.resetConversationSession(conv); err != nil {
+				b.logger.Printf("[%s] reset fx session after gap prompt failed: %v", conv.key, err)
+			}
+		}
+	}
 
 	runID := fmt.Sprintf("%d", time.Now().UnixNano())
 	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.replyInThread(ctx, msg), b.logger.Printf)
@@ -1179,6 +1555,7 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	workspace := b.conversationWorkspace(conv)
 	promptText, att := b.buildPrompt(ctx, workspace, msg, text)
 	promptText, att, injectedRootID := b.injectTopicRoot(ctx, conv, msg, promptText, att)
+	promptText, att = b.injectMissedTopicMessages(ctx, conv, msg, promptText, att)
 	if meta := b.messageContextBlock(ctx, msg, injectedRootID); meta != "" {
 		promptText = meta + "\n\n" + promptText
 	}
@@ -1195,6 +1572,12 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 		if rootID != "" {
 			if err := b.store.MarkTopicRoot(conv.key, rootID); err != nil {
 				b.logger.Printf("[%s] mark topic root %s failed: %v", conv.key, rootID, err)
+			}
+		}
+		// Advance the missed-context catch-up window / gap watermark.
+		if msg.MessageID != "" {
+			if err := b.store.MarkLastMessage(conv.key, msg.MessageID); err != nil {
+				b.logger.Printf("[%s] mark last message %s failed: %v", conv.key, msg.MessageID, err)
 			}
 		}
 	}
@@ -1214,7 +1597,7 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 	case "cancelled":
 		rep.Finish(finishCtx, "", card.StatusStopped, "")
 	case "end_turn", "max_tokens", "":
-		if hint := topicHint(msg); hint != "" {
+		if hint := b.topicHint(msg); hint != "" {
 			rep.Append("\n\n" + hint)
 		}
 		rep.Finish(finishCtx, "", card.StatusDone, "")
@@ -1264,6 +1647,101 @@ func (b *Bridge) injectTopicRoot(ctx context.Context, conv *conversation, msg *f
 	b.logger.Printf("[%s] inject topic root message %s type=%s text_len=%d images=%d files=%d", conv.key, rootID, info.MsgType, len(rendered), len(rootAtt.images), len(rootAtt.files))
 	b.debugf("injected topic root key=%s root=%s type=%s text=%q", conv.key, rootID, info.MsgType, rendered)
 	return "[话题根消息]\n" + rendered + "\n\n" + promptText, att.prepend(rootAtt), rootID
+}
+
+const (
+	maxMissedTopicMessages = 20
+	maxMissedTopicChars    = 6000
+)
+
+// injectMissedTopicMessages prepends the topic messages produced after the
+// last processed message (mention-only chatter, notifications) so a turn that
+// follows a gap still sees what happened in the topic meanwhile. The window
+// watermark is the conversation's stored last processed message id; without
+// one the whole thread counts as missed (capped). The topic root, the quoted
+// message, the bot's own replies and the current message are always excluded.
+func (b *Bridge) injectMissedTopicMessages(ctx context.Context, conv *conversation, msg *feishu.Message, promptText string, att promptAttachments) (string, promptAttachments) {
+	if b.feishu == nil || msg == nil || msg.ThreadID == "" || msg.MessageID == "" || !strings.Contains(conv.key, ":thread:") {
+		return promptText, att
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	items, err := b.feishu.ListThreadMessages(fetchCtx, msg.ThreadID)
+	cancel()
+	if err != nil {
+		b.debugf("list topic %s messages failed: %v", msg.ThreadID, err)
+		return promptText, att
+	}
+	saved := b.store.Get(conv.key)
+	start := 0
+	if saved.LastMsgID != "" {
+		for i, item := range items {
+			if item.MessageID == saved.LastMsgID {
+				start = i + 1
+				break
+			}
+		}
+	}
+	skip := map[string]bool{msg.MessageID: true, saved.TopicRootID: true, msg.RootID: true, msg.ParentID: true}
+	lines := make([]string, 0, len(items))
+	for _, item := range items[start:] {
+		if item.MessageID == "" || skip[item.MessageID] || item.Deleted {
+			continue
+		}
+		if b.botOpenID != "" && item.SenderID == b.botOpenID {
+			// Our own replies are already part of the session context.
+			continue
+		}
+		text, perr := feishu.ParseContent(&feishu.Message{MsgType: item.MsgType, Content: item.Content}, b.botOpenID)
+		if perr != nil || strings.TrimSpace(text) == "" {
+			switch item.MsgType {
+			case "image":
+				text = "[图片]"
+			case "file":
+				text = "[文件]"
+			default:
+				if perr != nil {
+					text = "[" + item.MsgType + " 消息]"
+				} else {
+					continue
+				}
+			}
+		}
+		text = strings.TrimSpace(text)
+		if strings.HasPrefix(text, "/") {
+			// Slash commands are handled inline, not conversation content.
+			continue
+		}
+		sender := item.SenderID
+		if sender == "" {
+			sender = item.SenderType
+		}
+		lines = append(lines, "- <"+sender+"> "+truncateRunes(text, 800))
+	}
+	if len(lines) > maxMissedTopicMessages {
+		lines = lines[len(lines)-maxMissedTopicMessages:]
+	}
+	total := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		total += len(lines[i])
+		if total > maxMissedTopicChars {
+			lines = lines[i+1:]
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return promptText, att
+	}
+	b.logger.Printf("[%s] inject %d missed topic messages (thread=%s)", conv.key, len(lines), msg.ThreadID)
+	block := "[话题内未处理的消息]\n（以下是上次处理后该话题内新产生的消息，按时间排序）\n" + strings.Join(lines, "\n") + "\n\n"
+	return block + promptText, att
+}
+
+func truncateRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "…"
 }
 
 func (b *Bridge) conversationWorkspace(conv *conversation) string {
@@ -1589,6 +2067,41 @@ func (b *Bridge) replyText(messageID, text string) {
 	}
 }
 
+// chatPrefix returns the conversation-key prefix shared by every conversation
+// of the message's chat: "group:<chat_id>:" / "p2p:<sender_open_id>:".
+func chatPrefix(msg *feishu.Message) string {
+	if msg.ChatType == "p2p" {
+		return "p2p:" + msg.SenderOpenID + ":"
+	}
+	return "group:" + msg.ChatID + ":"
+}
+
+// stopChatBusy cancels every other conversation of the same chat (keys with
+// the prefix) that has a running turn or pending question, returning how many
+// conversations a stop request reached. A bare /stop maps to the chat-wide
+// key, so without this it would miss a running topic session.
+func (b *Bridge) stopChatBusy(self, prefix string) int {
+	b.mu.Lock()
+	keys := make([]string, 0, len(b.convs))
+	for k := range b.convs {
+		if k != self && strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	b.mu.Unlock()
+	stopped := 0
+	for _, k := range keys {
+		cancelled := b.cancelPendingForConversation(k, "已停止")
+		if conv := b.lookupConversation(k); conv != nil && conv.sess.Cancel() {
+			cancelled = true
+		}
+		if cancelled {
+			stopped++
+		}
+	}
+	return stopped
+}
+
 func (b *Bridge) statusText(key, chatID string) string {
 	conv := b.lookupConversation(key)
 	workspace := b.cfg.Workspace
@@ -1631,23 +2144,43 @@ func (b *Bridge) statusText(key, chatID string) string {
 	if conv != nil && conv.admin.Load() {
 		adminMode = "开启（绕过 skills/工具/路径/域名/命令限制）"
 	}
-	return fmt.Sprintf("应用: %s（%s）\n会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）\n权限模式: %s\n群策略: %s\n管理员模式: %s\nMCP: %s\nSkills: %s\nAllowedCommands: %s\nDeniedCommands: %s",
+	replyMode := "继承群级"
+	if mentionOnly, set := b.topicReplyMentionOnly(key, chatID); set && mentionOnly {
+		replyMode = "仅 @ 我才回复"
+	} else if set {
+		replyMode = "全部"
+	}
+	groupModeText := "跟随配置"
+	if mentionOnly, set := b.groupReplyMentionOnly(chatID); set {
+		if mentionOnly {
+			groupModeText = "仅 @ 我才回复"
+		} else {
+			groupModeText = "全部"
+		}
+	}
+	return fmt.Sprintf("应用: %s（%s）\n会话: %s\n工作区: %s\nfx 会话: %s\n模型: %s\n状态: %s（排队 %d）\n权限模式: %s\n群策略: %s\n管理员模式: %s\n回复模式: %s（群级: %s）\nMCP: %s\nSkills: %s\nAllowedCommands: %s\nDeniedCommands: %s",
 		b.cfg.AppName, b.cfg.AppID, key, workspace, sessionID, model, stateText, queued,
-		b.cfg.PermissionModeForChat(chatID), b.cfg.GroupPolicyForChat(chatID), adminMode,
+		b.cfg.PermissionModeForChat(chatID), b.effectiveGroupPolicy(chatID), adminMode,
+		replyMode, groupModeText,
 		plan.mcpFilter.String(), plan.skillsFilter.String(),
 		strings.Join(plan.allowedCommands, ", "), strings.Join(plan.deniedCommands, ", "))
 }
 
 const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建新会话；工作区回落到全局配置的 workspace）
-/stop — 停止当前回复
+/stop — 停止当前会话的处理；在话题外发送时停止本群/本单聊所有正在处理的会话
 /status — 查看会话、工作区和模型
 /workspace <目录> — 切换工作区（会重置当前会话）
+/reply [always|mention|default] — 切换当前话题回复模式（内存内有效）
+/reply group [always|mention|default] — 切换整个群（持久化，管理员）
+/mode [topic|shared] — 切换会话模式（群聊需管理员；单聊可直接切换，持久化）：topic=@ 创建新话题会话（默认）；shared=所有消息共享一个会话，/new 重置，间隔超过 sessionGapAskSec 的新消息先询问是否开新会话
 /help — 显示帮助
 
 群聊上下文规则：
 - 机器人回复会自动创建话题：在该话题内直接发言（无需 @）即延续上下文
 - 引用/回复机器人的消息 → 同样延续该话题的会话上下文
 - 直接 @ 机器人（不在话题内）→ 开启全新会话并创建新话题
+- 消息里 @ 了其他成员（而不是我）时，机器人不打扰；@ 机器人则会响应
+- /reply mention 让当前话题只 @ 才回复；/reply always 恢复
 - 单聊（p2p）无此限制，整个会话共享上下文，/new 才重置
 
 直接发送文字即可与 fx 对话。`

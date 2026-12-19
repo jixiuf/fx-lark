@@ -14,8 +14,14 @@ type Conversation struct {
 	SessionID   string `json:"sessionId,omitempty"`
 	Workspace   string `json:"workspace,omitempty"`
 	TopicRootID string `json:"topicRootId,omitempty"`
-	App         string `json:"app,omitempty"`
-	UpdatedAt   int64  `json:"updatedAt,omitempty"`
+	// LastMsgID / LastMsgAt record the last message processed in the
+	// conversation: the missed-context catch-up window for topic sessions
+	// starts after it, and the shared-session gap prompt measures the idle
+	// gap from LastMsgAt. They survive /new.
+	LastMsgID string `json:"lastMsgID,omitempty"`
+	LastMsgAt int64  `json:"lastMsgAt,omitempty"`
+	App       string `json:"app,omitempty"`
+	UpdatedAt int64  `json:"updatedAt,omitempty"`
 }
 
 type fileState struct {
@@ -99,6 +105,21 @@ func (s *Store) MarkTopicRoot(key, rootID string) error {
 	s.mu.Lock()
 	conv := s.data.Conversations[key]
 	conv.TopicRootID = rootID
+	conv.UpdatedAt = time.Now().UnixMilli()
+	s.data.Conversations[key] = conv
+	err := s.saveLocked()
+	s.mu.Unlock()
+	return err
+}
+
+// MarkLastMessage records the last message processed in a conversation: the
+// missed-context catch-up window starts after it, and the shared-session gap
+// prompt measures the idle gap from its time.
+func (s *Store) MarkLastMessage(key, messageID string) error {
+	s.mu.Lock()
+	conv := s.data.Conversations[key]
+	conv.LastMsgID = messageID
+	conv.LastMsgAt = time.Now().UnixMilli()
 	conv.UpdatedAt = time.Now().UnixMilli()
 	s.data.Conversations[key] = conv
 	err := s.saveLocked()

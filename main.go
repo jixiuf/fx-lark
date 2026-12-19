@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -85,6 +86,9 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
   allowedDomains / deniedDomains：web_fetch 域名限制（支持 *.example.com）。
   admins：管理员 open_id（ou_ 开头）列表；其消息绕过 skills/工具/路径/域名/命令策略并按 mcp=all 加载 MCP。
     可在 app / 群级覆盖；群级 [] 关闭该群绕过。切换身份时会重置 fx 会话（上下文清空，工作区保留）。
+  ignoreMessagePatterns：消息忽略模式列表（* 任意字符，? 单字符；不区分大小写，匹配整条消息文本）。
+    命中任一模式的消息被静默忽略（不回复、不加表情回执、不进会话），管理员消息同样忽略；
+    可在 app / 群级配置，群级 [] 关闭该群忽略。
   非管理员可由 Agent 调用 request_bypass（loopback MCP）发起审批卡片，仅 admins 点「允许」生效：
     restriction 取 all/skills/tools/paths/domains/commands；scope=topic 仅当前话题（内存），scope=group 写入
     ~/.fx-lark/bypasses.toml 重启仍生效；授权按发送者 open_id 生效，从下一条消息开始应用。
@@ -106,6 +110,8 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     allowedDomains = ["example.com", "*.example.com"] # 可选；web_fetch 域名白名单
     deniedDomains = ["localhost", "*.internal"]
     sessionIdleTimeoutSec = 172800   # 可选；fx acp 空闲回收秒数，默认 2 天，0 关闭
+    sessionMode = "topic"            # 可选；topic | shared，@ 是否创建话题会话的默认值（groups.<chat_id> 可覆盖）
+    sessionGapAskSec = 600           # 可选；共享会话间隔询问秒数，默认 600，0 关闭
 
     [apps.default]
     appId = "cli_xxx"
@@ -116,6 +122,7 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     statePath = "~/.fx-lark/state-default.json" # 可选；该应用独立的会话绑定文件
     permissionMode = "auto"           # auto | ask | full-access
     groupPolicy = "mention"           # mention | open
+    ignoreMessagePatterns = ["签到*"]   # 可选；命中任一模式的消息被静默忽略
     system_prompt = """桥接注入的完整系统提示（默认模板已写入飞书提示，可自由修改或清空）"""
 
     [apps.default.groups.oc_xxx]      # 按 chat_id 覆盖/追加，群聊和单聊都有 oc_ 开头 chat_id
@@ -134,8 +141,11 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     allowedDomains = ["docs.example.com"]
     deniedDomains = ["bad.example.com"]
     admins = ["ou_your_open_id"]      # 覆盖 app 级 admins；[] 关闭该群绕过
+    sessionMode = "shared"            # 覆盖全局 sessionMode；topic | shared，留空继承
+    sessionGapAskSec = 300            # 覆盖全局 sessionGapAskSec；0 关闭询问
+    ignoreMessagePatterns = ["签到*", "ok"] # 覆盖 app 级忽略模式；[] 关闭该群忽略
   permissionMode / groupPolicy / domain / workspace / statePath / system_prompt / groups 跟随各自 app 配置。
-  groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略 / admins，并追加 system_prompt。
+  groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略 / admins / ignoreMessagePatterns / sessionMode / sessionGapAskSec，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
   groups 中留空的字段继承 app / 全局配置；其他未写字段同样继承。
   mcp / skills 过滤语法: all（默认）/ none / a,b / all,-a；只能通过 config.toml 配置。
@@ -165,26 +175,29 @@ const chatUsage = `用法:
 消息发送权限（单聊 im:message:send_as_bot 等）。
 
 目标（三选一）:
-  --root <id>      om_ 开头 = 话题根消息（在该话题内发送/注入）；
+  --root <id>      om_ 开头 = 话题根消息（在该话题内发送）；
                    omt_ 开头 = 话题 ID（自动解析出根消息）
   --to <id>        ou_ 开头 = 给该用户发单聊；oc_ 开头 = 发到该群
   --admin          给配置的所有 admins（ou_ 列表）逐个发单聊
 
-群内 @：文本消息中直接写 <at user_id="ou_xxx"></at> @ 指定成员，
-或 <at user_id="all"></at> @ 所有人（需开放平台对应权限），标签原样透传。
+群内 @：文本消息中直接写 <at user_id="ou_xxx"></at> @ 指定成员，或
+<at user_id="all"></at> @ 所有人（需开放平台对应权限），标签原样透传；
+user_id 也可以填已配置应用的别名（default/public）、appId，发送时自动
+解析成该应用的机器人 open_id，例如 <at user_id="default"></at> @ 助手。
 
 内容:
   --text <text>    文本内容；省略或为 - 时从 stdin 读取（支持管道多行）
 
-交给助手处理:
-  --agent          与 --root 搭配：先把内容以机器人身份发到话题内作为记录，
-                   再注入该话题绑定的 fx 会话触发助手，回复卡片跟随该消息；
-                   不带 --agent 时仅以机器人身份发通知，不会触发助手
-                   （飞书不会把机器人自己发的消息推回给机器人）
-  --sender <ou_..> --agent 可选：注入消息的发送者 open_id；默认用该群第一个
-                   admin（能力计划随之：管理员/绕过授权正常生效）
-  --no-post        --agent 时跳过外发，只注入（话题内看不到提问内容）
-  --timeout <sec>  --agent 等待处理的秒数（默认 600；超时退出会中断本轮）
+以指定 sender 身份发送:
+  --sender <alias>  以哪个应用的机器人发送：apps.<名称> 的 key（default/public）、
+                   appId、或该应用机器人 open_id（fx-lark bot-info --all 查看）。
+                   消息由该应用的机器人发出，serve 收到 sender_type=bot 的消息后
+                   按正常逻辑处理（群聊 @ / 话题规则、能力计划按 chat 配置生效）；
+                   该应用机器人必须在目标群里；省略时以 --lark-appid 应用的机器人发送
+以用户身份发送（可选）:
+  --sender ou_xxx + --token <user_access_token>（或 FX_LARK_USER_TOKEN）
+                   以人类用户身份发送；token 约 2 小时过期需重新获取
+                   仅支持 --root 或 --to oc_；不能与 --admin 搭配
 
 Flags:
   --config <path>       配置文件路径（默认 ~/.fx-lark/config.toml 或 FX_LARK_CONFIG）
@@ -198,7 +211,8 @@ Flags:
   fx-lark chat --root om_xxxxxxxx --text "补充说明"
   fx-lark chat --root omt_xxxxxxxx --text "补充说明"
   echo "多行内容" | fx-lark chat --to ou_xxxxxxxx
-  fx-lark chat --root om_xxx --agent --text "分析刚才的告警"
+  fx-lark chat --root om_xxx --sender public --text "以 public 应用的机器人发送，触发助手处理"
+  fx-lark chat --root om_xxx --sender ou_xxx --token "$USER_TOKEN" --text "以该用户身份发进话题"
 `
 
 const botInfoUsage = `用法:
@@ -220,7 +234,8 @@ const topicsUsage = `用法:
 
 列出桥接已绑定的会话及其话题根消息 ID（om_ 开头）。
 话题根 ID 即 ` + "`fx-lark chat --root`" + ` 的参数；
-` + "`chat --root <om_...>`" + ` 会把消息回复进该话题线程，` + "`--agent`" + ` 会把内容注入该话题的助手会话。
+` + "`chat --root <om_...>`" + ` 会把消息回复进该话题线程；机器人发消息不会触发助手，
+需要助手响应时让自动化机器人直接在群里发消息。
 
 默认只列出有话题根的会话；--all-conv 列出全部（含单聊和无话题群会话）。
 
@@ -632,9 +647,8 @@ type chatOptions struct {
 	to        string
 	root      string
 	admin     bool
-	agent     bool
 	sender    string
-	timeout   int
+	token     string
 	text      string
 }
 
@@ -652,9 +666,8 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.to, "to", "", "目标：ou_ 开头 = 给该用户发单聊；oc_ 开头 = 发到该群")
 	fs.StringVar(&opts.root, "root", "", "话题根消息 ID（om_）或话题 ID（omt_，自动解析），在该话题内发送/注入")
 	fs.BoolVar(&opts.admin, "admin", false, "发给配置的所有 admins（单聊）")
-	fs.BoolVar(&opts.agent, "agent", false, "把内容交给该话题绑定的助手会话处理（需与 --root 搭配）")
-	fs.StringVar(&opts.sender, "sender", "", "--agent 可选：注入消息的发送者 open_id；默认用该群第一个 admin")
-	fs.IntVar(&opts.timeout, "timeout", 600, "--agent 等待助手完成处理的秒数")
+	fs.StringVar(&opts.sender, "sender", "", "以谁的身份发送（ou_ 开头 open_id），需搭配 --token")
+	fs.StringVar(&opts.token, "token", "", "--sender 对应用户的 user_access_token（也可用 FX_LARK_USER_TOKEN）")
 	fs.StringVar(&opts.text, "text", "", "文本内容；省略或为 - 时从 stdin 读取")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -667,12 +680,15 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "参数错误: 多余参数: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
-	if opts.agent && opts.root == "" {
-		fmt.Fprintln(stderr, "--agent 需要 --root <om_|omt_> 指定要注入的话题")
+	if opts.token == "" {
+		opts.token = strings.TrimSpace(os.Getenv("FX_LARK_USER_TOKEN"))
+	}
+	if opts.sender != "" && opts.admin {
+		fmt.Fprintln(stderr, "--sender 不能与 --admin 搭配（--admin 逐个单聊以机器人身份发送）")
 		return 2
 	}
-	if opts.sender != "" && !opts.agent {
-		fmt.Fprintln(stderr, "--sender 仅与 --agent 搭配使用")
+	if opts.sender != "" && opts.to != "" && strings.HasPrefix(opts.to, "ou_") {
+		fmt.Fprintln(stderr, "--sender 只支持发进群/话题（--root 或 --to oc_）；单聊以机器人身份发送")
 		return 2
 	}
 
@@ -711,32 +727,68 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fc := feishu.NewClient(cfg.AppID, cfg.AppSecret, cfg.BaseURL())
+
+	// At-tags may name a configured app (alias/appId) instead of an open_id;
+	// resolve those to the app's bot open_id before sending.
+	text, err = resolveAtTags(ctx, cfg, text, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "%v\n", err)
+		return 2
+	}
+
 	content, err := marshalTextContent(text)
 	if err != nil {
 		fmt.Fprintf(stderr, "编码消息失败: %v\n", err)
 		return 1
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	fc := feishu.NewClient(cfg.AppID, cfg.AppSecret, cfg.BaseURL())
-
-	if opts.agent {
-		root, err := resolveTopicRoot(ctx, fc, opts.root)
-		if err != nil {
-			fmt.Fprintf(stderr, "解析话题失败: %v\n", err)
-			return 1
+	// Sending identity: --token sends as that user; otherwise --sender picks
+	// another configured app's bot (apps key / appId / bot open_id); without
+	// either, the selected app's bot sends.
+	sendClient := fc
+	asUser := false
+	senderLabel := ""
+	if opts.sender != "" && opts.token != "" {
+		if appName, _, selErr := cfg.SelectApp(opts.sender); selErr == nil {
+			fmt.Fprintf(stderr, "--sender %s 是已配置应用 %s 的机器人：以机器人身份发送请省略 --token；以用户身份发送请改用 --sender ou_xxx\n", opts.sender, appName)
+			return 2
 		}
-		return runChatAgent(opts, cfg, fc, root, text, stdout, stderr)
+		asUser = true
+		senderLabel = opts.sender
+	} else if opts.sender != "" {
+		sc, appName, rerr := resolveSenderBot(ctx, cfg, opts.sender)
+		if rerr != nil {
+			fmt.Fprintf(stderr, "%v\n", rerr)
+			return 2
+		}
+		sendClient = sc
+		senderLabel = appName
 	}
 
 	send := func(receiveIDType, receiveID string) int {
-		messageID, err := fc.Send(ctx, receiveIDType, receiveID, "text", string(content))
+		var messageID string
+		var err error
+		if asUser {
+			// Send with the user's access token, so Feishu attributes the
+			// message to that user and serve receives it as their message.
+			messageID, err = fc.SendAsUser(ctx, opts.token, receiveIDType, receiveID, "text", string(content))
+		} else {
+			messageID, err = sendClient.Send(ctx, receiveIDType, receiveID, "text", string(content))
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "发送到 %s 失败: %v\n", receiveID, err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "已发送到 %s: %s\n", receiveID, messageID)
+		if asUser {
+			fmt.Fprintf(stdout, "已以 %s 身份发送到 %s: %s\n", senderLabel, receiveID, messageID)
+		} else if senderLabel != "" {
+			fmt.Fprintf(stdout, "已以机器人 %s 身份发送到 %s: %s\n", senderLabel, receiveID, messageID)
+		} else {
+			fmt.Fprintf(stdout, "已发送到 %s: %s\n", receiveID, messageID)
+		}
 		return 0
 	}
 
@@ -747,12 +799,23 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "解析话题失败: %v\n", err)
 			return 1
 		}
-		messageID, err := fc.Reply(ctx, root, "text", string(content))
+		var messageID string
+		if asUser {
+			messageID, err = fc.ReplyAsUser(ctx, opts.token, root, "text", string(content))
+		} else {
+			messageID, err = sendClient.Reply(ctx, root, "text", string(content))
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "发送到话题 %s 失败: %v\n", root, err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "已发送到话题 %s: %s\n", root, messageID)
+		if asUser {
+			fmt.Fprintf(stdout, "已以 %s 身份发送到话题 %s: %s\n", senderLabel, root, messageID)
+		} else if senderLabel != "" {
+			fmt.Fprintf(stdout, "已以机器人 %s 身份发送到话题 %s: %s\n", senderLabel, root, messageID)
+		} else {
+			fmt.Fprintf(stdout, "已发送到话题 %s: %s\n", root, messageID)
+		}
 		return 0
 	case opts.admin:
 		admins := cfg.AdminsForChat("")
@@ -778,6 +841,76 @@ func runChat(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
+}
+
+// atTagPattern matches the user_id attribute of Feishu at-tags in text
+// content, such as <at user_id="ou_xxx"></at> and <at user_id="all"></at>.
+var atTagPattern = regexp.MustCompile(`(<at\s+user_id=")([^"]*)(")`)
+
+// resolveAtTags rewrites at-tag user_id values that name a configured app
+// (apps key or appId) into that app's bot open_id, so callers can @ a bot by
+// alias. ou_ ids and the "all" keyword pass through unchanged; values that
+// match nothing also pass through unchanged (they may be ids fx-lark cannot
+// resolve, such as other tenants' users).
+func resolveAtTags(ctx context.Context, cfg *config.Config, text string, stderr io.Writer) (string, error) {
+	matches := atTagPattern.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return text, nil
+	}
+	resolved := map[string]string{}
+	out := text
+	for _, m := range matches {
+		id := m[2]
+		if id == "" || id == "all" || strings.HasPrefix(id, "ou_") {
+			continue
+		}
+		openID, ok := resolved[id]
+		if !ok {
+			appName, app, err := cfg.SelectApp(id)
+			if err != nil {
+				fmt.Fprintf(stderr, "提示: <at user_id=%q> 未匹配已配置应用，保持原值\n", id)
+				resolved[id] = id
+				continue
+			}
+			fc := feishu.NewClient(app.AppID, app.AppSecret, cfg.BaseURLForDomain(app.Domain))
+			openID, err = fc.BotOpenID(ctx)
+			if err != nil {
+				fmt.Fprintf(stderr, "提示: 解析应用 %s 的机器人 open_id 失败（%v），保持原值\n", appName, err)
+				resolved[id] = id
+				continue
+			}
+			resolved[id] = openID
+		}
+		out = strings.Replace(out, m[0], m[1]+openID+m[3], 1)
+	}
+	return out, nil
+}
+
+// resolveSenderBot resolves --sender to a configured app's bot client: an
+// apps key, an appId, or a bot open_id (resolved via bot/v3/info per app).
+// Messages then go out as that app's bot, so serve receives them as
+// sender_type=bot messages from another automation.
+func resolveSenderBot(ctx context.Context, cfg *config.Config, sender string) (*feishu.Client, string, error) {
+	if appName, app, err := cfg.SelectApp(sender); err == nil {
+		return feishu.NewClient(app.AppID, app.AppSecret, cfg.BaseURLForDomain(app.Domain)), appName, nil
+	}
+	if strings.HasPrefix(sender, "ou_") {
+		names := make([]string, 0, len(cfg.Apps))
+		for name := range cfg.Apps {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			app := cfg.Apps[name]
+			fc := feishu.NewClient(app.AppID, app.AppSecret, cfg.BaseURLForDomain(app.Domain))
+			openID, err := fc.BotOpenID(ctx)
+			if err != nil || openID == "" || openID != sender {
+				continue
+			}
+			return fc, name, nil
+		}
+	}
+	return nil, "", fmt.Errorf("--sender %s 未匹配任何已配置应用（应用名/appId/机器人 open_id，fx-lark bot-info --all 查看）；如需以用户身份发送，搭配 --token <user_access_token>", sender)
 }
 
 // runBotInfo implements `fx-lark bot-info`: print the bot open_id of the
@@ -933,7 +1066,8 @@ func runTopics(args []string, stdout, stderr io.Writer) int {
 		if !allConv && conv.TopicRootID == "" {
 			continue
 		}
-		// Conversation keys look like group:oc_x[:thread:om_root] or p2p:ou_x.
+		// Conversation keys look like group:oc_x[:thread:om_root] or
+		// p2p:ou_x[:thread:om_root].
 		chatID := ""
 		if parts := strings.Split(entry.Key, ":"); len(parts) >= 2 {
 			chatID = parts[1]
@@ -956,126 +1090,6 @@ func runTopics(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "（无匹配会话）")
 	}
 	return 0
-}
-
-// runChatAgent injects the text into a fresh fx session inside this process
-// (as if the sender had typed it in Feishu) and waits for the turn to finish.
-// The prompt text is first posted into the topic as the selected app's bot; the
-// agent's response card follows it. The fresh session shares nothing with a
-// running serve, so there is no cross-process state or fx session contention;
-// thread history is fetched and attached to the prompt as background context.
-func runChatAgent(opts *chatOptions, cfg *config.Config, fc *feishu.Client, root, text string, stdout, stderr io.Writer) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	rootInfo, err := fc.GetMessage(ctx, root)
-	if err != nil {
-		fmt.Fprintf(stderr, "获取话题根消息 %s 失败: %v\n", root, err)
-		return 1
-	}
-	chatID := rootInfo.ChatID
-	if chatID == "" {
-		fmt.Fprintf(stderr, "无法从根消息确定所属群的 chat_id\n")
-		return 1
-	}
-	sender := strings.TrimSpace(opts.sender)
-	if sender == "" {
-		if admins := cfg.AdminsForChat(chatID); len(admins) > 0 {
-			sender = admins[0]
-		}
-	}
-
-	// Post the prompt text into the thread as the selected app's bot; the
-	// agent's response card anchors on this message. On failure fall back to
-	// anchoring on the topic root.
-	anchor := root
-	postCtx, cancelPost := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancelPost()
-	content, err := marshalTextContent(text)
-	if err != nil {
-		fmt.Fprintf(stderr, "编码消息失败: %v\n", err)
-		return 1
-	}
-	if messageID, err := fc.Reply(postCtx, root, "text", content); err != nil {
-		fmt.Fprintf(stderr, "外发提问内容到话题失败（继续注入，回复将直接跟随话题根消息）: %v\n", err)
-	} else {
-		anchor = messageID
-	}
-
-	// Thread history as background context for the fresh session.
-	var contextLines []string
-	if rootInfo.ThreadID != "" {
-		if msgs, err := fc.GetThreadMessages(ctx, rootInfo.ThreadID, 20); err == nil {
-			for _, m := range msgs {
-				if m.Deleted || m.MsgType != "text" || m.MessageID == anchor {
-					continue
-				}
-				if t := extractTextContent(m.Content); t != "" {
-					contextLines = append(contextLines, "- "+t)
-				}
-			}
-		}
-	}
-	prompt := text
-	if len(contextLines) > 0 {
-		prompt = "[话题上下文（最近消息）]\n" + strings.Join(contextLines, "\n") + "\n\n" + text
-	}
-
-	// Run the turn in a fresh fx session with a throwaway state store: nothing
-	// is shared with a running serve's sessions or state file.
-	tmpDir, err := os.MkdirTemp("", "fx-lark-chat-agent-")
-	if err != nil {
-		fmt.Fprintf(stderr, "创建临时目录失败: %v\n", err)
-		return 1
-	}
-	defer os.RemoveAll(tmpDir)
-	ephStore, err := state.Open(filepath.Join(tmpDir, "state.json"))
-	if err != nil {
-		fmt.Fprintf(stderr, "state: %v\n", err)
-		return 1
-	}
-	msg := &feishu.Message{
-		MessageID:    anchor,
-		ChatID:       chatID,
-		ChatType:     "group",
-		RootID:       root,
-		SenderOpenID: sender,
-		SenderType:   "user",
-		MsgType:      "text",
-		Content:      content,
-	}
-	logger := log.New(stderr, "fx-lark chat ", log.LstdFlags)
-	b := bridge.New(cfg, fc, ephStore, logger)
-	if err := b.InitErr(); err != nil {
-		fmt.Fprintf(stderr, "bridge: %v\n", err)
-		return 1
-	}
-	b.UseContext(context.Background())
-	key := feishu.ConversationKey(msg)
-	base := b.CompletedTurns(key)
-	if _, err := b.InjectUserPrompt(msg, prompt); err != nil {
-		fmt.Fprintf(stderr, "注入会话失败: %v\n", err)
-		return 1
-	}
-	fmt.Fprintf(stdout, "已注入话题会话（全新会话，发送者 %s），回复将以 %s 的机器人身份流式发送到话题 %s\n", sender, cfg.AppName, root)
-	timeout := time.Duration(opts.timeout) * time.Second
-	if opts.timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
-	if !b.WaitTurns(key, base, timeout) {
-		fmt.Fprintf(stderr, "等待超时（%s）：本轮仍在处理，CLI 退出将中断本轮\n", timeout)
-		return 1
-	}
-	fmt.Fprintln(stdout, "处理完成")
-	return 0
-}
-
-// extractTextContent extracts the text field of a text-message content JSON.
-func extractTextContent(content string) string {
-	var m map[string]string
-	if err := json.Unmarshal([]byte(content), &m); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(m["text"])
 }
 
 // resolveTopicRoot turns a topic root message id (om_) or a thread id (omt_)

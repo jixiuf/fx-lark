@@ -1,6 +1,6 @@
 # AGENTS.md · fx-lark 项目规则
 
-本文件约束在本仓库（`/export/home/fx-lark`）内工作的 AI Agent。与 `/export/home/.fx/AGENTS.md` 全局安全准则叠加，冲突时以全局准则为准。
+本文件约束在本仓库内工作的 AI Agent。与 `~/.fx/AGENTS.md` 全局安全准则叠加，冲突时以全局准则为准。
 
 ## 项目概述
 
@@ -59,3 +59,5 @@ FX_LARK_LIVE_TEST=1 go test ./internal/fxsession -run TestLivePrompt -v  # 真�
 - 用户可见字符串（回复、卡片、拒绝原因）用中文；代码注释与标识符用英文，解释"为什么"而非"是什么"。
 - 测试用表驱动 + `t.TempDir()` + `t.Setenv`；涉及真实模型或真实飞书的测试必须由环境变量门控（如 `FX_LARK_LIVE_TEST`）默认跳过。
 - 单一 `master` 分支；除非用户明确要求，不要 push、不要建 tag。
+- 目前为快速迭代阶段，重构要求干净、不兼容老行为、旧配置,废弃代码、逻辑、变量要及时清除,避免代码臃肿
+- 重构时要从架构层面思考方案是否合适，不要workaround,要从根源上解决问题、设计架构

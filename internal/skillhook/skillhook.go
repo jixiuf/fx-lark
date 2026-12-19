@@ -125,6 +125,13 @@ func DecideWithPolicy(filterSpec string, env PolicyEnv, inputJSON []byte) (bool,
 	case "skill":
 		candidates := skillCandidates(args.Name, args.Location)
 		if len(candidates) == 0 {
+			// fx projects a skill open (toolbox {"open": "..."} or the named
+			// form) to tool_name="skill" while keeping the caller's original
+			// arguments, so the target may arrive under "open" instead of
+			// "name"/"location".
+			candidates = skillCandidates(args.Open, args.Open)
+		}
+		if len(candidates) == 0 {
 			return false, fmt.Sprintf("无法识别 skill 名称或位置（当前 skills 过滤: %s）", filter.String()), nil
 		}
 		if filter.AllowsAny(candidates...) {
@@ -258,11 +265,11 @@ func checkShellCommand(command string, allowed, denied []string) (bool, string) 
 	}
 	segments := splitShellSegments(command)
 	for _, pattern := range denied {
-		if wildcardMatch(pattern, command) {
+		if WildcardMatch(pattern, command) {
 			return false, fmt.Sprintf("shell 命令被禁止（匹配: %s）", pattern)
 		}
 		for _, segment := range segments {
-			if wildcardMatch(pattern, segment) {
+			if WildcardMatch(pattern, segment) {
 				return false, fmt.Sprintf("shell 命令被禁止（匹配: %s）", pattern)
 			}
 		}
@@ -274,7 +281,7 @@ func checkShellCommand(command string, allowed, denied []string) (bool, string) 
 		for _, segment := range segments {
 			matched := false
 			for _, pattern := range allowed {
-				if wildcardMatch(pattern, segment) {
+				if WildcardMatch(pattern, segment) {
 					matched = true
 					break
 				}
@@ -377,8 +384,10 @@ func splitShellSegments(command string) []string {
 	return out
 }
 
-// wildcardMatch matches a whole string with * (any sequence) and ? (one rune).
-func wildcardMatch(pattern, text string) bool {
+// WildcardMatch matches a whole string with * (any sequence) and ? (one rune).
+// Exported so other packages (e.g. the bridge's ignoreMessagePatterns) reuse
+// the exact same pattern semantics as the hook policies.
+func WildcardMatch(pattern, text string) bool {
 	p := []rune(pattern)
 	t := []rune(text)
 	pi, ti := 0, 0

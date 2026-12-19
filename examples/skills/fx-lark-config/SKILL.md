@@ -1,6 +1,6 @@
 ---
 name: fx-lark-config
-description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/config.toml。当用户要求修改 fx-lark 配置、新增/修改飞书应用或群聊策略、配置 mcp/skills 过滤、设置工具/路径/域名/shell 命令白名单或黑名单、选择 workspace、配置 permissionMode/groupPolicy/system_prompt、生成默认配置、安装或信任 fx hook、检查某群可用能力、用 fx-lark chat 发消息时使用。覆盖关键词：fx-lark、fx-lark serve、fx-lark init、fx-lark chat、fx-lark bot-info、config.toml、apps.default、groups、chat_id、oc_、allowedCommands、deniedCommands、allowedTools、deniedTools、allowedPaths、deniedPaths、writePaths、allowedDomains、deniedDomains、mcp、skills、permissionMode、groupPolicy、workspace、hooks install、fx hook trust。
+description: 配置和排查 fx-lark（飞书机器人桥接）的 ~/.fx-lark/config.toml。当用户要求修改 fx-lark 配置、新增/修改飞书应用或群聊策略、配置 mcp/skills 过滤、设置工具/路径/域名/shell 命令白名单或黑名单、忽略指定消息（ignoreMessagePatterns）、选择 workspace、配置 permissionMode/groupPolicy/system_prompt、生成默认配置、安装或信任 fx hook、检查某群可用能力、用 fx-lark chat 发消息时使用。覆盖关键词：fx-lark、fx-lark serve、fx-lark init、fx-lark chat、fx-lark bot-info、config.toml、apps.default、groups、chat_id、oc_、allowedCommands、deniedCommands、allowedTools、deniedTools、allowedPaths、deniedPaths、writePaths、allowedDomains、deniedDomains、ignoreMessagePatterns、mcp、skills、permissionMode、groupPolicy、workspace、hooks install、fx hook trust。
 ---
 
 # fx-lark-config — 配置 fx-lark
@@ -97,6 +97,8 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 | `deniedDomains` | `[]` | 域名数组 | `web_fetch` 域名黑名单；优先于白名单 |
 | `fxBin` | `"fx"` | 可执行文件路径 | fx 可执行文件 |
 | `sessionIdleTimeoutSec` | `172800` | 正整数 | fx acp 空闲回收秒数；`0` 关闭 |
+| `sessionMode` | `"topic"` | `"topic"` / `"shared"` | 会话组织方式：`topic`=@ 创建新话题会话（非 @ 进共享会话）；`shared`=所有消息共享一个会话（`/new` 重置）；群聊和单聊均可配置，`/mode` 命令持久化优先 |
+| `sessionGapAskSec` | `600` | 整数秒 / `0` | 共享会话间隔询问秒数（单聊普通消息、群聊 `shared` 模式生效）：超过该间隔先用 ask_user 卡片询问是否开新会话；`0` 关闭 |
 | `debug` | `false` | `true` / `false` | 打印 ACP/fx stderr 调试日志 |
 
 > 顶层 `workspace` / `statePath` / `admins` 已移除：分别写在 `[apps.<名称>]` 的 `workspace` / `statePath` / `admins`。旧配置里出现这些顶层键会被忽略并在启动时提示迁移。
@@ -146,6 +148,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 | `admins` | `[]` | open_id 数组 | 应用级管理员；群级可覆盖，写 `[]` 关闭 |
 | `permissionMode` | `"auto"` | `"auto"` / `"ask"` / `"full-access"` | 传给 fx acp；`full-access` 关闭 fx 权限检查但不绕过本配置的 hook 策略 |
 | `groupPolicy` | `"mention"` | `"mention"` / `"open"` | 群聊必须 @ / 处理所有消息（`open` 需飞书后台权限） |
+| `ignoreMessagePatterns` | `[]` | 字符串数组 | 消息忽略模式（`*` 任意字符、`?` 单字符，不区分大小写，匹配整条消息文本）；命中任一模式的消息被静默忽略（不回复、不加表情回执、不进会话），管理员消息同样忽略；群级可覆盖，写 `[]` 关闭 |
 | `system_prompt` | 默认飞书提示 | 多行 `"""..."""` | 传给 fx 的完整 client system prompt；清空则不加；fx 内置提示无法移除 |
 
 ### 群级字段 `[apps.<app>.groups.<chat_id>]`
@@ -156,6 +159,8 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 - `mcp`、`skills`、`permissionMode`、`groupPolicy`：覆盖 app/全局。
 - `allowedCommands`、`deniedCommands`、`allowedTools`、`deniedTools`、`allowedPaths`、`deniedPaths`、`writePaths`、`allowedDomains`、`deniedDomains`：覆盖全局同名数组；**不写 = 继承，写 `[]` = 清空全局规则**。
 - `admins`：覆盖 app 级管理员；**不写 = 继承 app，写 `[]` = 该群关闭管理员绕过**（即使发送者是 app 管理员，也按该群的受限能力运行）。
+- `ignoreMessagePatterns`：覆盖 app 级消息忽略模式；**不写 = 继承 app，写 `[]` = 该群关闭消息忽略**。模式支持 `*`（任意字符）/ `?`（单字符），不区分大小写，匹配整条消息文本；命中即静默忽略（不回复、不加表情回执、不进会话），管理员消息同样被忽略，且会遮蔽同文本的斜杠命令。
+- `sessionMode`、`sessionGapAskSec`：覆盖全局会话模式（`topic`/`shared`）与共享会话间隔询问秒数；**不写 = 继承全局，`/mode` 命令持久化优先于配置**（群聊切换需管理员，单聊可直接切换）。
 - `chat_id` 是 `oc_` 开头；群聊和与机器人的单聊（p2p）都适用。
 
 ### 管理员绕过 `admins`
@@ -187,7 +192,8 @@ fx-lark chat --admin --text "部署完成"          # 发给所有 admins
 fx-lark chat --to ou_xxx --text "hi"            # 单聊某用户
 fx-lark chat --to oc_xxx --text "hi"            # 发到某群
 fx-lark chat --root om_xxx --text "hi"           # 在话题内发送（om_ 根消息 / omt_ 话题 ID）
-fx-lark chat --root om_xxx --agent --text "分析告警"  # 注入话题会话，触发助手
+fx-lark chat --root om_xxx --sender public --text '<at user_id="default"></at> 分析告警'  # 以 public 机器人发送并 @ 助手触发处理（话题内免 @ 时不带 at 标签也可）
+fx-lark chat --root om_xxx --sender ou_xxx --token "$USER_TOKEN" --text "hi"  # 以用户身份发送（token 约 2h 过期）
 echo 内容 | fx-lark chat --to ou_xxx            # stdin 输入
 fx-lark bot-info --all                          # 所有机器人的 open_id
 fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --root 的参数）
@@ -198,8 +204,8 @@ fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --root 的
 - 目标三选一：`--to`（`ou_` 单聊用户 / `oc_` 群聊）、`--root`（`om_` 话题根消息 / `omt_` 话题 ID，自动解析根消息）、`--admin`（给 `admins` 列表逐个发单聊）。
 - 内容：`--text "<内容>"`；省略或为 `-` 时从 stdin 读取（适合管道多行）。
 - `--lark-appid <名称或 appId>` 选择用哪个应用的机器人发。
-- 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。
-- **`--agent` 注入话题会话**：`--root` 不带 `--agent` 仅是机器人通知（飞书不回推机器人自己的消息，助手收不到）；带 `--agent` 则先把内容以 `--lark-appid` 应用的机器人身份发到话题内作为提问记录，再在本进程内用**全新 fx 会话**触发助手处理，回复流式跟随该消息；注入时自动拉取话题根消息与线程内最近消息作为背景上下文。`--sender` 指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 默认 600 秒，超时退出会中断本轮；命令阻塞到处理完成。全新会话与运行中的 serve 零共享，无跨进程状态或 fx 会话并发问题；代价是不带话题内此前的 fx 对话上下文。
+- 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。`user_id` 也可以填已配置应用的别名（`default`/`public`）或 appId，发送时自动解析成该应用的机器人 open_id。
+- **`--sender` 以其他配置应用的机器人发送**：取值为 `apps.<名称>` 的 key（`default`/`public`）、appId、或该应用机器人 open_id（`bot-info --all` 查看）。消息由那个应用的机器人真实发出（用其自身租户凭证，无需 token），serve 按 `sender_type=bot` 的正常规则处理——**与人类消息完全相同**：@ 助手才开新会话、已参与话题内免 @ 继续、@ 了别人则被忽略，所以触发助手时文本里带 `<at user_id="default"></at>`。该应用机器人必须在目标群里。`--sender ou_xxx` + `--token`（用户 `user_access_token`，约 2h 过期）可以人类用户身份发送，同样遵守规则；两者都不带时以 `--lark-appid` 应用的机器人发送（不会触发助手）。
 - **多应用状态隔离**：一台机器只运行一个 serve（有运行锁），它服务所有应用；state 文件按应用隔离（`default` 用 `~/.fx-lark/state.json`，其他应用自动 `state-<应用名>.json`，`[apps.<名称>].statePath` 可显式覆盖，`FX_LARK_STATE_PATH` 优先）；`fx-lark topics` 会列出所有应用的会话并带「归属应用」列。workspace 同样是 app 级：`[apps.<名称>].workspace`（`FX_LARK_WORKSPACE` 优先）。
 - 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
@@ -297,6 +303,10 @@ system_prompt = ""
 7. **发消息失败（fx-lark chat）**：目标前缀（`ou_`/`oc_`/`om_`）是否正确；机器人是否在目标群里；开放平台是否开通消息发送权限（如 `im:message:send_as_bot`、群内 @所有人 权限）；`FX_LARK_BASE_URL` 是否指向了错误的地址。
 8. **绕过授权不生效**：`scope=topic` 重启后失效（内存记录）；`scope=group` 查看 `~/.fx-lark/bypasses.toml` 是否有对应 `[[grant]]`（chat_id/type/open_id 匹配发送者）；授权从批准后的下一条消息开始应用；未配置 `admins` 时无法发起审批。
 9. **@ 机器人只回应表情没回复**：确认该应用对应的 `fx-lark serve` 正在运行；查该 serve 的 stderr 日志（卡片/回复失败会逐级降级并记录原因）；检查开放平台是否开通 `im:message:send_as_bot`、cardkit 等权限；群聊确认 `groupPolicy` 与 @ 的机器人匹配。
-10. **`chat --agent` 与 serve 侧会话上下文不同**：`--agent` 是全新 fx 会话（带拉取的话题消息作背景），与 serve 侧话题会话互不影响；需要延续完整上下文请直接在话题里回复。回复身份 = `--lark-appid` 应用的机器人。
+10. **自动化要触发助手**：让自动化机器人直接在群里发消息，规则与人类完全相同（@ 助手才响应新会话、已参与话题内免 @ 继续、@ 了别人则被忽略）；`fx-lark chat --sender <应用别名>` 发的消息同样遵守规则，文本里用 `<at user_id="default"></at>` @ 助手即可触发；不带 @ 的通知用 `fx-lark chat`（不触发助手）。单聊（p2p）同理：带 @ 的消息创建独立话题会话（`p2p:<sender>:thread:<root>`），不带 @ 的走该单聊共享会话。
+11. **话题内被指“别乱搭话”**：两级回复模式，话题默认继承群级。
+    - 话题级：发送 `/reply mention`（仅 @ 才回）或由助手调用 `set_reply_mode`（scope=topic），内存内有效；`/reply always` 恢复、`/reply default` 清除覆盖继承群级。
+    - 群级：`/reply group mention|always|default` 或工具 `scope=group`（仅管理员），持久化在 `replymodes.toml` 并**同时调整该群生效的 groupPolicy**（mention=整群仅 @、always=回复所有消息）；所有话题默认继承群级；`/status` 可查看。
+    - 会话模式：`/mode topic|shared`（管理员，持久化在 replymodes.toml）。`shared`=整群一个会话（p2p 方式，所有消息共享上下文，/new 重置，机器人不建话题）；共享模式下间隔超 10 分钟的新消息会先用 ask_user 卡片询问是否开启新会话，`/new` 重置计时。
 
 完整文档见仓库 `README.md`。

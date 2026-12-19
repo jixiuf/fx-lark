@@ -134,7 +134,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, token string
 		case "ping":
 			writeRPCResult(w, req.ID, map[string]any{})
 		case "tools/list":
-			writeRPCResult(w, req.ID, map[string]any{"tools": []any{ToolDefinition(), BypassToolDefinition()}})
+			writeRPCResult(w, req.ID, map[string]any{"tools": []any{ToolDefinition(), BypassToolDefinition(), ReplyModeToolDefinition()}})
 		case "tools/call":
 			s.handleToolCall(w, r, req, handler)
 		default:
@@ -211,6 +211,40 @@ func ToolDefinition() map[string]any {
 				},
 			},
 			"required": []any{"questions"},
+		},
+	}
+}
+
+// ReplyModeToolDefinition is the agent-controlled reply-policy tool exposed
+// to fx: it toggles how a conversation answers. Topic scope is in-memory for
+// this conversation; group scope is persisted, adjusts the chat's effective
+// groupPolicy, and topics inherit it. Group scope is admin-only.
+func ReplyModeToolDefinition() map[string]any {
+	return map[string]any{
+		"name": "set_reply_mode",
+		"description": "Switch how this conversation or the whole group answers messages. " +
+			"mode=mention makes the bot answer only messages that @-mention it (stop jumping into " +
+			"other people's exchanges); mode=always restores answering every message; mode=default " +
+			"clears the override so the topic inherits the group mode and the group follows its " +
+			"configured groupPolicy. Call it when the user asks the bot to stay quiet unless mentioned, " +
+			"or to restore normal replies. scope=topic (default) applies to the current topic in memory; " +
+			"scope=group applies to the whole group, persists across restarts, adjusts that chat's " +
+			"effective groupPolicy, and requires a configured admin.",
+		"inputSchema": map[string]any{
+			"type":     "object",
+			"required": []any{"mode"},
+			"properties": map[string]any{
+				"mode": map[string]any{
+					"type":        "string",
+					"enum":        []any{"always", "mention", "default"},
+					"description": "always: reply to every message. mention: reply only when the message @-mentions the bot. default: clear the override (topic inherits the group mode; the group follows its configured groupPolicy).",
+				},
+				"scope": map[string]any{
+					"type":        "string",
+					"enum":        []any{"topic", "group"},
+					"description": "topic (default): the current topic, in memory. group: the whole group, persisted and admin-only.",
+				},
+			},
 		},
 	}
 }

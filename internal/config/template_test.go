@@ -38,6 +38,7 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"mcp", "skills", "allowedCommands", "deniedCommands",
 		"allowedTools", "deniedTools", "allowedPaths", "deniedPaths", "writePaths",
 		"allowedDomains", "deniedDomains", "fxBin", "debug",
+		"sessionMode", "sessionGapAskSec",
 	} {
 		if _, ok := parsed[key]; !ok {
 			t.Fatalf("template missing top-level field %q:\n%s", key, raw)
@@ -52,7 +53,7 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 	defaultApp := apps["default"].(map[string]any)
 	for _, key := range []string{
 		"appId", "appSecret", "domain", "permissionMode", "groupPolicy", "admins",
-		"system_prompt", "groups",
+		"ignoreMessagePatterns", "system_prompt", "groups",
 	} {
 		if _, ok := defaultApp[key]; !ok {
 			t.Fatalf("template app missing field %q:\n%s", key, raw)
@@ -105,6 +106,13 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"# allowedDomains = [\"example.com\"] # 覆盖语义：覆盖全局 allowedDomains，不写继承；[] 清空",
 		"# deniedDomains = [\"localhost\"]  # 覆盖语义：覆盖全局 deniedDomains，不写继承；[] 清空",
 		"# admins = [\"ou_xxxxxxxx\"]       # 覆盖语义：覆盖 app 级 admins，不写继承；[] 关闭该群的管理员绕过",
+		"# ignoreMessagePatterns = [\"签到*\", \"ok\"] # 覆盖语义：覆盖 app 级忽略模式，不写继承；[] 关闭该群的消息忽略",
+		"# 例: [\"签到*\", \"已读 *\", \"ok\"]",
+		"ignoreMessagePatterns = []",
+		"sessionMode = \"topic\"",
+		"sessionGapAskSec = 600",
+		"# sessionMode = \"shared\"         # 覆盖语义：覆盖全局 sessionMode，不写继承；可取: topic / shared",
+		"# sessionGapAskSec = 300         # 覆盖语义：覆盖全局 sessionGapAskSec，不写继承；0 关闭询问",
 		"# allowedCommands = [\"curl *\"]",
 	} {
 		if !strings.Contains(text, want) {

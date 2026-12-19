@@ -185,7 +185,7 @@ func matchPatternList(patterns, candidates []string) (string, bool) {
 			continue
 		}
 		for _, candidate := range candidates {
-			if wildcardMatch(lowerPattern, strings.ToLower(strings.TrimSpace(candidate))) {
+			if WildcardMatch(lowerPattern, strings.ToLower(strings.TrimSpace(candidate))) {
 				return pattern, true
 			}
 		}
@@ -517,14 +517,14 @@ func checkDomainPolicy(p parsedPolicy, rawURL string) (bool, string) {
 	}
 	host := strings.ToLower(parsed.Hostname())
 	for _, pattern := range p.deniedDomains {
-		if wildcardMatch(strings.ToLower(strings.TrimSpace(pattern)), host) {
+		if WildcardMatch(strings.ToLower(strings.TrimSpace(pattern)), host) {
 			return false, fmt.Sprintf("域名策略禁止访问 %s（deniedDomains 匹配: %s）", host, pattern)
 		}
 	}
 	if len(p.allowedDomains) > 0 {
 		matched := false
 		for _, pattern := range p.allowedDomains {
-			if wildcardMatch(strings.ToLower(strings.TrimSpace(pattern)), host) {
+			if WildcardMatch(strings.ToLower(strings.TrimSpace(pattern)), host) {
 				matched = true
 				break
 			}
@@ -546,7 +546,8 @@ func checkCallPolicy(p parsedPolicy, tool string, args toolInput, workspace stri
 	// contains or ends with these words escape the whole policy.
 	switch tool {
 	case "ask_user", "ask_user_question", "request_bypass",
-		"mcp_feishu_ask_user", "mcp_feishu_request_bypass":
+		"mcp_feishu_ask_user", "mcp_feishu_request_bypass",
+		"set_reply_mode", "mcp_feishu_set_reply_mode":
 		return true, ""
 	}
 	if ok, reason := checkToolPolicy(p, tool); !ok {

@@ -49,6 +49,28 @@ func TestDecideSkillFilter(t *testing.T) {
 	}
 }
 
+func TestSkillToolAcceptsOpenForm(t *testing.T) {
+	// fx projects a skill open to tool_name="skill" while keeping the
+	// caller's toolbox arguments, so the target arrives under "open".
+	cases := [][]byte{
+		makeHookInput("faceapi", ""),
+		makeHookInput("", "skill:39bea855a7ae776e:2/faceapi"),
+		fileHookInput("skill", map[string]any{"open": "faceapi"}, t.TempDir()),
+		fileHookInput("skill", map[string]any{"open": "skill:39bea855a7ae776e:2/faceapi"}, t.TempDir()),
+	}
+	for i, input := range cases {
+		if allowed, reason, err := Decide("faceapi", input); err != nil || !allowed {
+			t.Fatalf("case %d should be allowed: allowed=%v reason=%q err=%v", i, allowed, reason, err)
+		}
+	}
+	if allowed, reason, err := Decide("faceapi", makeHookInput("cms", "")); err != nil || allowed || !strings.Contains(reason, "cms") {
+		t.Fatalf("other skill should be denied: allowed=%v reason=%q err=%v", allowed, reason, err)
+	}
+	if allowed, _, err := Decide("faceapi", fileHookInput("skill", map[string]any{"open": "cms"}, t.TempDir())); err != nil || allowed {
+		t.Fatalf("open-form other skill should be denied: allowed=%v err=%v", allowed, err)
+	}
+}
+
 func toolboxHookInput(open, kind, projectDir string) []byte {
 	args := map[string]any{"open": open}
 	if kind != "" {
