@@ -112,6 +112,8 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     appId = "cli_xxx"
     appSecret = "..."
     domain = "feishu"                 # feishu | lark
+    workspace = "~/proj-default"      # 可选；覆盖顶层 workspace（FX_LARK_WORKSPACE 优先）
+    statePath = "~/.fx-lark/state-default.json" # 可选；该应用独立的会话绑定文件
     permissionMode = "auto"           # auto | ask | full-access
     groupPolicy = "mention"           # mention | open
     system_prompt = """桥接注入的完整系统提示（默认模板已写入飞书提示，可自由修改或清空）"""
@@ -132,7 +134,7 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     allowedDomains = ["docs.example.com"]
     deniedDomains = ["bad.example.com"]
     admins = ["ou_your_open_id"]      # 覆盖 app/全局 admins；[] 关闭该群绕过
-  permissionMode / groupPolicy / domain / system_prompt / groups 跟随各自 app 配置。
+  permissionMode / groupPolicy / domain / workspace / statePath / system_prompt / groups 跟随各自 app 配置。
   groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略 / admins，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。
   groups 中留空的字段继承 app / 全局配置；其他未写字段同样继承。

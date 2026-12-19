@@ -448,6 +448,62 @@ statePath = "` + filepath.Join(dir, "custom-helper.json") + `"
 	}
 }
 
+func TestLoadAppWorkspace(t *testing.T) {
+	clearEnv(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	content := `
+workspace = "` + filepath.Join(dir, "global") + `"
+
+[apps.default]
+appId = "cli_default"
+appSecret = "sec"
+
+[apps.helper]
+appId = "cli_helper"
+appSecret = "sec"
+workspace = "~/helper-proj"
+
+[apps.inherit]
+appId = "cli_inherit"
+appSecret = "sec"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	def, err := Load(path, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Workspace != filepath.Join(dir, "global") {
+		t.Fatalf("default workspace = %q", def.Workspace)
+	}
+	helper, err := Load(path, "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if helper.Workspace != filepath.Join(HomeDir(), "helper-proj") {
+		t.Fatalf("helper workspace = %q (want ~ expanded)", helper.Workspace)
+	}
+	inherit, err := Load(path, "inherit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inherit.Workspace != filepath.Join(dir, "global") {
+		t.Fatalf("inherit workspace = %q", inherit.Workspace)
+	}
+
+	// FX_LARK_WORKSPACE beats the per-app workspace.
+	t.Setenv("FX_LARK_WORKSPACE", filepath.Join(dir, "env"))
+	helper, err = Load(path, "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if helper.Workspace != filepath.Join(dir, "env") {
+		t.Fatalf("env workspace = %q", helper.Workspace)
+	}
+}
+
 func TestLoadRejectsInvalidGroupPolicy(t *testing.T) {
 	for _, body := range []string{
 		"permissionMode = \"yolo\"",

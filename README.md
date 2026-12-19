@@ -163,6 +163,8 @@ system_prompt = ""
 | `statePath` | `default` app 为 `~/.fx-lark/state.json`，其他 app 为 `~/.fx-lark/state-<app>.json` | 会话绑定持久化文件；多 app 并行时默认按 app 隔离 |
 | `debug` | `false` | 打印 ACP / fx stderr 调试日志 |
 | `domain`（app 内） | `feishu` | `feishu` 或 `lark` |
+| `workspace`（app 内） | 继承顶层 `workspace` | 该应用的工作区；`FX_LARK_WORKSPACE` 优先，相对路径按启动目录解析，支持 `~` |
+| `statePath`（app 内） | 见「多应用状态隔离」 | 该应用独立的会话绑定文件；`FX_LARK_STATE_PATH` 优先 |
 | `permissionMode`（app 内） | `auto` | 传给 `fx acp`：`auto`（自动）/ `ask`（询问）/ `full-access`（完全权限） |
 | `groupPolicy`（app 内） | `mention` | 群聊是否必须 @机器人：`mention`（必须 @）/ `open`（处理群里所有消息，需后台开通“获取群组中所有消息”权限） |
 | `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示。多行内容使用 TOML `"""..."""` |

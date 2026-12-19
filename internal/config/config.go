@@ -42,7 +42,10 @@ type AppConfig struct {
 	GroupPolicy    string   `toml:"groupPolicy,omitempty"`
 	Admins         []string `toml:"admins,omitempty"`
 	StatePath      string   `toml:"statePath,omitempty"`
-	SystemPrompt   string   `toml:"system_prompt,omitempty"`
+	// Workspace overrides the top-level workspace for this app; a relative
+	// path resolves against the serve process's working directory.
+	Workspace    string `toml:"workspace,omitempty"`
+	SystemPrompt string `toml:"system_prompt,omitempty"`
 	// Groups is keyed by chat_id (oc_...): group chat or p2p chat with the bot.
 	Groups map[string]GroupConfig `toml:"groups,omitempty"`
 }
@@ -417,6 +420,14 @@ debug = false
 appId = ""
 appSecret = ""
 
+# 该应用的工作区（覆盖顶层 workspace；FX_LARK_WORKSPACE 优先）。
+# 相对路径按启动 serve 的目录解析，支持 ~。不写则继承顶层 workspace。
+# workspace = "~/proj-default"
+
+# 该应用独立的会话绑定文件（FX_LARK_STATE_PATH 优先）。多 app 时非 default
+# 应用默认自动隔离为 state-<app>.json，一般无需手写。
+# statePath = "~/.fx-lark/state-default.json"
+
 # 飞书开放平台域名:
 # 可取: "feishu"（国内）/ "lark"（国际）。
 domain = "feishu"
@@ -584,6 +595,11 @@ func Load(path, selector string) (*Config, error) {
 		cfg.StatePath = app.StatePath
 		perAppStatePath = true
 	}
+	// Per-app workspace: FX_LARK_WORKSPACE keeps priority (applied later), the
+	// top-level workspace is the fallback when the app does not set one.
+	if strings.TrimSpace(app.Workspace) != "" {
+		cfg.Workspace = strings.TrimSpace(app.Workspace)
+	}
 	cfg.GroupOverrides = make(map[string]GroupConfig, len(app.Groups))
 	for chatID, group := range app.Groups {
 		normalized, err := normalizeGroupPolicy(group)
@@ -673,6 +689,7 @@ func Load(path, selector string) (*Config, error) {
 		}
 		cfg.Workspace = wd
 	}
+	cfg.Workspace = expandTilde(cfg.Workspace)
 	abs, err := filepath.Abs(cfg.Workspace)
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace: %w", err)

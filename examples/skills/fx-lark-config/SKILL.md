@@ -81,7 +81,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 
 | 字段 | 默认 | 取值 | 说明 |
 | --- | --- | --- | --- |
-| `workspace` | `""` | 目录路径 | `fx acp` 的工作目录；空则使用启动 `fx-lark serve` 的当前目录；可用飞书命令 `/workspace <目录>` 按会话切换 |
+| `workspace` | `""` | 目录路径 | 全局默认工作区；app 级 `[apps.<名称>].workspace` 覆盖（`FX_LARK_WORKSPACE` 优先）；空则用启动 serve 的当前目录；`/workspace <目录>` 按会话切换，`/new` 回落全局默认 |
 | `streaming` | `true` | `true` / `false` | CardKit 流式卡片回复 |
 | `reactEmoji` | `"Get"` | 飞书表情名 / `"none"` / `"off"` | 收到消息后的表情回执 |
 | `questionTimeoutSec` | `600` | 正整数 | `ask_user` 交互卡片超时秒数 |
@@ -198,7 +198,7 @@ fx-lark topics --chat oc_xxx                    # 话题根 ID（chat --root 的
 - `--lark-appid <名称或 appId>` 选择用哪个应用的机器人发。
 - 群内 @：文本里直接写标签，`<at user_id="ou_xxx"></at>` @ 指定成员，`<at user_id="all"></at>` @ 所有人（需开放平台对应权限）；标签原样透传。
 - **`--agent` 注入话题会话**：`--root` 不带 `--agent` 仅是机器人通知（飞书不回推机器人自己的消息，助手收不到）；带 `--agent` 则先把内容以 `--lark-appid` 应用的机器人身份发到话题内作为提问记录，再在本进程内用**全新 fx 会话**触发助手处理，回复流式跟随该消息；注入时自动拉取话题根消息与线程内最近消息作为背景上下文。`--sender` 指定注入身份（默认该群第一个 admin，能力计划随之生效）；`--timeout` 默认 600 秒，超时退出会中断本轮；命令阻塞到处理完成。全新会话与运行中的 serve 零共享，无跨进程状态或 fx 会话并发问题；代价是不带话题内此前的 fx 对话上下文。
-- **多应用状态隔离**：多个应用时每个应用一个 serve，state 文件按应用隔离（`default` 用顶层 `statePath`，其他应用自动 `state-<应用名>.json`，`[apps.<名称>].statePath` 可显式覆盖），两个 serve 不会互相覆盖状态文件；`fx-lark topics` 会列出所有应用的会话并带「归属应用」列。
+- **多应用状态隔离**：多个应用时每个应用一个 serve，state 文件按应用隔离（`default` 用顶层 `statePath`，其他应用自动 `state-<应用名>.json`，`[apps.<名称>].statePath` 可显式覆盖，`FX_LARK_STATE_PATH` 优先），两个 serve 不会互相覆盖状态文件；`fx-lark topics` 会列出所有应用的会话并带「归属应用」列。workspace 同样支持 app 级覆盖：`[apps.<名称>].workspace`（`FX_LARK_WORKSPACE` 优先）。
 - 输出已发送消息 ID（`已发送到 <目标>: om_xxx`）；多 admin 逐个发送时部分失败继续发送其余目标并退出码 1。
 - `FX_LARK_BASE_URL` 可覆盖飞书 API 地址（私有化/测试）。
 
