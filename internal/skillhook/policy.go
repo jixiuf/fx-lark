@@ -539,8 +539,14 @@ func checkDomainPolicy(p parsedPolicy, rawURL string) (bool, string) {
 func checkCallPolicy(p parsedPolicy, tool string, args toolInput, workspace string) (bool, string) {
 	// The bridge's own meta tools must stay reachable: ask_user asks
 	// questions, and request_bypass is the admin approval channel for the
-	// very restrictions a tool policy imposes.
-	if strings.Contains(tool, "ask_user") || strings.Contains(tool, "request_bypass") {
+	// very restrictions a tool policy imposes. The loopback MCP server is
+	// always registered as "feishu" (fxsession), so fx names its tools
+	// mcp_feishu_ask_user / mcp_feishu_request_bypass. Exact names only: a
+	// substring or suffix match would let any MCP tool whose name merely
+	// contains or ends with these words escape the whole policy.
+	switch tool {
+	case "ask_user", "ask_user_question", "request_bypass",
+		"mcp_feishu_ask_user", "mcp_feishu_request_bypass":
 		return true, ""
 	}
 	if ok, reason := checkToolPolicy(p, tool); !ok {

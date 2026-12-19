@@ -387,6 +387,36 @@ appSecret = "sec"
 	}
 }
 
+func TestResolveServeTargetsWithoutDefaultApp(t *testing.T) {
+	t.Setenv("FX_LARK_STATE_PATH", "")
+	t.Setenv("FX_LARK_CONFIG", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	content := `
+[apps.alpha]
+appId = "cli_alpha"
+appSecret = "sec"
+
+[apps.beta]
+appId = "cli_beta"
+appSecret = "sec"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A config without a "default" app must still serve every app by name.
+	targets, err := resolveServeTargets(path, "", io.Discard)
+	if err != nil {
+		t.Fatalf("all-apps serve without default app: %v", err)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("targets = %+v", targets)
+	}
+	if targets[0].name != "alpha" || targets[1].name != "beta" {
+		t.Fatalf("targets = %+v", targets)
+	}
+}
+
 func TestUnknownCommand(t *testing.T) {
 	var out, errOut bytes.Buffer
 	code := run([]string{"nope"}, &out, &errOut)

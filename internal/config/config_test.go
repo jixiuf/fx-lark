@@ -401,6 +401,53 @@ appSecret = "sec"
 	}
 }
 
+func TestStatePathEnvBeatsPerAppStatePath(t *testing.T) {
+	clearEnv(t)
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "env-state.json")
+	t.Setenv("FX_LARK_STATE_PATH", envPath)
+	path := filepath.Join(dir, "config.toml")
+	content := `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec"
+
+[apps.helper]
+appId = "cli_helper"
+appSecret = "sec_helper"
+statePath = "` + filepath.Join(dir, "custom-helper.json") + `"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path, "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With FX_LARK_STATE_PATH set, the env path is the base and the
+	// non-default app is isolated next to it; the per-app statePath is
+	// ignored (env keeps priority).
+	want := filepath.Join(dir, "state-helper.json")
+	if cfg.StatePath != want {
+		t.Fatalf("env statePath = %q, want %q", cfg.StatePath, want)
+	}
+	defPath, err := cfg.StatePathFor("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defPath != envPath {
+		t.Fatalf("StatePathFor(default) = %q, want %q", defPath, envPath)
+	}
+	// ... so StatePathFor must agree with serve, not read the per-app file.
+	helperPath, err := cfg.StatePathFor("helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if helperPath != want {
+		t.Fatalf("StatePathFor(helper) = %q, want %q", helperPath, want)
+	}
+}
+
 func TestLoadRejectsInvalidGroupPolicy(t *testing.T) {
 	for _, body := range []string{
 		"permissionMode = \"yolo\"",

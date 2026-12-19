@@ -461,21 +461,31 @@ type serveTarget struct {
 
 // resolveServeTargets resolves the apps a serve run should host: every
 // configured app by default, or the one picked by --lark-appid. Apps whose
-// config cannot load are reported and skipped.
+// config cannot load are reported and skipped. A config without a usable
+// "default" app can still host its other apps, so all-apps mode falls back to
+// listing app names instead of relying on the default-app selection.
 func resolveServeTargets(configPath, larkAppID string, stderr io.Writer) ([]serveTarget, error) {
-	cfg, err := config.Load(configPath, larkAppID)
-	if err != nil {
-		return nil, err
-	}
+	cfg, loadErr := config.Load(configPath, larkAppID)
 	if larkAppID != "" {
+		if loadErr != nil {
+			return nil, loadErr
+		}
 		return []serveTarget{{name: cfg.AppName, cfg: cfg}}, nil
 	}
-	targets := make([]serveTarget, 0, len(cfg.Apps))
-	names := make([]string, 0, len(cfg.Apps))
-	for name := range cfg.Apps {
-		names = append(names, name)
+	var names []string
+	if loadErr == nil {
+		names = make([]string, 0, len(cfg.Apps))
+		for name := range cfg.Apps {
+			names = append(names, name)
+		}
+	} else {
+		var err error
+		if names, err = config.AppNames(configPath); err != nil || len(names) == 0 {
+			return nil, loadErr
+		}
 	}
 	sort.Strings(names)
+	targets := make([]serveTarget, 0, len(names))
 	for _, name := range names {
 		appCfg, err := config.Load(configPath, name)
 		if err != nil {
@@ -496,7 +506,10 @@ func serveOneApp(ctx context.Context, target serveTarget, stdout, stderr io.Writ
 	logger := log.New(stderr, "fx-lark["+target.name+"] ", log.LstdFlags)
 	store, err := state.Open(target.cfg.StatePath)
 	if err != nil {
-		logger.Fatalf("state: %v", err)
+		// log.Fatalf would kill every other app's bridge with it; this app
+		// stays down and the rest keep running.
+		logger.Printf("state: %v（该应用未启动，其他应用继续运行）", err)
+		return
 	}
 	fc := feishu.NewClient(target.cfg.AppID, target.cfg.AppSecret, target.cfg.BaseURL())
 	b := bridge.New(target.cfg, fc, store, logger)

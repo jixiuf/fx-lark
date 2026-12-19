@@ -84,6 +84,9 @@ type Config struct {
 	GroupPolicy     string                 `toml:"-"`
 	AppSystemPrompt string                 `toml:"-"`
 	GroupOverrides  map[string]GroupConfig `toml:"-"`
+	// statePathBase is the top-level statePath as parsed from TOML, before
+	// per-app selection and isolation; StatePathFor resolves any app from it.
+	statePathBase string `toml:"-"`
 	// BaseURLOverride comes from FX_LARK_BASE_URL (testing / private deployments).
 	BaseURLOverride string `toml:"-"`
 }
@@ -552,6 +555,7 @@ func Load(path, selector string) (*Config, error) {
 	if err := toml.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
+	cfg.statePathBase = cfg.StatePath
 	if len(cfg.Apps) == 0 {
 		return nil, fmt.Errorf("%s: no apps configured; add [apps.default] with appId/appSecret", path)
 	}
@@ -704,19 +708,40 @@ func Load(path, selector string) (*Config, error) {
 }
 
 // StatePathFor resolves the state file path of any configured app without
-// selecting it, for tools that need to scan every app's bindings.
+// selecting it, for tools that need to scan every app's bindings. It mirrors
+// Load's resolution for each app: FX_LARK_STATE_PATH > per-app statePath >
+// top-level statePath (defaulted), with non-default apps isolated next to the
+// base when the config hosts several apps.
 func (c *Config) StatePathFor(appName string) (string, error) {
 	app, ok := c.Apps[appName]
 	if !ok {
 		return "", fmt.Errorf("app %q not found", appName)
 	}
+	isolate := func(base string) string {
+		return filepath.Join(filepath.Dir(base), "state-"+safeAppName(appName)+".json")
+	}
+	if env := os.Getenv("FX_LARK_STATE_PATH"); env != "" {
+		base := expandTilde(env)
+		if appName != "default" && len(c.Apps) > 1 {
+			return isolate(base), nil
+		}
+		return base, nil
+	}
 	if strings.TrimSpace(app.StatePath) != "" {
 		return expandTilde(app.StatePath), nil
 	}
-	if appName == "default" || len(c.Apps) == 1 {
-		return expandTilde(c.StatePath), nil
+	base := expandTilde(c.statePathBase)
+	if base == "" {
+		if appName == "default" {
+			base = DefaultStatePath()
+		} else {
+			base = filepath.Join(filepath.Dir(DefaultStatePath()), "state-"+safeAppName(appName)+".json")
+		}
 	}
-	return expandTilde(filepath.Join(filepath.Dir(c.StatePath), "state-"+safeAppName(appName)+".json")), nil
+	if appName != "default" && len(c.Apps) > 1 {
+		return isolate(base), nil
+	}
+	return base, nil
 }
 
 // SafeAppName sanitizes an app name for file name use.
@@ -729,6 +754,34 @@ func expandTilde(p string) string {
 		return filepath.Join(HomeDir(), strings.TrimPrefix(p, "~"))
 	}
 	return p
+}
+
+// AppNames parses only the configured app names from the config file, without
+// selecting one. Load handles a missing file (it generates the default
+// template); AppNames reports the read error as-is.
+func AppNames(path string) ([]string, error) {
+	if path == "" {
+		path = os.Getenv("FX_LARK_CONFIG")
+	}
+	if path == "" {
+		path = DefaultConfigPath()
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Apps map[string]AppConfig `toml:"apps"`
+	}
+	if err := toml.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	names := make([]string, 0, len(parsed.Apps))
+	for name := range parsed.Apps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func selectApp(apps map[string]AppConfig, selector string) (string, AppConfig, error) {

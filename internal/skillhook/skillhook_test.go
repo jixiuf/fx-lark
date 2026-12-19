@@ -263,6 +263,17 @@ func TestToolPolicy(t *testing.T) {
 	if ok, reason, err := DecideWithPolicy("all", env, deep); err != nil || ok || !strings.Contains(reason, "工具策略") {
 		t.Fatalf("denied nested toolbox run shell: ok=%v reason=%q err=%v", ok, reason, err)
 	}
+	// The meta-tool exemption is exact: a name that merely contains
+	// "ask_user" gets no free pass from the tool policy.
+	if ok, reason, err := DecideWithPolicy("all", env, fileHookInput("my_ask_user_helper", map[string]any{}, workspace)); err != nil || ok || !strings.Contains(reason, "allowedTools") {
+		t.Fatalf("lookalike meta tool should be denied: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+	if ok, _, err := DecideWithPolicy("all", env, fileHookInput("ask_user", map[string]any{}, workspace)); err != nil || !ok {
+		t.Fatalf("exact ask_user should pass: ok=%v err=%v", ok, err)
+	}
+	if ok, _, err := DecideWithPolicy("all", env, fileHookInput("request_bypass", map[string]any{}, workspace)); err != nil || !ok {
+		t.Fatalf("request_bypass should pass: ok=%v err=%v", ok, err)
+	}
 }
 
 func TestNestedToolboxOpenSkillFilter(t *testing.T) {
