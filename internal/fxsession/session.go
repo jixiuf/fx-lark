@@ -406,6 +406,37 @@ func (s *Session) Cancel() bool {
 	return true
 }
 
+// Steer forwards text into the running turn as an fx steering prompt
+// (session/prompt with _meta.fx.steer): fx queues it and the turn absorbs the
+// new input at its next step boundary. Fire-and-forget — fx answers the
+// steering request asynchronously, so a short-timeout reply is discarded.
+// Returns false when the session is idle (no running turn to steer).
+func (s *Session) Steer(text string) bool {
+	s.turnMu.Lock()
+	turn := s.active
+	sessionID := s.sessionID
+	s.turnMu.Unlock()
+	if turn == nil || sessionID == "" || strings.TrimSpace(text) == "" {
+		return false
+	}
+	s.procMu.Lock()
+	p := s.proc
+	s.procMu.Unlock()
+	if p == nil {
+		return false
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = p.Request(ctx, "session/prompt", map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []any{map[string]any{"type": "text", "text": text}},
+			"_meta":     map[string]any{"fx": map[string]any{"steer": true}},
+		})
+	}()
+	return true
+}
+
 // Reset ends the current fx session and forgets its persisted binding.
 func (s *Session) Reset(ctx context.Context) {
 	s.promptMu.Lock()

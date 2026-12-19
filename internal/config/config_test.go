@@ -589,6 +589,7 @@ sessionGapAutoReset = true
 sessionMode = "topic"
 sessionGapAskSec = 0
 sessionGapAutoReset = false
+sessionQueuePolicy = "interrupt"
 
 [apps.default.groups.oc_p2p]
 sessionGapAskSec = 30
@@ -620,6 +621,15 @@ sessionGapAskSec = 30
 	}
 	if cfg.SessionGapAutoResetForChat("oc_p2p") == false {
 		t.Fatal("inherited sessionGapAutoReset = false, want global true")
+	}
+	if got := cfg.SessionQueuePolicyForChat("oc_unknown"); got != "steer" {
+		t.Fatalf("app queue policy default = %q, want steer", got)
+	}
+	if got := cfg.SessionQueuePolicyForChat("oc_g"); got != "interrupt" {
+		t.Fatalf("group queue policy override = %q", got)
+	}
+	if got := cfg.SessionQueuePolicyForChat("oc_p2p"); got != "steer" {
+		t.Fatalf("inherited queue policy = %q, want steer", got)
 	}
 }
 
@@ -655,6 +665,15 @@ sessionGapAskSec = -5
 `)
 	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "sessionGapAskSec") {
 		t.Fatalf("negative gap err = %v", err)
+	}
+	path = writeConfig(t, home, `
+[apps.default]
+appId = "cli_default"
+appSecret = "sec_default"
+sessionQueuePolicy = "yolo"
+`)
+	if _, err := Load(path, ""); err == nil || !strings.Contains(err.Error(), "invalid sessionQueuePolicy") {
+		t.Fatalf("invalid queue policy err = %v", err)
 	}
 }
 

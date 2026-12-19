@@ -862,6 +862,66 @@ func TestGroupSharedSessionMode(t *testing.T) {
 	}
 }
 
+// TestNextTurnAction: busy-conversation routing per queue policy — steer
+// plain text into the running turn, interrupt when nothing is queued, or
+// queue behind it.
+func TestNextTurnAction(t *testing.T) {
+	cases := []struct {
+		policy     string
+		steerOK    bool
+		queueEmpty bool
+		want       string
+	}{
+		{"steer", true, true, "steer"},
+		{"steer", true, false, "steer"}, // 已有排队也可 steer（进当前回合）
+		{"steer", false, true, "queue"}, // 图片/文件消息不能 steer
+		{"interrupt", true, true, "interrupt"},
+		{"interrupt", false, true, "interrupt"},
+		{"interrupt", true, false, "queue"}, // 已有排队积压时不打断
+		{"wait", true, true, "queue"},
+		{"unknown", true, true, "queue"},
+	}
+	for _, tc := range cases {
+		if got := nextTurnAction(tc.policy, tc.steerOK, tc.queueEmpty); got != tc.want {
+			t.Fatalf("nextTurnAction(%q,%v,%v) = %q, want %q", tc.policy, tc.steerOK, tc.queueEmpty, got, tc.want)
+		}
+	}
+}
+
+// TestQueueCommand: /queue switches the persisted queue policy — admin-only
+// in groups, free in p2p.
+func TestQueueCommand(t *testing.T) {
+	b, fake := gateBridge(t)
+
+	// Non-admin denied in group.
+	b.handleMessage(groupMsg("om_q_denied", "user", "ou_member", nil, "/queue wait"))
+	fake.mu.Lock()
+	body := fake.replyBody[len(fake.replyBody)-1]
+	fake.mu.Unlock()
+	if !strings.Contains(body, "仅管理员") {
+		t.Fatalf("non-admin /queue reply = %q", body)
+	}
+	if p, _ := b.replyModes.QueuePolicy("oc_g"); p != "" {
+		t.Fatalf("non-admin switch persisted %q", p)
+	}
+
+	// Admin sets steer.
+	b.handleMessage(groupMsg("om_q_steer", "user", "ou_alice", nil, "/queue steer"))
+	if p, _ := b.replyModes.QueuePolicy("oc_g"); p != "steer" {
+		t.Fatalf("queue policy = %q, want steer", p)
+	}
+
+	// P2P: free switch.
+	b.handleMessage(&feishu.Message{
+		MessageID: "om_q_p2p", ChatID: "oc_p2p_chat", ChatType: "p2p",
+		SenderOpenID: "ou_owner", SenderType: "user", MsgType: "text",
+		Content: `{"text":"/queue wait"}`,
+	})
+	if p, _ := b.replyModes.QueuePolicy("oc_p2p_chat"); p != "wait" {
+		t.Fatalf("p2p queue policy = %q, want wait", p)
+	}
+}
+
 // TestSessionGapExceeded: the gap trigger fires on chat-wide shared sessions
 // — p2p plain messages and group shared mode — after the configured gap;
 // topic sessions and gapSec=0 never trigger it.

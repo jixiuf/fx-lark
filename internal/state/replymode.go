@@ -23,6 +23,14 @@ type GroupSessionMode struct {
 	Mode   string `toml:"mode"`
 }
 
+// GroupQueuePolicy is one persisted queue-policy override: "steer" (forward
+// busy-turn messages into the running turn), "interrupt" (cancel the running
+// turn) or "wait" (queue behind it).
+type GroupQueuePolicy struct {
+	ChatID string `toml:"chat_id"`
+	Policy string `toml:"policy"`
+}
+
 // ReplyModeStore persists group-level reply modes and session modes in
 // replymodes.toml next to the state file, mirroring the bypasses.toml pattern.
 // A chat id present in the reply-mode store overrides the configured
@@ -34,13 +42,14 @@ type ReplyModeStore struct {
 	path     string
 	modes    map[string]bool
 	sessions map[string]string
+	policies map[string]string
 	loadErr  error
 }
 
 // OpenReplyModes loads the persisted group reply/session modes. A missing file
 // starts empty; a broken file keeps modes empty and refuses writes.
 func OpenReplyModes(path string) (*ReplyModeStore, error) {
-	s := &ReplyModeStore{path: path, modes: map[string]bool{}, sessions: map[string]string{}}
+	s := &ReplyModeStore{path: path, modes: map[string]bool{}, sessions: map[string]string{}, policies: map[string]string{}}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -52,6 +61,7 @@ func OpenReplyModes(path string) (*ReplyModeStore, error) {
 	var parsed struct {
 		Modes        []GroupReplyMode   `toml:"mode"`
 		SessionModes []GroupSessionMode `toml:"session_mode"`
+		QueuePolicy  []GroupQueuePolicy `toml:"queue_policy"`
 	}
 	if err := toml.Unmarshal(raw, &parsed); err != nil {
 		s.loadErr = fmt.Errorf("parse %s: %w", path, err)
@@ -67,7 +77,16 @@ func OpenReplyModes(path string) (*ReplyModeStore, error) {
 			s.sessions[mode.ChatID] = mode.Mode
 		}
 	}
+	for _, policy := range parsed.QueuePolicy {
+		if policy.ChatID != "" && validQueuePolicy(policy.Policy) {
+			s.policies[policy.ChatID] = policy.Policy
+		}
+	}
 	return s, nil
+}
+
+func validQueuePolicy(policy string) bool {
+	return policy == "wait" || policy == "steer" || policy == "interrupt"
 }
 
 // LoadErr reports why the persisted file could not be read; writes are
@@ -109,6 +128,29 @@ func (s *ReplyModeStore) SetSessionMode(chatID, mode string) error {
 	return s.writeLocked()
 }
 
+// QueuePolicy returns the persisted queue-policy override for chatID
+// ("wait" / "steer" / "interrupt") and whether one exists.
+func (s *ReplyModeStore) QueuePolicy(chatID string) (policy string, set bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	policy, set = s.policies[chatID]
+	return policy, set
+}
+
+// SetQueuePolicy persists the queue-policy override for chatID.
+func (s *ReplyModeStore) SetQueuePolicy(chatID, policy string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if !validQueuePolicy(policy) {
+		return fmt.Errorf("invalid queue policy %q (want wait, steer or interrupt)", policy)
+	}
+	s.policies[chatID] = policy
+	return s.writeLocked()
+}
+
 // Set persists the group reply mode override for chatID.
 func (s *ReplyModeStore) Set(chatID string, mentionOnly bool) error {
 	s.mu.Lock()
@@ -145,7 +187,11 @@ func (s *ReplyModeStore) writeLocked() error {
 	for chatID, mode := range s.sessions {
 		sessions = append(sessions, GroupSessionMode{ChatID: chatID, Mode: mode})
 	}
-	raw, err := toml.Marshal(map[string]any{"mode": out, "session_mode": sessions})
+	policies := make([]GroupQueuePolicy, 0, len(s.policies))
+	for chatID, policy := range s.policies {
+		policies = append(policies, GroupQueuePolicy{ChatID: chatID, Policy: policy})
+	}
+	raw, err := toml.Marshal(map[string]any{"mode": out, "session_mode": sessions, "queue_policy": policies})
 	if err != nil {
 		return err
 	}

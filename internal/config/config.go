@@ -46,6 +46,9 @@ type GroupConfig struct {
 	// SessionGapAutoReset overrides the global sessionGapAutoReset for this
 	// chat. nil inherits.
 	SessionGapAutoReset *bool `toml:"sessionGapAutoReset,omitempty"`
+	// SessionQueuePolicy overrides how a busy conversation handles a new
+	// message (wait/steer/interrupt). Empty inherits the app value.
+	SessionQueuePolicy string `toml:"sessionQueuePolicy,omitempty"`
 }
 
 // AppConfig is one Feishu/Lark application entry under "apps" in config.toml.
@@ -76,7 +79,11 @@ type AppConfig struct {
 	SessionMode         string   `toml:"sessionMode,omitempty"`
 	SessionGapAskSec    *int     `toml:"sessionGapAskSec,omitempty"`
 	SessionGapAutoReset bool     `toml:"sessionGapAutoReset,omitempty"`
-	SystemPrompt        string   `toml:"system_prompt,omitempty"`
+	// SessionQueuePolicy decides how a busy conversation handles a new
+	// message: "steer" (default: forward into the running turn), "interrupt"
+	// or "wait" (queue behind it).
+	SessionQueuePolicy string `toml:"sessionQueuePolicy,omitempty"`
+	SystemPrompt       string `toml:"system_prompt,omitempty"`
 	// IgnoreMessagePatterns silently drops matching messages in every chat of
 	// this app; groups.<chat_id>.ignoreMessagePatterns overrides it.
 	IgnoreMessagePatterns []string `toml:"ignoreMessagePatterns,omitempty"`
@@ -116,8 +123,9 @@ type Config struct {
 	SessionMode     string   `toml:"-"`
 	// SessionGapAskSec is the shared-session gap-ask threshold in seconds
 	// (default 600 = 10 minutes; 0 disables the ask).
-	SessionGapAskSec    *int `toml:"-"`
-	SessionGapAutoReset bool `toml:"-"`
+	SessionGapAskSec    *int   `toml:"-"`
+	SessionGapAutoReset bool   `toml:"-"`
+	SessionQueuePolicy  string `toml:"-"`
 	// IgnoreMessagePatterns is the selected app's message-ignore wildcard
 	// patterns; IgnoreMessagePatternsForChat applies group overrides.
 	IgnoreMessagePatterns []string               `toml:"-"`
@@ -257,6 +265,23 @@ func (c *Config) SessionGapAutoResetForChat(chatID string) bool {
 		return *group.SessionGapAutoReset
 	}
 	return c.SessionGapAutoReset
+}
+
+func validSessionQueuePolicy(policy string) bool {
+	return policy == "wait" || policy == "steer" || policy == "interrupt"
+}
+
+// SessionQueuePolicyForChat returns how a busy conversation handles a new
+// message for chatID: "steer" (default: forward into the running turn),
+// "interrupt" or "wait". A group override wins over the app value.
+func (c *Config) SessionQueuePolicyForChat(chatID string) string {
+	if group := c.GroupConfigForChat(chatID); group.SessionQueuePolicy != "" {
+		return group.SessionQueuePolicy
+	}
+	if c.SessionQueuePolicy != "" {
+		return c.SessionQueuePolicy
+	}
+	return "steer"
 }
 
 // AllowedCommandsForChat returns the effective shell command allowlist.
@@ -547,6 +572,12 @@ sessionGapAskSec = 600
 #   true  = 自动重置 fx 会话，不询问
 sessionGapAutoReset = false
 
+# 会话忙时新消息的处理方式（可被 groups.<chat_id>.sessionQueuePolicy 覆盖，/queue 命令持久化优先）:
+#   "steer"     纯文本消息作为 steering 转发给运行中的回合（fx 原生吸收，不打断上下文）；图片/文件消息降级排队
+#   "interrupt" 取消当前回合并立即处理新消息（回复注明被打断）
+#   "wait"      排队等待当前回合结束（排队时回执）
+sessionQueuePolicy = "steer"
+
 # 传给 fx 的客户端系统提示词（完整内容，不是追加）；可自由修改或清空。
 # 各群的 groups.<chat_id>.system_prompt 会以追加语义拼接在本提示之后。
 # 清空后桥接不会附加任何默认客户端提示；fx 内置系统提示无法通过这里移除。
@@ -591,6 +622,7 @@ __SYSTEM_PROMPT__
 # sessionMode = "shared"         # 覆盖语义：覆盖 app 级 sessionMode，不写继承；可取: topic / shared
 # sessionGapAskSec = 300         # 覆盖语义：覆盖 app 级 sessionGapAskSec，不写继承；0 关闭询问
 # sessionGapAutoReset = true     # 覆盖语义：覆盖 app 级 sessionGapAutoReset，不写继承；true 自动开启新会话，false 询问
+# sessionQueuePolicy = "wait"    # 覆盖语义：覆盖 app 级队列策略，不写继承；wait / steer / interrupt
 #
 # 严格隔离示例:
 # [apps.default.groups.oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
@@ -738,6 +770,9 @@ func Load(path, selector string) (*Config, error) {
 	if app.SessionGapAskSec != nil && *app.SessionGapAskSec < 0 {
 		return nil, fmt.Errorf("app %s: sessionGapAskSec 不能为负数", appName)
 	}
+	if policy := strings.TrimSpace(app.SessionQueuePolicy); policy != "" && !validSessionQueuePolicy(policy) {
+		return nil, fmt.Errorf("app %s: invalid sessionQueuePolicy %q (want wait, steer, or interrupt)", appName, policy)
+	}
 	cfg.Apps[appName] = app
 	cfg.Workspace = strings.TrimSpace(app.Workspace)
 	cfg.MCP = app.MCP
@@ -754,6 +789,7 @@ func Load(path, selector string) (*Config, error) {
 	cfg.SessionMode = strings.TrimSpace(app.SessionMode)
 	cfg.SessionGapAskSec = app.SessionGapAskSec
 	cfg.SessionGapAutoReset = app.SessionGapAutoReset
+	cfg.SessionQueuePolicy = strings.TrimSpace(app.SessionQueuePolicy)
 	cfg.GroupOverrides = make(map[string]GroupConfig, len(app.Groups))
 	for chatID, group := range app.Groups {
 		normalized, err := normalizeGroupPolicy(group)
@@ -778,6 +814,9 @@ func Load(path, selector string) (*Config, error) {
 		}
 		if group.SessionGapAskSec != nil && *group.SessionGapAskSec < 0 {
 			return nil, fmt.Errorf("groups[%s]: sessionGapAskSec 不能为负数", chatID)
+		}
+		if policy := strings.TrimSpace(group.SessionQueuePolicy); policy != "" && !validSessionQueuePolicy(policy) {
+			return nil, fmt.Errorf("groups[%s]: invalid sessionQueuePolicy %q (want wait, steer, or interrupt)", chatID, policy)
 		}
 	}
 
@@ -1077,6 +1116,7 @@ func normalizeGroupPolicy(group GroupConfig) (GroupConfig, error) {
 		Admins:                admins,
 		IgnoreMessagePatterns: ignoreMessagePatterns,
 		SessionMode:           strings.TrimSpace(group.SessionMode),
+		SessionQueuePolicy:    strings.TrimSpace(group.SessionQueuePolicy),
 		SessionGapAskSec:      group.SessionGapAskSec,
 		SessionGapAutoReset:   group.SessionGapAutoReset,
 	}, nil

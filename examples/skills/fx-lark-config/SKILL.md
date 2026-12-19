@@ -148,6 +148,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 | `sessionMode` | `"topic"` | `"topic"` / `"shared"` | 会话组织方式：`topic`=@ 创建新话题会话（非 @ 进共享会话）；`shared`=所有消息共享一个会话（`/new` 重置）；群聊和单聊均可配置，`/mode` 命令持久化优先 |
 | `sessionGapAskSec` | `600` | 整数秒 / `0` | 共享会话间隔询问秒数（单聊普通消息、群聊 `shared` 模式生效）：超过该间隔先用 ask_user 卡片询问是否开新会话；`0` 关闭 |
 | `sessionGapAutoReset` | `false` | `true` / `false` | 超过 `sessionGapAskSec` 时是否自动开启新会话：`false`=卡片询问（默认），`true`=自动重置并注明，不询问 |
+| `sessionQueuePolicy` | `"steer"` | `"wait"` / `"steer"` / `"interrupt"` | 会话忙时新消息的处理：`steer`=纯文本转发给运行中的回合（fx 原生吸收）；`interrupt`=打断当前处理；`wait`=排队等待；`/queue` 命令持久化优先 |
 | `ignoreMessagePatterns` | `[]` | 字符串数组 | 消息忽略模式（`*` 任意字符、`?` 单字符，不区分大小写，匹配整条消息文本）；命中任一模式的消息被静默忽略（不回复、不加表情回执、不进会话），管理员消息同样忽略；群级可覆盖，写 `[]` 关闭 |
 | `system_prompt` | 默认飞书提示 | 多行 `"""..."""` | 传给 fx 的完整 client system prompt；清空则不加；fx 内置提示无法移除 |
 
@@ -160,7 +161,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 - `allowedCommands`、`deniedCommands`、`allowedTools`、`deniedTools`、`allowedPaths`、`deniedPaths`、`writePaths`、`allowedDomains`、`deniedDomains`：覆盖全局同名数组；**不写 = 继承，写 `[]` = 清空全局规则**。
 - `admins`：覆盖 app 级管理员；**不写 = 继承 app，写 `[]` = 该群关闭管理员绕过**（即使发送者是 app 管理员，也按该群的受限能力运行）。
 - `ignoreMessagePatterns`：覆盖 app 级消息忽略模式；**不写 = 继承 app，写 `[]` = 该群关闭消息忽略**。模式支持 `*`（任意字符）/ `?`（单字符），不区分大小写，匹配整条消息文本；命中即静默忽略（不回复、不加表情回执、不进会话），管理员消息同样被忽略，且会遮蔽同文本的斜杠命令。
-- `sessionMode`、`sessionGapAskSec`、`sessionGapAutoReset`：覆盖全局会话模式（`topic`/`shared`）、共享会话间隔询问秒数与自动重置开关；**不写 = 继承全局，`/mode` 命令持久化优先于配置**（群聊切换需管理员，单聊可直接切换）。
+- `sessionMode`、`sessionGapAskSec`、`sessionGapAutoReset`、`sessionQueuePolicy`：覆盖全局会话模式（`topic`/`shared`）、共享会话间隔询问秒数、自动重置开关与忙时队列策略；**不写 = 继承全局，`/mode` 与 `/queue` 命令持久化优先于配置**（群聊切换需管理员，单聊可直接切换）。
 - `chat_id` 是 `oc_` 开头；群聊和与机器人的单聊（p2p）都适用。
 
 ### 管理员绕过 `admins`

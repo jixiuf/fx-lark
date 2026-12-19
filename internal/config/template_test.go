@@ -45,7 +45,7 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"workspace", "statePath", "admins", "mcp", "skills",
 		"allowedCommands", "deniedCommands", "allowedTools", "deniedTools",
 		"allowedPaths", "deniedPaths", "writePaths", "allowedDomains", "deniedDomains",
-		"sessionMode", "sessionGapAskSec", "sessionGapAutoReset",
+		"sessionMode", "sessionGapAskSec", "sessionGapAutoReset", "sessionQueuePolicy",
 	} {
 		if _, ok := parsed[removed]; ok {
 			t.Fatalf("template should not carry top-level %q anymore:\n%s", removed, raw)
@@ -58,7 +58,7 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"mcp", "skills", "allowedCommands", "deniedCommands", "allowedTools", "deniedTools",
 		"allowedPaths", "deniedPaths", "writePaths", "allowedDomains", "deniedDomains",
 		"ignoreMessagePatterns", "sessionMode", "sessionGapAskSec", "sessionGapAutoReset",
-		"system_prompt", "groups",
+		"sessionQueuePolicy", "system_prompt", "groups",
 	} {
 		if _, ok := defaultApp[key]; !ok {
 			t.Fatalf("template app missing field %q:\n%s", key, raw)
@@ -120,9 +120,11 @@ func TestWriteTemplateContainsAllFields(t *testing.T) {
 		"sessionMode = \"topic\"",
 		"sessionGapAskSec = 600",
 		"sessionGapAutoReset = false",
+		"sessionQueuePolicy = \"steer\"",
 		"# sessionMode = \"shared\"         # 覆盖语义：覆盖 app 级 sessionMode，不写继承；可取: topic / shared",
 		"# sessionGapAskSec = 300         # 覆盖语义：覆盖 app 级 sessionGapAskSec，不写继承；0 关闭询问",
 		"# sessionGapAutoReset = true     # 覆盖语义：覆盖 app 级 sessionGapAutoReset，不写继承；true 自动开启新会话，false 询问",
+		"# sessionQueuePolicy = \"wait\"    # 覆盖语义：覆盖 app 级队列策略，不写继承；wait / steer / interrupt",
 		"# allowedCommands = [\"curl *\"]",
 	} {
 		if !strings.Contains(text, want) {

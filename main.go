@@ -132,6 +132,7 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     sessionMode = "topic"             # topic | shared；@ 是否创建话题会话
     sessionGapAskSec = 600            # 共享会话间隔询问秒数；0 关闭
     sessionGapAutoReset = false       # 超过间隔时 true=自动开新会话，false=ask_user 询问
+    sessionQueuePolicy = "steer"      # wait | steer | interrupt；忙时新消息的处理
     system_prompt = """桥接注入的完整系统提示（默认模板已写入飞书提示，可自由修改或清空）"""
 
     [apps.default.groups.oc_xxx]      # 按 chat_id 覆盖/追加，群聊和单聊都有 oc_ 开头 chat_id
@@ -154,6 +155,7 @@ MCP / Skills 过滤语法（通过 config.toml 的 mcp / skills 字段配置，�
     sessionMode = "shared"            # topic | shared；留空继承 app
     sessionGapAskSec = 300            # 覆盖 app 级 sessionGapAskSec；0 关闭询问
     sessionGapAutoReset = true        # 覆盖 app 级；true 超间隔自动开新会话，false 询问
+    sessionQueuePolicy = "wait"       # 覆盖 app 级；wait | steer | interrupt
   permissionMode / groupPolicy / domain / workspace / statePath / system_prompt / groups 跟随各自 app 配置。
   groups 按 chat_id（oc_ 开头）覆盖 mcp / skills / permissionMode / groupPolicy / allowedCommands / deniedCommands / 工具路径域名策略 / admins / ignoreMessagePatterns / sessionMode / sessionGapAskSec / sessionGapAutoReset，并追加 system_prompt。
   app 级 system_prompt 与 groups.<chat_id>.system_prompt 按顺序拼接，不是覆盖。

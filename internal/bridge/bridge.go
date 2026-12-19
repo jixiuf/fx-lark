@@ -305,6 +305,38 @@ func (b *Bridge) effectiveGroupPolicy(chatID string) string {
 	return b.cfg.GroupPolicyForChat(chatID)
 }
 
+// effectiveQueuePolicy returns how a busy conversation handles a new message
+// ("wait"/"steer"/"interrupt"): /queue command override (replymodes.toml) >
+// groups.<chat_id>.sessionQueuePolicy > the app's sessionQueuePolicy config.
+func (b *Bridge) effectiveQueuePolicy(chatID string) string {
+	if policy, set := b.replyModes.QueuePolicy(chatID); set {
+		return policy
+	}
+	return b.cfg.SessionQueuePolicyForChat(chatID)
+}
+
+// nextTurnAction decides how a message reaches a busy conversation's fx
+// session: "steer" (forward into the running turn), "interrupt" (cancel it)
+// or "queue" (wait behind it). steerEligible means the message is plain text
+// (fx steering accepts text content only); queueEmpty means no other prompt
+// is already waiting behind the running turn.
+func nextTurnAction(policy string, steerEligible, queueEmpty bool) string {
+	switch policy {
+	case "steer":
+		if steerEligible {
+			return "steer"
+		}
+		return "queue"
+	case "interrupt":
+		if queueEmpty {
+			return "interrupt"
+		}
+		return "queue"
+	default:
+		return "queue"
+	}
+}
+
 // effectiveSessionMode returns how the chat organizes fx sessions: "topic"
 // (default: each @ opens its own topic session) or "shared" (one chat-wide
 // session, /new resets). Precedence: /mode command override (replymodes.toml)
@@ -680,6 +712,11 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		b.replyText(msg.MessageID, b.handleModeCommand(msg, arg))
 		return
 	}
+	if cmd == "/queue" || strings.HasPrefix(cmd, "/queue ") {
+		arg := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(text), "/queue"))
+		b.replyText(msg.MessageID, b.handleQueueCommand(msg, arg))
+		return
+	}
 
 	admin := b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID)
 	plan := b.planForMessage(msg.ChatID, key, msg.SenderOpenID, admin)
@@ -754,6 +791,27 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		}
 	}
 
+	// Route the message into the busy conversation according to the chat's
+	// queue policy: steer it into the running turn (fx absorbs the new input
+	// mid-turn), interrupt the running turn, or queue behind it.
+	if conv.sess.Status().Busy {
+		textOnly := msg.MsgType == "text" && len(feishu.ExtractImageKeys(msg)) == 0 && len(feishu.ExtractFileRefs(msg)) == 0
+		switch nextTurnAction(b.effectiveQueuePolicy(msg.ChatID), textOnly, len(conv.jobs) == 0) {
+		case "steer":
+			if conv.sess.Steer(text) {
+				b.replyText(msg.MessageID, "已转达给正在进行的处理（当前回合会吸收这条消息）。")
+				return
+			}
+			// The turn just ended: fall through to a normal new turn.
+		case "interrupt":
+			if old := conv.replyTarget(); old != "" && old != msg.MessageID {
+				b.replyText(old, "已被新消息打断，正在处理最新消息。")
+			}
+			conv.sess.Cancel()
+		default:
+			b.replyText(msg.MessageID, fmt.Sprintf("已排队（前面还有 %d 条），当前处理完成后自动继续。", len(conv.jobs)+1))
+		}
+	}
 	b.enqueuePlanChange(conv, plan, msg)
 	b.enqueue(conv, job{kind: jobPrompt, msg: msg, text: text})
 }
@@ -771,10 +829,10 @@ func (b *Bridge) enqueuePlanChange(conv *conversation, plan capabilityPlan, msg 
 func isSlashCommand(text string) bool {
 	cmd := strings.ToLower(strings.TrimSpace(text))
 	switch cmd {
-	case "/new", "/stop", "/status", "/help", "/commands", "/reply", "/mode":
+	case "/new", "/stop", "/status", "/help", "/commands", "/reply", "/mode", "/queue":
 		return true
 	}
-	return strings.HasPrefix(cmd, "/workspace") || strings.HasPrefix(cmd, "/reply ") || strings.HasPrefix(cmd, "/mode ")
+	return strings.HasPrefix(cmd, "/workspace") || strings.HasPrefix(cmd, "/reply ") || strings.HasPrefix(cmd, "/mode ") || strings.HasPrefix(cmd, "/queue ") || strings.HasPrefix(cmd, "/queue ")
 }
 
 func (b *Bridge) enqueue(conv *conversation, j job) {
@@ -1260,7 +1318,34 @@ func (b *Bridge) handleModeCommand(msg *feishu.Message, arg string) string {
 		}
 		return "已切换：话题模式（@ 创建新话题会话，普通消息走共享会话；/mode shared 切换为全部共享）。"
 	default:
-		return "用法：/mode [topic|shared]。topic=@ 创建新话题会话（默认）；shared=所有消息共享一个会话（/new 重置，间隔超阈值先询问）。"
+		return "用法：/mode [topic|shared]。topic=@ 创建新话题会话（默认）；shared=所有消息共享一个会话（/new 重置，间隔超过 sessionGapAskSec 的新消息按 sessionGapAutoReset 自动开新会话或先询问）。"
+	}
+}
+
+// handleQueueCommand switches how a busy conversation handles new messages:
+// steer (forward into the running turn), interrupt (cancel it) or queue (wait
+// behind it). Groups require an admin; p2p peers may switch freely.
+// Persisted in replymodes.toml like the /mode command.
+func (b *Bridge) handleQueueCommand(msg *feishu.Message, arg string) string {
+	switch arg {
+	case "":
+		switch b.effectiveQueuePolicy(msg.ChatID) {
+		case "steer":
+			return "当前队列策略：steer（忙时新消息转发给运行中的回合；/queue wait|interrupt 切换）。"
+		case "interrupt":
+			return "当前队列策略：interrupt（忙时新消息打断当前处理；/queue wait|steer 切换）。"
+		}
+		return "当前队列策略：wait（忙时排队等待，处理完自动继续；/queue steer|interrupt 切换）。"
+	case "wait", "steer", "interrupt":
+		if msg.ChatType == "group" && !b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID) {
+			return "仅管理员可切换群队列策略。"
+		}
+		if err := b.replyModes.SetQueuePolicy(msg.ChatID, arg); err != nil {
+			return "保存队列策略失败：" + err.Error()
+		}
+		return "已切换队列策略：" + arg + "。"
+	default:
+		return "用法：/queue [wait|steer|interrupt]。steer=忙时新消息转发给运行中的回合（默认）；interrupt=忙时打断当前处理；wait=忙时排队等待。"
 	}
 }
 
@@ -2183,6 +2268,7 @@ const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建�
 /reply [always|mention|default] — 切换当前话题回复模式（内存内有效）
 /reply group [always|mention|default] — 切换整个群（持久化，管理员）
 /mode [topic|shared] — 切换会话模式（群聊需管理员；单聊可直接切换，持久化）：topic=@ 创建新话题会话（默认）；shared=所有消息共享一个会话，/new 重置，间隔超过 sessionGapAskSec 的新消息按 sessionGapAutoReset 自动开新会话或先询问
+/queue [wait|steer|interrupt] — 切换队列策略（群聊需管理员；单聊可直接切换，持久化）：steer=忙时新消息转发给运行中的回合（默认）；interrupt=忙时打断当前处理；wait=忙时排队等待
 /help — 显示帮助
 
 群聊上下文规则：
