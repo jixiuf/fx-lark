@@ -31,25 +31,43 @@ type GroupQueuePolicy struct {
 	Policy string `toml:"policy"`
 }
 
-// ReplyModeStore persists group-level reply modes and session modes in
-// replymodes.toml next to the state file, mirroring the bypasses.toml pattern.
-// A chat id present in the reply-mode store overrides the configured
-// groupPolicy: mention_only=true answers only @-mentions, false answers
-// everything (open); a missing entry follows the configuration. Session modes
-// live in a separate table and default to "topic".
+// ChatProvider is one persisted chat-level model provider choice: every new
+// fx session of that chat starts on it, unless an app-level default or fx's
+// own default applies because no choice exists.
+type ChatProvider struct {
+	ChatID   string `toml:"chat_id"`
+	Provider string `toml:"provider"`
+}
+
+// ReplyModeStore persists group-level reply modes, session modes, queue
+// policies and model provider choices in replymodes.toml next to the state
+// file, mirroring the bypasses.toml pattern. A chat id present in the
+// reply-mode store overrides the configured groupPolicy: mention_only=true
+// answers only @-mentions, false answers everything (open); a missing entry
+// follows the configuration. Session modes live in a separate table and
+// default to "topic". The provider table holds the chat-level /provider
+// choice, and app_provider the app-level /provider global default.
 type ReplyModeStore struct {
-	mu       sync.Mutex
-	path     string
-	modes    map[string]bool
-	sessions map[string]string
-	policies map[string]string
-	loadErr  error
+	mu          sync.Mutex
+	path        string
+	modes       map[string]bool
+	sessions    map[string]string
+	policies    map[string]string
+	providers   map[string]string
+	appProvider string
+	loadErr     error
 }
 
 // OpenReplyModes loads the persisted group reply/session modes. A missing file
 // starts empty; a broken file keeps modes empty and refuses writes.
 func OpenReplyModes(path string) (*ReplyModeStore, error) {
-	s := &ReplyModeStore{path: path, modes: map[string]bool{}, sessions: map[string]string{}, policies: map[string]string{}}
+	s := &ReplyModeStore{
+		path:      path,
+		modes:     map[string]bool{},
+		sessions:  map[string]string{},
+		policies:  map[string]string{},
+		providers: map[string]string{},
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -62,6 +80,8 @@ func OpenReplyModes(path string) (*ReplyModeStore, error) {
 		Modes        []GroupReplyMode   `toml:"mode"`
 		SessionModes []GroupSessionMode `toml:"session_mode"`
 		QueuePolicy  []GroupQueuePolicy `toml:"queue_policy"`
+		Providers    []ChatProvider     `toml:"provider"`
+		AppProvider  string             `toml:"app_provider"`
 	}
 	if err := toml.Unmarshal(raw, &parsed); err != nil {
 		s.loadErr = fmt.Errorf("parse %s: %w", path, err)
@@ -82,6 +102,12 @@ func OpenReplyModes(path string) (*ReplyModeStore, error) {
 			s.policies[policy.ChatID] = policy.Policy
 		}
 	}
+	for _, provider := range parsed.Providers {
+		if provider.ChatID != "" && provider.Provider != "" {
+			s.providers[provider.ChatID] = provider.Provider
+		}
+	}
+	s.appProvider = parsed.AppProvider
 	return s, nil
 }
 
@@ -135,6 +161,83 @@ func (s *ReplyModeStore) QueuePolicy(chatID string) (policy string, set bool) {
 	defer s.mu.Unlock()
 	policy, set = s.policies[chatID]
 	return policy, set
+}
+
+// Provider returns the persisted chat-level provider choice for chatID and
+// whether one exists.
+func (s *ReplyModeStore) Provider(chatID string) (provider string, set bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	provider, set = s.providers[chatID]
+	return provider, set
+}
+
+// SetProvider persists the chat-level provider choice for chatID.
+func (s *ReplyModeStore) SetProvider(chatID, provider string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if chatID == "" {
+		return fmt.Errorf("empty chat id")
+	}
+	if provider == "" {
+		return fmt.Errorf("empty provider")
+	}
+	s.providers[chatID] = provider
+	return s.writeLocked()
+}
+
+// ClearProvider removes the chat-level provider choice, so the chat falls
+// back to the app-level default or fx's own default.
+func (s *ReplyModeStore) ClearProvider(chatID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if _, ok := s.providers[chatID]; !ok {
+		return nil
+	}
+	delete(s.providers, chatID)
+	return s.writeLocked()
+}
+
+// AppProvider returns the persisted app-level default provider and whether
+// one exists.
+func (s *ReplyModeStore) AppProvider() (provider string, set bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appProvider, s.appProvider != ""
+}
+
+// SetAppProvider persists the app-level default provider.
+func (s *ReplyModeStore) SetAppProvider(provider string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if provider == "" {
+		return fmt.Errorf("empty provider")
+	}
+	s.appProvider = provider
+	return s.writeLocked()
+}
+
+// ClearAppProvider removes the app-level default provider.
+func (s *ReplyModeStore) ClearAppProvider() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if s.appProvider == "" {
+		return nil
+	}
+	s.appProvider = ""
+	return s.writeLocked()
 }
 
 // SetQueuePolicy persists the queue-policy override for chatID.
@@ -191,7 +294,17 @@ func (s *ReplyModeStore) writeLocked() error {
 	for chatID, policy := range s.policies {
 		policies = append(policies, GroupQueuePolicy{ChatID: chatID, Policy: policy})
 	}
-	raw, err := toml.Marshal(map[string]any{"mode": out, "session_mode": sessions, "queue_policy": policies})
+	providers := make([]ChatProvider, 0, len(s.providers))
+	for chatID, provider := range s.providers {
+		providers = append(providers, ChatProvider{ChatID: chatID, Provider: provider})
+	}
+	raw, err := toml.Marshal(map[string]any{
+		"mode":         out,
+		"session_mode": sessions,
+		"queue_policy": policies,
+		"provider":     providers,
+		"app_provider": s.appProvider,
+	})
 	if err != nil {
 		return err
 	}

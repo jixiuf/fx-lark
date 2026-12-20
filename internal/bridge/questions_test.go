@@ -17,6 +17,7 @@ import (
 	"fx-lark/internal/card"
 	"fx-lark/internal/config"
 	"fx-lark/internal/feishu"
+	"fx-lark/internal/fxsession"
 	"fx-lark/internal/state"
 )
 
@@ -172,12 +173,23 @@ func newTestBridge(t *testing.T) (*Bridge, *conversation, *fakeFeishu) {
 		ReactEmoji:         "none",
 		FXBin:              "fx",
 	}
+	// Keep every persisted file (state.json, replymodes.toml, bypasses.toml)
+	// inside the test's temp dir: without this the derived reply-mode path
+	// would land in the real ~/.fx-lark.
+	t.Setenv("FX_LARK_STATE_PATH", filepath.Join(t.TempDir(), "state.json"))
 	fc := feishu.NewClient("app", "secret", apiSrv.URL)
 	b := New(cfg, fc, store, log.New(io.Discard, "", 0))
 	if _, err := b.ensureQuestionServer(); err != nil {
 		t.Fatal(err)
 	}
-	conv := &conversation{key: "p2p:ou_1"}
+	// Production conversations always carry a session (getConversation builds
+	// one); the fixture must not break that invariant — propagation walks
+	// every conversation and touches its session.
+	conv := &conversation{
+		key:    "p2p:ou_1",
+		chatID: "oc_1",
+		sess:   fxsession.New("p2p:ou_1", cfg.Workspace, cfg.FXBin, "auto", store, t.Logf, t.Logf),
+	}
 	conv.feishuMCP.Store(true)
 	conv.setReplyTarget("om_in")
 	b.convs[conv.key] = conv

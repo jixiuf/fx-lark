@@ -2,6 +2,7 @@ package fxsession
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -72,5 +73,102 @@ func TestConnectCreatesAndResetsSession(t *testing.T) {
 	}
 	if sess.Status().SessionID == "" {
 		t.Fatal("expected a new session id after Reset")
+	}
+}
+
+func TestParseSetupResultTracksProviderOptions(t *testing.T) {
+	sess := New("p2p:ou_opts", "", "", "", nil, nil, nil)
+	raw := json.RawMessage(`{"sessionId":"ses_1","configOptions":[
+		{"id":"model","name":"Model","type":"select","currentValue":"glm-5.3-flash","options":[{"value":"glm-5.3-flash","name":"glm-5.3-flash"}]},
+		{"id":"provider","name":"Provider","type":"select","currentValue":"gateway","options":[
+			{"value":"gateway","name":"gateway"},
+			{"value":"google","name":"google"},
+			{"value":"codex","name":"codex"}
+		]}
+	]}`)
+	sess.parseSetupResult(raw, "")
+	st := sess.Status()
+	if st.SessionID != "ses_1" || st.Model != "glm-5.3-flash" || st.Provider != "gateway" {
+		t.Fatalf("status = %#v", st)
+	}
+	want := []Choice{{"gateway", "gateway"}, {"google", "google"}, {"codex", "codex"}}
+	if len(st.Providers) != len(want) {
+		t.Fatalf("providers = %#v", st.Providers)
+	}
+	for i, choice := range st.Providers {
+		if choice != want[i] {
+			t.Fatalf("providers[%d] = %#v, want %#v", i, choice, want[i])
+		}
+	}
+}
+
+func TestParseSetupResultRefreshesAfterProviderSwitch(t *testing.T) {
+	sess := New("p2p:ou_switch", "", "", "", nil, nil, nil)
+	sess.parseSetupResult(json.RawMessage(`{"sessionId":"ses_1","configOptions":[
+		{"id":"model","currentValue":"m1","options":[]},
+		{"id":"provider","currentValue":"gateway","options":[{"value":"gateway","name":"gateway"},{"value":"google","name":"google"}]}
+	]}`), "")
+	// A session/set_config_option reply carries only the refreshed
+	// configOptions; the session id must survive the refresh.
+	sess.parseSetupResult(json.RawMessage(`{"configOptions":[
+		{"id":"model","currentValue":"gemini-3-pro","options":[]},
+		{"id":"provider","currentValue":"google","options":[{"value":"gateway","name":"gateway"},{"value":"google","name":"google"}]}
+	]}`), "ses_1")
+	st := sess.Status()
+	if st.SessionID != "ses_1" {
+		t.Fatalf("session id = %q, want ses_1", st.SessionID)
+	}
+	if st.Provider != "google" || st.Model != "gemini-3-pro" {
+		t.Fatalf("provider/model = %q/%q, want google/gemini-3-pro", st.Provider, st.Model)
+	}
+	if len(st.Providers) != 2 {
+		t.Fatalf("providers = %#v", st.Providers)
+	}
+}
+
+// TestProviderChoiceSurvivesReset pins the /new semantics of /provider: the
+// choice is carried in memory across Reset (the Session keeps it; the bridge
+// recomputes it from its chat-/app-level settings at conversation creation),
+// and ensureProc re-applies it to the fresh fx session. It switches to the
+// provider already active so no credentials or catalog fetches are involved.
+func TestProviderChoiceSurvivesReset(t *testing.T) {
+	fxBin, err := exec.LookPath("fx")
+	if err != nil {
+		t.Skip("fx binary not in PATH")
+	}
+	const key = "p2p:ou_provider_reset"
+	store, err := state.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := New(key, t.TempDir(), fxBin, "auto", store, t.Logf, t.Logf)
+	defer sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if err := sess.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	current := sess.Status().Provider
+	if current == "" {
+		t.Fatal("fx reported no current provider")
+	}
+	if err := sess.SetProvider(ctx, current); err != nil {
+		t.Fatalf("SetProvider: %v", err)
+	}
+	if got := sess.PreferredProvider(); got != current {
+		t.Fatalf("PreferredProvider after SetProvider = %q, want %q", got, current)
+	}
+
+	// /new: the fx session id is dropped, the choice must survive.
+	sess.Reset(ctx)
+	if got := sess.PreferredProvider(); got != current {
+		t.Fatalf("PreferredProvider after Reset = %q, want %q", got, current)
+	}
+	if err := sess.Connect(ctx); err != nil {
+		t.Fatalf("Connect after Reset: %v", err)
+	}
+	if got := sess.Status().Provider; got != current {
+		t.Fatalf("provider after Reset = %q, want %q", got, current)
 	}
 }

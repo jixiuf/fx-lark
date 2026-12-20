@@ -500,6 +500,9 @@ func TestIdleReapConfig(t *testing.T) {
 func ptrInt(v int) *int { return &v }
 
 func TestTopicHint(t *testing.T) {
+	// The bare config would derive replymodes.toml from the real ~/.fx-lark;
+	// keep the persisted store in a temp dir.
+	t.Setenv("FX_LARK_STATE_PATH", filepath.Join(t.TempDir(), "state.json"))
 	b := New(&config.Config{}, nil, nil, nil)
 	if got := b.topicHint(&feishu.Message{ChatType: "p2p"}); got != "" {
 		t.Fatalf("p2p should have no hint, got %q", got)
