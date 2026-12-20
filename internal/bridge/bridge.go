@@ -41,7 +41,7 @@ const (
 	jobWorkspace
 	jobCapabilities
 	jobIdleReap
-	jobProvider
+	jobConfig
 )
 
 type job struct {
@@ -50,7 +50,8 @@ type job struct {
 	text      string
 	workspace string
 	plan      capabilityPlan
-	provider  string
+	configID  string
+	value     string
 }
 
 type conversation struct {
@@ -733,6 +734,11 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		b.handleProviderCommand(key, msg, arg)
 		return
 	}
+	if cmd == "/model" || strings.HasPrefix(cmd, "/model ") {
+		arg := strings.TrimSpace(text[len("/model"):])
+		b.handleModelCommand(key, msg, arg)
+		return
+	}
 
 	admin := b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID)
 	plan := b.planForMessage(msg.ChatID, key, msg.SenderOpenID, admin)
@@ -893,10 +899,10 @@ func (b *Bridge) enqueuePlanChange(conv *conversation, plan capabilityPlan, msg 
 func isSlashCommand(text string) bool {
 	cmd := strings.ToLower(strings.TrimSpace(text))
 	switch cmd {
-	case "/new", "/stop", "/status", "/help", "/commands", "/reply", "/mode", "/queue", "/provider":
+	case "/new", "/stop", "/status", "/help", "/commands", "/reply", "/mode", "/queue", "/provider", "/model":
 		return true
 	}
-	return strings.HasPrefix(cmd, "/workspace") || strings.HasPrefix(cmd, "/reply ") || strings.HasPrefix(cmd, "/mode ") || strings.HasPrefix(cmd, "/queue ") || strings.HasPrefix(cmd, "/provider ")
+	return strings.HasPrefix(cmd, "/workspace") || strings.HasPrefix(cmd, "/reply ") || strings.HasPrefix(cmd, "/mode ") || strings.HasPrefix(cmd, "/queue ") || strings.HasPrefix(cmd, "/provider ") || strings.HasPrefix(cmd, "/model ")
 }
 
 func (b *Bridge) enqueue(conv *conversation, j job) {
@@ -1167,6 +1173,7 @@ func (b *Bridge) newSession(key, chatID string, plan capabilityPlan, workspace s
 	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionModeForChat(chatID), b.store, logf, debugf)
 	sess.AppName = b.cfg.AppName
 	sess.SetPreferredProvider(b.effectiveDefaultProvider(chatID))
+	sess.SetPreferredModel(b.effectiveDefaultModel(chatID))
 	sess.ProfileMCPServers = plan.profileMCP.UseProfileAll
 	sess.ExtraMCPServers = plan.profileMCP.Servers
 	sess.SystemPrompt = b.cfg.SystemPromptForChat(chatID)
@@ -1465,28 +1472,8 @@ func (b *Bridge) runWorker(conv *conversation) {
 			case jobCapabilities:
 				b.touchActivity(conv)
 				b.applyCapabilities(conv, j.plan)
-			case jobProvider:
-				b.touchActivity(conv)
-				ctx, cancel := context.WithTimeout(b.rootCtx, 90*time.Second)
-				err := conv.sess.SetProvider(ctx, j.provider)
-				cancel()
-				if err != nil {
-					b.replyText(j.msg.MessageID, "切换 provider 失败："+err.Error())
-					break
-				}
-				st := conv.sess.Status()
-				scope := "本聊天默认已更新"
-				if j.msg.ChatType == "group" {
-					scope += "，其他话题在新会话生效"
-				}
-				reply := fmt.Sprintf("已切换 provider：%s（%s）", st.Provider, scope)
-				if st.Model != "" {
-					reply += fmt.Sprintf("\n当前模型：%s", st.Model)
-				}
-				if hint := b.topicHint(j.msg); hint != "" {
-					reply += "\n" + hint
-				}
-				b.replyTextAuto(b.rootCtx, j.msg, reply)
+			case jobConfig:
+				b.applyConfigSwitch(conv, j.msg, j.configID, j.value)
 			case jobIdleReap:
 				b.reapIfIdle(conv)
 			}
@@ -2392,6 +2379,16 @@ func (b *Bridge) appProvider() (string, bool) {
 	return b.replyModes.AppProvider()
 }
 
+// chatModel returns the persisted chat-level model choice for chatID.
+func (b *Bridge) chatModel(chatID string) (string, bool) {
+	return b.replyModes.Model(chatID)
+}
+
+// appModel returns the persisted app-level default model.
+func (b *Bridge) appModel() (string, bool) {
+	return b.replyModes.AppModel()
+}
+
 // effectiveDefaultProvider returns the provider new fx sessions of chatID
 // start on: the chat-level choice, else the app-level default, else "" (fx
 // decides).
@@ -2403,6 +2400,110 @@ func (b *Bridge) effectiveDefaultProvider(chatID string) string {
 		return provider
 	}
 	return ""
+}
+
+// effectiveDefaultModel returns the model new fx sessions of chatID start on:
+// the chat-level choice, else the app-level default, else "" (the provider's
+// own default).
+func (b *Bridge) effectiveDefaultModel(chatID string) string {
+	if model, ok := b.chatModel(chatID); ok {
+		return model
+	}
+	if model, ok := b.appModel(); ok {
+		return model
+	}
+	return ""
+}
+
+// configChoiceSpec describes one user-configurable fx model_config option —
+// "provider" (/provider) or "model" (/model). The two commands share one
+// implementation: a chat-level choice (groups: admin only, persisted in
+// replymodes.toml like the /mode settings) and an admin-only app-level
+// default, with the chat level winning over the app level and fx deciding
+// when neither exists.
+type configChoiceSpec struct {
+	command  string // "/provider" or "/model"
+	configID string // ACP configId: "provider" or "model"
+	noun     string // user-facing noun in replies: "provider" / "模型"
+	// fallback describes what a cleared chat choice falls back to.
+	fallback     func(chatID string) string
+	chatGet      func(chatID string) (string, bool)
+	chatSet      func(chatID, value string) error
+	chatClear    func(chatID string) error
+	appGet       func() (string, bool)
+	appSet       func(value string) error
+	appClear     func() error
+	apply        func(*conversation, context.Context, string) error
+	setPreferred func(*conversation, string)
+	current      func(*fxsession.Status) string
+	choices      func(*fxsession.Status) []fxsession.Choice
+}
+
+func (b *Bridge) providerSpec() configChoiceSpec {
+	return configChoiceSpec{
+		command:  "/provider",
+		configID: "provider",
+		noun:     "provider",
+		fallback: func(chatID string) string {
+			if provider, ok := b.appProvider(); ok {
+				return "app 级默认 " + provider
+			}
+			return "fx 默认 provider"
+		},
+		chatGet:   b.chatProvider,
+		chatSet:   b.replyModes.SetProvider,
+		chatClear: b.replyModes.ClearProvider,
+		appGet:    b.appProvider,
+		appSet:    b.replyModes.SetAppProvider,
+		appClear:  b.replyModes.ClearAppProvider,
+		apply: func(conv *conversation, ctx context.Context, value string) error {
+			return conv.sess.SetProvider(ctx, value)
+		},
+		setPreferred: func(conv *conversation, value string) {
+			conv.sess.SetPreferredProvider(value)
+		},
+		current: func(st *fxsession.Status) string { return st.Provider },
+		choices: func(st *fxsession.Status) []fxsession.Choice { return st.Providers },
+	}
+}
+
+func (b *Bridge) modelSpec() configChoiceSpec {
+	return configChoiceSpec{
+		command:  "/model",
+		configID: "model",
+		noun:     "模型",
+		fallback: func(chatID string) string {
+			if model, ok := b.appModel(); ok {
+				return "app 级默认 " + model
+			}
+			return "provider 自身默认模型"
+		},
+		chatGet:   b.chatModel,
+		chatSet:   b.replyModes.SetModel,
+		chatClear: b.replyModes.ClearModel,
+		appGet:    b.appModel,
+		appSet:    b.replyModes.SetAppModel,
+		appClear:  b.replyModes.ClearAppModel,
+		apply: func(conv *conversation, ctx context.Context, value string) error {
+			return conv.sess.SetModel(ctx, value)
+		},
+		setPreferred: func(conv *conversation, value string) {
+			conv.sess.SetPreferredModel(value)
+		},
+		current: func(st *fxsession.Status) string { return st.Model },
+		choices: func(st *fxsession.Status) []fxsession.Choice { return st.Models },
+	}
+}
+
+// configSpec maps an ACP configId back to its spec (for the worker job).
+func (b *Bridge) configSpec(configID string) (configChoiceSpec, bool) {
+	switch configID {
+	case "provider":
+		return b.providerSpec(), true
+	case "model":
+		return b.modelSpec(), true
+	}
+	return configChoiceSpec{}, false
 }
 
 // forEachChatConversation runs fn on every live conversation of chatID.
@@ -2420,20 +2521,25 @@ func (b *Bridge) forEachChatConversation(chatID string, fn func(*conversation)) 
 	}
 }
 
-// propagatePreferredProvider refreshes the preferred provider of every live
+// propagatePreferredChoice refreshes the preferred selection of every live
 // conversation of chatID from the chat-/app-level settings.
-func (b *Bridge) propagatePreferredProvider(chatID string) {
-	preferred := b.effectiveDefaultProvider(chatID)
+func (b *Bridge) propagatePreferredChoice(chatID string, spec configChoiceSpec) {
+	var preferred string
+	if choice, ok := spec.chatGet(chatID); ok {
+		preferred = choice
+	} else if choice, ok := spec.appGet(); ok {
+		preferred = choice
+	}
 	b.forEachChatConversation(chatID, func(conv *conversation) {
-		conv.sess.SetPreferredProvider(preferred)
+		spec.setPreferred(conv, preferred)
 	})
 }
 
-// propagatePreferredProviderAll refreshes every live conversation whose chat
-// has no chat-level choice to the app-level default; returns how many
+// propagatePreferredChoiceAll refreshes every live conversation whose chat has
+// no chat-level choice to the app-level default; returns how many
 // conversations were updated.
-func (b *Bridge) propagatePreferredProviderAll() int {
-	appProvider, _ := b.appProvider()
+func (b *Bridge) propagatePreferredChoiceAll(spec configChoiceSpec) int {
+	appChoice, _ := spec.appGet()
 	updated := 0
 	b.mu.Lock()
 	convs := make([]*conversation, 0, len(b.convs))
@@ -2442,27 +2548,28 @@ func (b *Bridge) propagatePreferredProviderAll() int {
 	}
 	b.mu.Unlock()
 	for _, conv := range convs {
-		if _, ok := b.chatProvider(conv.chatID); ok {
+		if _, ok := spec.chatGet(conv.chatID); ok {
 			continue
 		}
-		conv.sess.SetPreferredProvider(appProvider)
+		spec.setPreferred(conv, appChoice)
 		updated++
 	}
 	return updated
 }
 
-// validateProviderName checks arg against the live fx session's provider
-// picker when one is connected (conv may be nil); an unknown name is rejected
-// before it can be persisted as a chat- or app-level default.
-func (b *Bridge) validateProviderName(conv *conversation, arg string) (string, bool) {
+// validateChoice checks arg against the live fx session's picker when one is
+// connected (conv may be nil); an unknown name is rejected before it can be
+// persisted as a chat- or app-level default.
+func (b *Bridge) validateChoice(conv *conversation, spec configChoiceSpec, arg string) (string, bool) {
 	if conv == nil {
 		return arg, true
 	}
 	st := conv.sess.Status()
-	if len(st.Providers) == 0 {
+	available := spec.choices(&st)
+	if len(available) == 0 {
 		return arg, true
 	}
-	for _, choice := range st.Providers {
+	for _, choice := range available {
 		if strings.EqualFold(choice.Value, arg) {
 			return choice.Value, true
 		}
@@ -2470,133 +2577,120 @@ func (b *Bridge) validateProviderName(conv *conversation, arg string) (string, b
 	return "", false
 }
 
-// handleProviderCommand handles /provider: no arg shows the current provider,
-// model and the chat-/app-level defaults; "clear" drops the chat-level
-// choice; "global" views, sets or clears the app-level default; any other
-// value switches the whole chat's provider (groups: admin only, persisted in
-// replymodes.toml like the /mode settings).
-func (b *Bridge) handleProviderCommand(key string, msg *feishu.Message, arg string) {
+// handleConfigChoiceCommand implements /provider and /model: no arg shows the
+// current selection and the chat-/app-level defaults; "clear" drops the
+// chat-level choice; "global" views, sets or clears the app-level default;
+// any other value switches the whole chat's selection (groups: admin only,
+// persisted in replymodes.toml like the /mode settings).
+func (b *Bridge) handleConfigChoiceCommand(key string, msg *feishu.Message, spec configChoiceSpec, arg string) {
 	admin := b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID)
 	if arg == "global" || strings.HasPrefix(arg, "global ") {
 		if !admin {
-			b.replyText(msg.MessageID, "仅管理员可调整 app 级 provider。")
+			b.replyText(msg.MessageID, "仅管理员可调整 app 级 "+spec.noun+"。")
 			return
 		}
-		b.handleProviderGlobal(key, msg, strings.TrimSpace(strings.TrimPrefix(arg, "global")))
+		b.handleConfigChoiceGlobal(key, msg, spec, strings.TrimSpace(strings.TrimPrefix(arg, "global")))
 		return
 	}
 	if arg == "" {
 		plan := b.planForMessage(msg.ChatID, key, msg.SenderOpenID, admin)
 		conv := b.getConversation(key, msg.ChatID, plan)
-		b.replyText(msg.MessageID, b.providerText(conv))
+		b.replyText(msg.MessageID, b.configChoiceText(conv, spec))
 		return
 	}
 	if arg == "clear" {
 		if msg.ChatType == "group" && !admin {
-			b.replyText(msg.MessageID, "仅管理员可调整群 provider。")
+			b.replyText(msg.MessageID, "仅管理员可调整群的 "+spec.noun+"。")
 			return
 		}
-		if err := b.replyModes.ClearProvider(msg.ChatID); err != nil {
-			b.replyText(msg.MessageID, "清除 provider 失败："+err.Error())
+		if err := spec.chatClear(msg.ChatID); err != nil {
+			b.replyText(msg.MessageID, "清除 "+spec.noun+" 失败："+err.Error())
 			return
 		}
-		b.propagatePreferredProvider(msg.ChatID)
-		fallback := "fx 默认 provider"
-		if provider, ok := b.appProvider(); ok {
-			fallback = "app 级默认 " + provider
-		}
-		b.replyText(msg.MessageID, "已清除本聊天的 provider 选择，新会话回落到"+fallback+"。")
+		b.propagatePreferredChoice(msg.ChatID, spec)
+		b.replyText(msg.MessageID, "已清除本聊天的 "+spec.noun+" 选择，新会话回落到"+spec.fallback(msg.ChatID)+"。")
 		return
 	}
 	// Chat-level switch: groups require an admin; p2p peers may switch freely.
 	if msg.ChatType == "group" && !admin {
-		b.replyText(msg.MessageID, "仅管理员可切换群 provider。")
+		b.replyText(msg.MessageID, "仅管理员可切换群的 "+spec.noun+"。")
 		return
 	}
 	plan := b.planForMessage(msg.ChatID, key, msg.SenderOpenID, admin)
 	conv := b.getConversation(key, msg.ChatID, plan)
-	if canonical, ok := b.validateProviderName(conv, arg); !ok {
-		b.replyText(msg.MessageID, "未知 provider："+arg+"。可用值见 /provider。")
+	if canonical, ok := b.validateChoice(conv, spec, arg); !ok {
+		b.replyText(msg.MessageID, "未知 "+spec.noun+"："+arg+"。可用值见 "+spec.command+"。")
 		return
 	} else if canonical != arg {
 		arg = canonical
 	}
-	if err := b.replyModes.SetProvider(msg.ChatID, arg); err != nil {
-		b.replyText(msg.MessageID, "保存 provider 失败："+err.Error())
+	if err := spec.chatSet(msg.ChatID, arg); err != nil {
+		b.replyText(msg.MessageID, "保存 "+spec.noun+" 失败："+err.Error())
 		return
 	}
 	// Future sessions of every live conversation in this chat start on the
-	// new provider; the issuing conversation switches its live session now.
+	// new selection; the issuing conversation switches its live session now.
 	b.forEachChatConversation(msg.ChatID, func(c *conversation) {
-		c.sess.SetPreferredProvider(arg)
+		spec.setPreferred(c, arg)
 	})
 	b.enqueuePlanChange(conv, plan, msg)
 	if conv.sess.Status().Busy {
-		// fx refuses provider switches mid-turn; the worker runs this job
-		// after the current turn, so the switch lands between turns.
-		b.replyText(msg.MessageID, "正在处理中，当前回合结束后切换 provider："+arg+"。")
+		// fx refuses config changes mid-turn; the worker runs this job after
+		// the current turn, so the switch lands between turns.
+		b.replyText(msg.MessageID, "正在处理中，当前回合结束后切换 "+spec.noun+"："+arg+"。")
 	}
-	b.enqueue(conv, job{kind: jobProvider, msg: msg, provider: arg})
+	b.enqueue(conv, job{kind: jobConfig, msg: msg, configID: spec.configID, value: arg})
 }
 
-// handleProviderGlobal sets, views or clears the app-level default provider
-// (admin only, reached through /provider global). The default applies to new
+// handleConfigChoiceGlobal sets, views or clears the app-level default
+// (admin only, reached through <command> global). The default applies to new
 // fx sessions of every chat without its own chat-level choice.
-func (b *Bridge) handleProviderGlobal(key string, msg *feishu.Message, rest string) {
+func (b *Bridge) handleConfigChoiceGlobal(key string, msg *feishu.Message, spec configChoiceSpec, rest string) {
 	switch {
 	case rest == "":
-		if provider, ok := b.appProvider(); ok {
-			b.replyText(msg.MessageID, "app 级默认 provider："+provider+"（新会话生效；/provider global clear 清除）")
+		if choice, ok := spec.appGet(); ok {
+			b.replyText(msg.MessageID, fmt.Sprintf("app 级默认 %s：%s（新会话生效；%s global clear 清除）", spec.noun, choice, spec.command))
 		} else {
-			b.replyText(msg.MessageID, "app 级默认 provider：未设置（/provider global <名称> 设置）")
+			b.replyText(msg.MessageID, fmt.Sprintf("app 级默认 %s：未设置（%s global <名称> 设置）", spec.noun, spec.command))
 		}
 	case rest == "clear" || rest == "off":
-		if err := b.replyModes.ClearAppProvider(); err != nil {
-			b.replyText(msg.MessageID, "清除 app 级 provider 失败："+err.Error())
+		if err := spec.appClear(); err != nil {
+			b.replyText(msg.MessageID, "清除 app 级 "+spec.noun+" 失败："+err.Error())
 			return
 		}
-		updated := b.propagatePreferredProviderAll()
-		b.replyText(msg.MessageID, fmt.Sprintf("已清除 app 级默认 provider，%d 个活跃会话回落到聊天级选择或 fx 默认。", updated))
+		updated := b.propagatePreferredChoiceAll(spec)
+		b.replyText(msg.MessageID, fmt.Sprintf("已清除 app 级默认 %s，%d 个活跃会话回落到聊天级选择或 %s。", spec.noun, updated, spec.fallback(msg.ChatID)))
 	default:
-		canonical, ok := b.validateProviderName(b.lookupConversation(key), rest)
+		canonical, ok := b.validateChoice(b.lookupConversation(key), spec, rest)
 		if !ok {
-			b.replyText(msg.MessageID, "未知 provider："+rest+"。可用值见 /provider。")
+			b.replyText(msg.MessageID, "未知 "+spec.noun+"："+rest+"。可用值见 "+spec.command+"。")
 			return
 		}
-		if err := b.replyModes.SetAppProvider(canonical); err != nil {
-			b.replyText(msg.MessageID, "保存 app 级 provider 失败："+err.Error())
+		if err := spec.appSet(canonical); err != nil {
+			b.replyText(msg.MessageID, "保存 app 级 "+spec.noun+" 失败："+err.Error())
 			return
 		}
-		updated := b.propagatePreferredProviderAll()
-		b.replyText(msg.MessageID, fmt.Sprintf("已设置 app 级默认 provider：%s（本应用所有聊天的新会话生效，有聊天级选择的聊天不受影响；已更新 %d 个活跃会话；本会话立即切换用 /provider %s）。", canonical, updated, canonical))
+		updated := b.propagatePreferredChoiceAll(spec)
+		b.replyText(msg.MessageID, fmt.Sprintf("已设置 app 级默认 %s：%s（本应用所有聊天的新会话生效，有聊天级选择的聊天不受影响；已更新 %d 个活跃会话；本会话立即切换用 %s %s）。", spec.noun, canonical, updated, spec.command, canonical))
 	}
 }
 
-// providerText renders the /provider answer: the session's current provider
-// and model, the chat- and app-level defaults, and the values fx offers in
-// its provider picker. Without a live fx session it spawns one so the answer
-// reflects the real config options.
-func (b *Bridge) providerText(conv *conversation) string {
+// configChoiceText renders the <command> answer: the session's current
+// selection, the chat- and app-level defaults for this option, and the values
+// fx offers in its picker. Without a live fx session it spawns one so the
+// answer reflects the real config options.
+func (b *Bridge) configChoiceText(conv *conversation, spec configChoiceSpec) string {
 	st := conv.sess.Status()
-	if st.Provider == "" && !conv.sess.ProcActive() {
+	if spec.current(&st) == "" && !conv.sess.ProcActive() {
 		ctx, cancel := context.WithTimeout(b.rootCtx, 90*time.Second)
 		defer cancel()
 		if err := conv.sess.Connect(ctx); err != nil {
-			return "查看 provider 失败：" + err.Error()
+			return "查看 " + spec.noun + " 失败：" + err.Error()
 		}
 		st = conv.sess.Status()
 	}
-	provider := st.Provider
-	if provider == "" {
-		provider = "-"
-	}
-	model := st.Model
-	if model == "" {
-		model = "-"
-	}
-	reply := fmt.Sprintf("当前 provider：%s\n当前模型：%s", provider, model)
-	chatDefault, chatSet := b.chatProvider(conv.chatID)
-	appDefault, appSet := b.appProvider()
+	chatDefault, chatSet := spec.chatGet(conv.chatID)
+	appDefault, appSet := spec.appGet()
 	chatText, appText := "未设置", "未设置"
 	if chatSet {
 		chatText = chatDefault
@@ -2604,16 +2698,79 @@ func (b *Bridge) providerText(conv *conversation) string {
 	if appSet {
 		appText = appDefault
 	}
-	reply += "\n聊天级默认：" + chatText + "\napp 级默认：" + appText
-	if len(st.Providers) > 0 {
-		values := make([]string, 0, len(st.Providers))
-		for _, choice := range st.Providers {
-			values = append(values, choice.Value)
-		}
-		reply += "\n可用 provider：" + strings.Join(values, "、")
+	reply := fmt.Sprintf("当前 %s：%s", spec.noun, dashIfEmpty(spec.current(&st)))
+	if spec.configID == "model" {
+		reply += fmt.Sprintf("\n当前 provider：%s", dashIfEmpty(st.Provider))
+	} else {
+		reply += fmt.Sprintf("\n当前模型：%s", dashIfEmpty(st.Model))
 	}
-	reply += "\n用法：/provider <名称> 切换本聊天；/provider clear 清除聊天级；/provider global <名称> 设置 app 级默认。"
+	reply += "\n聊天级默认：" + chatText + "\napp 级默认：" + appText
+	if available := spec.choices(&st); len(available) > 0 {
+		reply += "\n可用 " + spec.noun + "：" + b.choiceList(available)
+	}
+	reply += fmt.Sprintf("\n用法：%s <名称> 切换本聊天；%s clear 清除聊天级；%s global <名称> 设置 app 级默认。", spec.command, spec.command, spec.command)
 	return reply
+}
+
+// dashIfEmpty renders an unset session value as a dash.
+func dashIfEmpty(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return value
+}
+
+// choiceList joins option values, bounded: fx model catalogs can be long, so
+// long lists are cut with their total count.
+func (b *Bridge) choiceList(choices []fxsession.Choice) string {
+	const maxListed = 15
+	values := make([]string, 0, min(len(choices), maxListed))
+	for _, choice := range choices[:min(len(choices), maxListed)] {
+		values = append(values, choice.Value)
+	}
+	joined := strings.Join(values, "、")
+	if len(choices) > maxListed {
+		joined += fmt.Sprintf("…共 %d 个", len(choices))
+	}
+	return joined
+}
+
+// applyConfigSwitch performs the live config switch the worker queued for a
+// chat-level /provider or /model command. fx refuses config changes mid-turn;
+// the worker only runs this job between turns.
+func (b *Bridge) applyConfigSwitch(conv *conversation, msg *feishu.Message, configID, value string) {
+	b.touchActivity(conv)
+	spec, ok := b.configSpec(configID)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(b.rootCtx, 90*time.Second)
+	err := spec.apply(conv, ctx, value)
+	cancel()
+	if err != nil {
+		b.replyText(msg.MessageID, "切换 "+spec.noun+" 失败："+err.Error())
+		return
+	}
+	st := conv.sess.Status()
+	scope := "本聊天默认已更新"
+	if msg.ChatType == "group" {
+		scope += "，其他话题在新会话生效"
+	}
+	reply := fmt.Sprintf("已切换 %s：%s（%s）\n当前：%s / %s", spec.noun, spec.current(&st), scope, dashIfEmpty(st.Provider), dashIfEmpty(st.Model))
+	if hint := b.topicHint(msg); hint != "" {
+		reply += "\n" + hint
+	}
+	b.replyTextAuto(b.rootCtx, msg, reply)
+}
+
+// handleProviderCommand handles /provider.
+func (b *Bridge) handleProviderCommand(key string, msg *feishu.Message, arg string) {
+	b.handleConfigChoiceCommand(key, msg, b.providerSpec(), arg)
+}
+
+// handleModelCommand handles /model.
+func (b *Bridge) handleModelCommand(key string, msg *feishu.Message, arg string) {
+	b.handleConfigChoiceCommand(key, msg, b.modelSpec(), arg)
 }
 
 const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建新会话；工作区回落到全局配置的 workspace）
@@ -2629,6 +2786,11 @@ const helpText = `/new — 新建 fx 会话（结束当前会话并立即创建�
 /provider clear — 清除本聊天的 provider 选择（群聊需管理员），回落到 app 级默认或 fx 默认
 /provider global <名称> — 设置 app 级默认 provider（管理员；本应用所有聊天的新会话生效，有聊天级选择的聊天除外）
 /provider global clear — 清除 app 级默认 provider（管理员）
+/model — 查看当前模型及聊天级/app 级默认
+/model <名称> — 切换本聊天的模型（持久化；群聊需管理员；当前会话立即生效，其他话题在新会话生效；需为当前 provider 支持的模型）
+/model clear — 清除本聊天的模型选择（群聊需管理员），回落到 app 级默认或 provider 自身默认
+/model global <名称> — 设置 app 级默认模型（管理员；本应用所有聊天的新会话生效，有聊天级选择的聊天除外）
+/model global clear — 清除 app 级默认模型（管理员）
 /help — 显示帮助
 
 群聊上下文规则：

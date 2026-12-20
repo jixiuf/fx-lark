@@ -12,12 +12,12 @@ import (
 )
 
 func TestIsSlashCommandIncludesProvider(t *testing.T) {
-	for _, text := range []string{"/provider", "/Provider", "/provider google", "  /provider  "} {
+	for _, text := range []string{"/provider", "/Provider", "/provider google", "  /provider  ", "/model", "/model glm-5.4", "/model clear"} {
 		if !isSlashCommand(text) {
 			t.Fatalf("isSlashCommand(%q) = false", text)
 		}
 	}
-	for _, text := range []string{"/providerfoo", "/providers", "provider"} {
+	for _, text := range []string{"/providerfoo", "/providers", "provider", "/modelfoo", "/models"} {
 		if isSlashCommand(text) {
 			t.Fatalf("isSlashCommand(%q) = true", text)
 		}
@@ -222,5 +222,136 @@ func TestProviderGlobalRequiresAdmin(t *testing.T) {
 	created2 := b.getConversation("group:"+chatID+":thread:om_t3", chatID, b.planForChat(chatID))
 	if got := created2.sess.PreferredProvider(); got != "chat-provider" {
 		t.Fatalf("chat choice ignored app default: %q, want chat-provider", got)
+	}
+}
+
+// TestModelChatLevelPersistence pins the default scope of /model: the choice
+// is persisted per chat and feeds every new session of that chat — including
+// conversations created after the switch.
+func TestModelChatLevelPersistence(t *testing.T) {
+	b, _ := newProviderTestBridge(t)
+	const key = "p2p:ou_modellevel"
+	const chatID = "oc_modellevel"
+	b.getConversation(key, chatID, b.planForChat(chatID))
+
+	b.handleMessage(&feishu.Message{
+		MessageID:    "om_model_chat",
+		ChatID:       chatID,
+		ChatType:     "p2p",
+		SenderOpenID: "ou_modellevel",
+		SenderType:   "user",
+		MsgType:      "text",
+		Content:      `{"text":"/model some-model"}`,
+	})
+
+	if model, set := b.chatModel(chatID); !set || model != "some-model" {
+		t.Fatalf("chat model = %q set=%v, want some-model set=true", model, set)
+	}
+	if got := b.lookupConversation(key).sess.PreferredModel(); got != "some-model" {
+		t.Fatalf("preferred model = %q, want some-model", got)
+	}
+	created := b.getConversation("p2p:ou_modellevel:thread:om_t1", chatID, b.planForChat(chatID))
+	if got := created.sess.PreferredModel(); got != "some-model" {
+		t.Fatalf("later conversation preferred model = %q, want some-model", got)
+	}
+
+	// /model clear drops the chat-level choice.
+	b.handleMessage(&feishu.Message{
+		MessageID:    "om_model_clear",
+		ChatID:       chatID,
+		ChatType:     "p2p",
+		SenderOpenID: "ou_modellevel",
+		SenderType:   "user",
+		MsgType:      "text",
+		Content:      `{"text":"/model clear"}`,
+	})
+	if _, set := b.chatModel(chatID); set {
+		t.Fatal("chat model should be cleared")
+	}
+	if got := b.lookupConversation(key).sess.PreferredModel(); got != "" {
+		t.Fatalf("preferred model after clear = %q, want empty", got)
+	}
+}
+
+// TestModelGlobalRequiresAdmin pins the app-level gate of /model: without an
+// admin the global form is refused and nothing is persisted.
+func TestModelGlobalRequiresAdmin(t *testing.T) {
+	b, fake := newProviderTestBridge(t)
+	const chatID = "oc_model_global"
+
+	b.handleMessage(&feishu.Message{
+		MessageID:    "om_model_global",
+		ChatID:       chatID,
+		ChatType:     "group",
+		SenderOpenID: "ou_plain",
+		SenderType:   "user",
+		MsgType:      "text",
+		Content:      `{"text":"/model global some-model"}`,
+	})
+
+	waitReplyContaining(t, fake, 10*time.Second, "仅管理员可调整 app 级 模型")
+	if _, set := b.appModel(); set {
+		t.Fatal("app model persisted without admin")
+	}
+
+	// With an admin the app-level default is persisted and reaches
+	// conversations created afterwards (no chat-level choice in the way).
+	b.cfg.Admins = []string{"ou_admin"}
+	b.handleMessage(&feishu.Message{
+		MessageID:    "om_model_global_admin",
+		ChatID:       chatID,
+		ChatType:     "group",
+		SenderOpenID: "ou_admin",
+		SenderType:   "user",
+		MsgType:      "text",
+		Content:      `{"text":"/model global some-model"}`,
+	})
+	if model, set := b.appModel(); !set || model != "some-model" {
+		t.Fatalf("app model = %q set=%v, want some-model set=true", model, set)
+	}
+	created := b.getConversation("group:"+chatID+":thread:om_t2", chatID, b.planForChat(chatID))
+	if got := created.sess.PreferredModel(); got != "some-model" {
+		t.Fatalf("conversation preferred model = %q, want some-model", got)
+	}
+
+	// A chat-level choice wins over the app-level default.
+	if err := b.replyModes.SetModel(chatID, "chat-model"); err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	created2 := b.getConversation("group:"+chatID+":thread:om_t3", chatID, b.planForChat(chatID))
+	if got := created2.sess.PreferredModel(); got != "chat-model" {
+		t.Fatalf("chat choice ignored app default: %q, want chat-model", got)
+	}
+}
+
+// TestModelCommandSwitchesModel exercises the live model switch through real
+// fx with a no-op (the model already active), like the provider switch test.
+func TestModelCommandSwitchesModel(t *testing.T) {
+	b, fake := newProviderTestBridge(t)
+	key := "p2p:ou_model_switch"
+	conv := b.getConversation(key, "oc_provider", b.planForChat("oc_provider"))
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if err := conv.sess.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	current := conv.sess.Status().Model
+	if current == "" {
+		t.Fatal("fx reported no current model")
+	}
+
+	b.handleMessage(&feishu.Message{
+		MessageID:    "om_model_switch",
+		ChatID:       "oc_provider",
+		ChatType:     "p2p",
+		SenderOpenID: "ou_model",
+		SenderType:   "user",
+		MsgType:      "text",
+		Content:      fmt.Sprintf(`{"text":"/model %s"}`, current),
+	})
+
+	waitReplyContaining(t, fake, 120*time.Second, "已切换 模型")
+	if conv.sess.Status().SessionID == "" {
+		t.Fatal("fx session lost after model switch")
 	}
 }

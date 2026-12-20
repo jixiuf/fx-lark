@@ -39,14 +39,23 @@ type ChatProvider struct {
 	Provider string `toml:"provider"`
 }
 
+// ChatModel is one persisted chat-level model choice: every new fx session of
+// that chat starts on it, unless an app-level default or the provider's own
+// default applies because no choice exists.
+type ChatModel struct {
+	ChatID string `toml:"chat_id"`
+	Model  string `toml:"model"`
+}
+
 // ReplyModeStore persists group-level reply modes, session modes, queue
-// policies and model provider choices in replymodes.toml next to the state
-// file, mirroring the bypasses.toml pattern. A chat id present in the
+// policies and model provider/model choices in replymodes.toml next to the
+// state file, mirroring the bypasses.toml pattern. A chat id present in the
 // reply-mode store overrides the configured groupPolicy: mention_only=true
 // answers only @-mentions, false answers everything (open); a missing entry
 // follows the configuration. Session modes live in a separate table and
-// default to "topic". The provider table holds the chat-level /provider
-// choice, and app_provider the app-level /provider global default.
+// default to "topic". The provider and model tables hold the chat-level
+// /provider and /model choices, and app_provider / app_model the app-level
+// /provider global and /model global defaults.
 type ReplyModeStore struct {
 	mu          sync.Mutex
 	path        string
@@ -54,7 +63,9 @@ type ReplyModeStore struct {
 	sessions    map[string]string
 	policies    map[string]string
 	providers   map[string]string
+	models      map[string]string
 	appProvider string
+	appModel    string
 	loadErr     error
 }
 
@@ -67,6 +78,7 @@ func OpenReplyModes(path string) (*ReplyModeStore, error) {
 		sessions:  map[string]string{},
 		policies:  map[string]string{},
 		providers: map[string]string{},
+		models:    map[string]string{},
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -81,7 +93,9 @@ func OpenReplyModes(path string) (*ReplyModeStore, error) {
 		SessionModes []GroupSessionMode `toml:"session_mode"`
 		QueuePolicy  []GroupQueuePolicy `toml:"queue_policy"`
 		Providers    []ChatProvider     `toml:"provider"`
+		Models       []ChatModel        `toml:"model"`
 		AppProvider  string             `toml:"app_provider"`
+		AppModel     string             `toml:"app_model"`
 	}
 	if err := toml.Unmarshal(raw, &parsed); err != nil {
 		s.loadErr = fmt.Errorf("parse %s: %w", path, err)
@@ -107,7 +121,13 @@ func OpenReplyModes(path string) (*ReplyModeStore, error) {
 			s.providers[provider.ChatID] = provider.Provider
 		}
 	}
+	for _, model := range parsed.Models {
+		if model.ChatID != "" && model.Model != "" {
+			s.models[model.ChatID] = model.Model
+		}
+	}
 	s.appProvider = parsed.AppProvider
+	s.appModel = parsed.AppModel
 	return s, nil
 }
 
@@ -212,6 +232,83 @@ func (s *ReplyModeStore) AppProvider() (provider string, set bool) {
 	return s.appProvider, s.appProvider != ""
 }
 
+// Model returns the persisted chat-level model choice for chatID and whether
+// one exists.
+func (s *ReplyModeStore) Model(chatID string) (model string, set bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	model, set = s.models[chatID]
+	return model, set
+}
+
+// SetModel persists the chat-level model choice for chatID.
+func (s *ReplyModeStore) SetModel(chatID, model string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if chatID == "" {
+		return fmt.Errorf("empty chat id")
+	}
+	if model == "" {
+		return fmt.Errorf("empty model")
+	}
+	s.models[chatID] = model
+	return s.writeLocked()
+}
+
+// ClearModel removes the chat-level model choice, so the chat falls back to
+// the app-level default or the provider's own default.
+func (s *ReplyModeStore) ClearModel(chatID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if _, ok := s.models[chatID]; !ok {
+		return nil
+	}
+	delete(s.models, chatID)
+	return s.writeLocked()
+}
+
+// AppModel returns the persisted app-level default model and whether one
+// exists.
+func (s *ReplyModeStore) AppModel() (model string, set bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appModel, s.appModel != ""
+}
+
+// SetAppModel persists the app-level default model.
+func (s *ReplyModeStore) SetAppModel(model string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if model == "" {
+		return fmt.Errorf("empty model")
+	}
+	s.appModel = model
+	return s.writeLocked()
+}
+
+// ClearAppModel removes the app-level default model.
+func (s *ReplyModeStore) ClearAppModel() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	if s.appModel == "" {
+		return nil
+	}
+	s.appModel = ""
+	return s.writeLocked()
+}
+
 // SetAppProvider persists the app-level default provider.
 func (s *ReplyModeStore) SetAppProvider(provider string) error {
 	s.mu.Lock()
@@ -298,12 +395,18 @@ func (s *ReplyModeStore) writeLocked() error {
 	for chatID, provider := range s.providers {
 		providers = append(providers, ChatProvider{ChatID: chatID, Provider: provider})
 	}
+	models := make([]ChatModel, 0, len(s.models))
+	for chatID, model := range s.models {
+		models = append(models, ChatModel{ChatID: chatID, Model: model})
+	}
 	raw, err := toml.Marshal(map[string]any{
 		"mode":         out,
 		"session_mode": sessions,
 		"queue_policy": policies,
 		"provider":     providers,
+		"model":        models,
 		"app_provider": s.appProvider,
+		"app_model":    s.appModel,
 	})
 	if err != nil {
 		return err

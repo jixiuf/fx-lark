@@ -29,6 +29,7 @@ type Status struct {
 	Model     string
 	Provider  string
 	Providers []Choice
+	Models    []Choice
 	Busy      bool
 }
 
@@ -75,14 +76,16 @@ type Session struct {
 	model     string
 	provider  string
 	providers []Choice
-	// chosenProvider is the provider future fx sessions of this conversation
-	// start on. The bridge computes it from its chat- and app-level settings
-	// (and SetProvider refreshes it from fx's canonical label); the Session
-	// only carries it in memory across /new and reap, re-applying it to every
-	// new fx session — the terminal app keeps such a selection at its app
-	// layer, but ACP session/new takes no provider, so the client must carry
-	// it.
+	models    []Choice
+	// chosenProvider / chosenModel are what future fx sessions of this
+	// conversation start on. The bridge computes them from its chat- and
+	// app-level settings (and a live switch refreshes them from fx's
+	// canonical reply); the Session only carries them in memory across /new
+	// and reap, re-applying them to every new fx session — the terminal app
+	// keeps such a selection at its app layer, but ACP session/new takes no
+	// provider or model, so the client must carry it.
 	chosenProvider string
+	chosenModel    string
 
 	turnMu sync.Mutex
 	active *activeTurn
@@ -249,23 +252,30 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 	if err := s.store.Set(s.Key, binding); err != nil {
 		s.logf("save state: %v", err)
 	}
-	// The conversation's provider choice must survive /new: session/new
-	// starts on fx's default provider, so the choice is re-applied here.
-	// A failure leaves the session on the default and is logged; the choice
+	// The conversation's provider and model choices must survive /new:
+	// session/new starts on fx's defaults, so they are re-applied here, the
+	// provider first (a model choice is only valid for its provider). A
+	// failure leaves the session on the default and is logged; the choice
 	// stays recorded and is retried on the next new session.
-	if s.chosenProvider != "" && s.chosenProvider != s.provider {
+	for _, choice := range []struct{ configID, chosen, current string }{
+		{"provider", s.chosenProvider, s.provider},
+		{"model", s.chosenModel, s.model},
+	} {
+		if choice.chosen == "" || choice.chosen == choice.current {
+			continue
+		}
 		applyCtx, applyCancel := context.WithTimeout(ctx, 90*time.Second)
 		applyRaw, applyErr := p.Request(applyCtx, "session/set_config_option", map[string]any{
 			"sessionId": s.sessionID,
-			"configId":  "provider",
-			"value":     s.chosenProvider,
+			"configId":  choice.configID,
+			"value":     choice.chosen,
 		})
 		applyCancel()
 		if applyErr != nil {
-			s.logf("re-apply provider %s on new fx session: %v", s.chosenProvider, applyErr)
-		} else {
-			s.parseSetupResult(applyRaw, s.sessionID)
+			s.logf("re-apply %s %s on new fx session: %v", choice.configID, choice.chosen, applyErr)
+			continue
 		}
+		s.parseSetupResult(applyRaw, s.sessionID)
 	}
 	s.logf("new fx session %s (%s) workspace=%s", s.sessionID, s.Key, s.Workspace)
 	return p, nil
@@ -282,16 +292,17 @@ func (s *Session) parseSetupResult(raw json.RawMessage, sessionID string) {
 		s.sessionID = sessionID
 	}
 	for _, opt := range res.ConfigOptions {
+		choices := make([]Choice, 0, len(opt.Options))
+		for _, value := range opt.Options {
+			choices = append(choices, Choice{Value: value.Value, Name: value.Name})
+		}
 		switch opt.ID {
 		case "model":
 			s.model = opt.CurrentValue
+			s.models = choices
 		case "provider":
 			s.provider = opt.CurrentValue
-			providers := make([]Choice, 0, len(opt.Options))
-			for _, value := range opt.Options {
-				providers = append(providers, Choice{Value: value.Value, Name: value.Name})
-			}
-			s.providers = providers
+			s.providers = choices
 		}
 	}
 }
@@ -496,6 +507,7 @@ func (s *Session) Reset(ctx context.Context) {
 	s.model = ""
 	s.provider = ""
 	s.providers = nil
+	s.models = nil
 	s.procMu.Unlock()
 
 	if p != nil {
@@ -564,12 +576,15 @@ func (s *Session) Status() Status {
 	s.procMu.Lock()
 	providers := make([]Choice, len(s.providers))
 	copy(providers, s.providers)
+	models := make([]Choice, len(s.models))
+	copy(models, s.models)
 	st := Status{
 		Workspace: s.Workspace,
 		SessionID: s.sessionID,
 		Model:     s.model,
 		Provider:  s.provider,
 		Providers: providers,
+		Models:    models,
 	}
 	s.procMu.Unlock()
 	s.turnMu.Lock()
@@ -582,9 +597,21 @@ func (s *Session) Status() Status {
 // session/set_config_option. fx selects the target provider's saved model (or
 // its first catalog model) as part of the switch, and the reply's
 // configOptions refresh the provider, model and picker values tracked here.
+func (s *Session) SetProvider(ctx context.Context, provider string) error {
+	return s.setConfigOption(ctx, "provider", provider)
+}
+
+// SetModel switches the live fx session's model via session/set_config_option.
+// fx checks the model against the active provider's capabilities and rejects
+// the switch with its own error otherwise.
+func (s *Session) SetModel(ctx context.Context, model string) error {
+	return s.setConfigOption(ctx, "model", model)
+}
+
+// setConfigOption applies one model_config change to the live fx session.
 // fx rejects non-mode config changes while a turn runs, so callers must route
 // this through the conversation worker, which never overlaps a turn.
-func (s *Session) SetProvider(ctx context.Context, provider string) error {
+func (s *Session) setConfigOption(ctx context.Context, configID, value string) error {
 	s.promptMu.Lock()
 	defer s.promptMu.Unlock()
 
@@ -594,8 +621,8 @@ func (s *Session) SetProvider(ctx context.Context, provider string) error {
 	}
 	raw, err := p.Request(ctx, "session/set_config_option", map[string]any{
 		"sessionId": s.sessionID,
-		"configId":  "provider",
-		"value":     provider,
+		"configId":  configID,
+		"value":     value,
 	})
 	if err != nil {
 		return err
@@ -603,8 +630,15 @@ func (s *Session) SetProvider(ctx context.Context, provider string) error {
 	s.procMu.Lock()
 	defer s.procMu.Unlock()
 	s.parseSetupResult(raw, s.sessionID)
-	if s.provider != "" {
-		s.chosenProvider = s.provider
+	switch configID {
+	case "provider":
+		if s.provider != "" {
+			s.chosenProvider = s.provider
+		}
+	case "model":
+		if s.model != "" {
+			s.chosenModel = s.model
+		}
 	}
 	return nil
 }
@@ -626,6 +660,22 @@ func (s *Session) PreferredProvider() string {
 	s.procMu.Lock()
 	defer s.procMu.Unlock()
 	return s.chosenProvider
+}
+
+// SetPreferredModel records the model future fx sessions of this conversation
+// start on (SetModel's counterpart for the stored preference).
+func (s *Session) SetPreferredModel(model string) {
+	s.procMu.Lock()
+	s.chosenModel = model
+	s.procMu.Unlock()
+}
+
+// PreferredModel reports the model future fx sessions of this conversation
+// start on.
+func (s *Session) PreferredModel() string {
+	s.procMu.Lock()
+	defer s.procMu.Unlock()
+	return s.chosenModel
 }
 
 // ProcActive reports whether the session currently holds a live fx acp

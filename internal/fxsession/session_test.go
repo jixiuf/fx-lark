@@ -79,7 +79,7 @@ func TestConnectCreatesAndResetsSession(t *testing.T) {
 func TestParseSetupResultTracksProviderOptions(t *testing.T) {
 	sess := New("p2p:ou_opts", "", "", "", nil, nil, nil)
 	raw := json.RawMessage(`{"sessionId":"ses_1","configOptions":[
-		{"id":"model","name":"Model","type":"select","currentValue":"glm-5.3-flash","options":[{"value":"glm-5.3-flash","name":"glm-5.3-flash"}]},
+		{"id":"model","name":"Model","type":"select","currentValue":"glm-5.3-flash","options":[{"value":"glm-5.3-flash","name":"glm-5.3-flash"},{"value":"glm-5.4","name":"glm-5.4"}]},
 		{"id":"provider","name":"Provider","type":"select","currentValue":"gateway","options":[
 			{"value":"gateway","name":"gateway"},
 			{"value":"google","name":"google"},
@@ -98,6 +98,15 @@ func TestParseSetupResultTracksProviderOptions(t *testing.T) {
 	for i, choice := range st.Providers {
 		if choice != want[i] {
 			t.Fatalf("providers[%d] = %#v, want %#v", i, choice, want[i])
+		}
+	}
+	wantModels := []Choice{{"glm-5.3-flash", "glm-5.3-flash"}, {"glm-5.4", "glm-5.4"}}
+	if len(st.Models) != len(wantModels) {
+		t.Fatalf("models = %#v", st.Models)
+	}
+	for i, choice := range st.Models {
+		if choice != wantModels[i] {
+			t.Fatalf("models[%d] = %#v, want %#v", i, choice, wantModels[i])
 		}
 	}
 }
@@ -170,5 +179,51 @@ func TestProviderChoiceSurvivesReset(t *testing.T) {
 	}
 	if got := sess.Status().Provider; got != current {
 		t.Fatalf("provider after Reset = %q, want %q", got, current)
+	}
+}
+
+// TestModelChoiceSurvivesReset pins the /new semantics of /model: like the
+// provider choice, the model choice is carried across Reset and re-applied to
+// the fresh fx session. It switches to the model already active so no
+// capability or catalog work is involved.
+func TestModelChoiceSurvivesReset(t *testing.T) {
+	fxBin, err := exec.LookPath("fx")
+	if err != nil {
+		t.Skip("fx binary not in PATH")
+	}
+	const key = "p2p:ou_model_reset"
+	store, err := state.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := New(key, t.TempDir(), fxBin, "auto", store, t.Logf, t.Logf)
+	defer sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if err := sess.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	current := sess.Status().Model
+	if current == "" {
+		t.Fatal("fx reported no current model")
+	}
+	if err := sess.SetModel(ctx, current); err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	if got := sess.PreferredModel(); got != current {
+		t.Fatalf("PreferredModel after SetModel = %q, want %q", got, current)
+	}
+
+	// /new: the fx session id is dropped, the choice must survive.
+	sess.Reset(ctx)
+	if got := sess.PreferredModel(); got != current {
+		t.Fatalf("PreferredModel after Reset = %q, want %q", got, current)
+	}
+	if err := sess.Connect(ctx); err != nil {
+		t.Fatalf("Connect after Reset: %v", err)
+	}
+	if got := sess.Status().Model; got != current {
+		t.Fatalf("model after Reset = %q, want %q", got, current)
 	}
 }
