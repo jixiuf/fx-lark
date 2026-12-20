@@ -820,7 +820,9 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 				// Surface the new message on the card the user is already
 				// watching; the turn absorbs it at its next step boundary.
 				if rep := conv.activeRep.Load(); rep != nil {
-					rep.Append("\n\n↩️ 收到新消息，已并入当前处理：" + truncateRunes(text, 200))
+					// The trailing newline keeps later streamed output from
+					// running into the quoted message on the card.
+					rep.Append("\n\n↩️ 收到新消息，已并入当前处理：" + truncateRunes(text, 200) + "\n")
 				}
 				return
 			}
