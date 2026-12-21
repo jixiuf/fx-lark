@@ -1,9 +1,11 @@
-.PHONY: build test live-test run install
+.PHONY: build test live-test run install restart
 
 build:
 	go build -o fx-lark .
 install:build
 	cp -f fx-lark /usr/local/bin/
+restart:install
+	systemctl --user restart fx-lark
 
 test:
 	go vet ./...
