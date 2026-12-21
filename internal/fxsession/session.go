@@ -253,30 +253,27 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 		s.logf("save state: %v", err)
 	}
 	// The conversation's provider and model choices must survive /new:
-	// session/new starts on fx's defaults, so they are re-applied here, the
-	// provider first (a model choice is only valid for its provider). A
-	// failure leaves the session on the default and is logged; the choice
-	// stays recorded and is retried on the next new session.
-	for _, choice := range []struct{ configID, chosen, current string }{
-		{"provider", s.chosenProvider, s.provider},
-		{"model", s.chosenModel, s.model},
-	} {
-		if choice.chosen == "" || choice.chosen == choice.current {
-			continue
+	// session/new starts on fx's defaults, so they are re-applied here. The
+	// provider goes first, and the model choice is then re-validated against
+	// the settled provider's picker: fx commits format-valid models even when
+	// the provider would refuse them at prompt time (HTTP 400 Unknown Model),
+	// so an unsupported choice is dropped in favor of the provider's own
+	// default. A failed re-apply is logged and retried on the next new
+	// session.
+	applyChoice := func(configID, value, current string) {
+		if value == "" || value == current {
+			return
 		}
 		applyCtx, applyCancel := context.WithTimeout(ctx, 90*time.Second)
-		applyRaw, applyErr := p.Request(applyCtx, "session/set_config_option", map[string]any{
-			"sessionId": s.sessionID,
-			"configId":  choice.configID,
-			"value":     choice.chosen,
-		})
+		applyErr := s.requestConfigOption(applyCtx, p, configID, value)
 		applyCancel()
 		if applyErr != nil {
-			s.logf("re-apply %s %s on new fx session: %v", choice.configID, choice.chosen, applyErr)
-			continue
+			s.logf("re-apply %s %s on new fx session: %v", configID, value, applyErr)
 		}
-		s.parseSetupResult(applyRaw, s.sessionID)
 	}
+	applyChoice("provider", s.chosenProvider, s.provider)
+	s.dropUnsupportedPreferredModel()
+	applyChoice("model", s.chosenModel, s.model)
 	s.logf("new fx session %s (%s) workspace=%s", s.sessionID, s.Key, s.Workspace)
 	return p, nil
 }
@@ -619,17 +616,11 @@ func (s *Session) setConfigOption(ctx context.Context, configID, value string) e
 	if err != nil {
 		return err
 	}
-	raw, err := p.Request(ctx, "session/set_config_option", map[string]any{
-		"sessionId": s.sessionID,
-		"configId":  configID,
-		"value":     value,
-	})
-	if err != nil {
-		return err
-	}
 	s.procMu.Lock()
 	defer s.procMu.Unlock()
-	s.parseSetupResult(raw, s.sessionID)
+	if err := s.requestConfigOption(ctx, p, configID, value); err != nil {
+		return err
+	}
 	switch configID {
 	case "provider":
 		if s.provider != "" {
@@ -641,6 +632,41 @@ func (s *Session) setConfigOption(ctx context.Context, configID, value string) e
 		}
 	}
 	return nil
+}
+
+// requestConfigOption sends session/set_config_option and refreshes the
+// tracked config options from the reply. The caller holds procMu; fx refuses
+// config changes while a turn runs.
+func (s *Session) requestConfigOption(ctx context.Context, p *Proc, configID, value string) error {
+	raw, err := p.Request(ctx, "session/set_config_option", map[string]any{
+		"sessionId": s.sessionID,
+		"configId":  configID,
+		"value":     value,
+	})
+	if err != nil {
+		return err
+	}
+	s.parseSetupResult(raw, s.sessionID)
+	return nil
+}
+
+// dropUnsupportedPreferredModel clears the preferred model when the session's
+// settled provider does not offer it in its picker. fx commits format-valid
+// models on gateway and configured providers without a catalog check, so a
+// stale choice would only surface as an HTTP 400 Unknown Model at prompt
+// time. A choice is kept when the session exposes no picker at all. The
+// caller holds procMu.
+func (s *Session) dropUnsupportedPreferredModel() {
+	if s.chosenModel == "" || len(s.models) == 0 {
+		return
+	}
+	for _, choice := range s.models {
+		if choice.Value == s.chosenModel {
+			return
+		}
+	}
+	s.logf("dropping preferred model %s: not offered by provider %s", s.chosenModel, s.provider)
+	s.chosenModel = ""
 }
 
 // SetPreferredProvider records the provider future fx sessions of this

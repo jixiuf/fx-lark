@@ -355,3 +355,47 @@ func TestModelCommandSwitchesModel(t *testing.T) {
 		t.Fatal("fx session lost after model switch")
 	}
 }
+
+// TestResetDropsUnsupportedChatModel pins the /new repair for HTTP 400
+// Unknown Model: a chat-level model choice the fresh session's provider does
+// not offer is dropped in memory AND removed from the persisted chat choice,
+// so the provider's own default model applies instead. Uses a model id no
+// real catalog offers, so no credential-dependent switch is involved.
+func TestResetDropsUnsupportedChatModel(t *testing.T) {
+	b, _ := newProviderTestBridge(t)
+	const key = "p2p:ou_model_drop"
+	const chatID = "oc_model_drop"
+	conv := b.getConversation(key, chatID, b.planForChat(chatID))
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if err := conv.sess.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	const bogus = "definitely-not-a-model-xyz"
+	if err := b.replyModes.SetModel(chatID, bogus); err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	conv.sess.SetPreferredModel(bogus)
+
+	if err := b.resetConversationSession(conv); err != nil {
+		t.Fatalf("resetConversationSession: %v", err)
+	}
+	if got := conv.sess.PreferredModel(); got != "" {
+		t.Fatalf("preferred model after /new = %q, want dropped", got)
+	}
+	if _, set := b.chatModel(chatID); set {
+		t.Fatal("unsupported chat model should be cleared from the store")
+	}
+	// The session itself must have fallen back to a model its provider offers.
+	st := conv.sess.Status()
+	offered := false
+	for _, choice := range st.Models {
+		if choice.Value == st.Model {
+			offered = true
+			break
+		}
+	}
+	if !offered {
+		t.Fatalf("session model %q is not offered by provider %s", st.Model, st.Provider)
+	}
+}

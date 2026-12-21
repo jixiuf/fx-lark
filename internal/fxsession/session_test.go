@@ -135,6 +135,40 @@ func TestParseSetupResultRefreshesAfterProviderSwitch(t *testing.T) {
 	}
 }
 
+// TestDropUnsupportedPreferredModel pins the guard against HTTP 400 Unknown
+// Model: a preferred model the settled provider does not offer is dropped in
+// favor of the provider's own default, and kept when offered or when the
+// session exposes no picker at all.
+func TestDropUnsupportedPreferredModel(t *testing.T) {
+	sess := New("p2p:ou_drop", "", "", "", nil, nil, nil)
+	sess.procMu.Lock()
+	defer sess.procMu.Unlock()
+
+	seed := func(provider string, models []Choice, preferred string) {
+		sess.provider = provider
+		sess.models = models
+		sess.chosenModel = preferred
+	}
+
+	seed("gateway", []Choice{{"glm-5.3-flash", "glm-5.3-flash"}}, "glm-5.3-flash")
+	sess.dropUnsupportedPreferredModel()
+	if sess.chosenModel != "glm-5.3-flash" {
+		t.Fatalf("offered model dropped: %q", sess.chosenModel)
+	}
+
+	seed("gateway", []Choice{{"glm-5.3-flash", "glm-5.3-flash"}}, "deepseek-v4-pro")
+	sess.dropUnsupportedPreferredModel()
+	if sess.chosenModel != "" {
+		t.Fatalf("unsupported model kept: %q", sess.chosenModel)
+	}
+
+	seed("gateway", nil, "glm-5.3-flash")
+	sess.dropUnsupportedPreferredModel()
+	if sess.chosenModel != "glm-5.3-flash" {
+		t.Fatalf("model dropped without a picker: %q", sess.chosenModel)
+	}
+}
+
 // TestProviderChoiceSurvivesReset pins the /new semantics of /provider: the
 // choice is carried in memory across Reset (the Session keeps it; the bridge
 // recomputes it from its chat-/app-level settings at conversation creation),

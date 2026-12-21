@@ -835,7 +835,7 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 				if rep := conv.activeRep.Load(); rep != nil {
 					// The trailing newline keeps later streamed output from
 					// running into the quoted message on the card.
-					rep.Append("\n\n↩️ 收到新消息，已并入当前处理：" + truncateRunes(text, 200) + "\n")
+					rep.Append("\n\n↩️ 收到新消息，已并入当前处理：\n" + truncateRunes(text, 200) + "\n\n")
 				}
 				return
 			}
@@ -1692,7 +1692,27 @@ func (b *Bridge) resetConversationSession(conv *conversation) error {
 	ctx, cancel := context.WithTimeout(b.rootCtx, 90*time.Second)
 	err := conv.sess.Connect(ctx)
 	cancel()
+	if err == nil {
+		b.dropChatModelUnsupported(conv)
+	}
 	return err
+}
+
+// dropChatModelUnsupported clears the chat-level model choice when the fresh
+// fx session dropped it: the settled provider does not offer that model, so
+// keeping it would only surface as an HTTP 400 Unknown Model at prompt time
+// on every following /new. App-level choices stay: their validity is per chat
+// (each chat may run its own provider), and the session drops them per run.
+func (b *Bridge) dropChatModelUnsupported(conv *conversation) {
+	choice, ok := b.chatModel(conv.chatID)
+	if !ok || conv.sess.PreferredModel() != "" {
+		return
+	}
+	if err := b.replyModes.ClearModel(conv.chatID); err != nil {
+		b.logger.Printf("[%s] clear unsupported chat model %q: %v", conv.key, choice, err)
+		return
+	}
+	b.logger.Printf("[%s] dropped chat model %q: not offered by the session's provider", conv.key, choice)
 }
 
 func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *feishu.Message, text string) {
