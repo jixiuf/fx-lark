@@ -412,11 +412,55 @@ func (b *Bridge) resolvePendingWithCard(p *pendingQuestion, answer string, cance
 		status = card.QuestionCancelled
 	}
 	finalCard := b.buildQuestionCard(p, status, answer, note)
+	if answer != "" && !cancelled && p.kind == pendingKindAsk {
+		// Record the Q&A on the running turn's streaming card BEFORE waking
+		// the tool call, so the record stays above the agent's continued
+		// output, then remove the question card.
+		b.recordAnsweredQuestion(p, answer)
+	}
 	select {
 	case p.ch <- questionOutcome{answer: answer, cancelled: cancelled}:
 	default:
 	}
 	return finalCard, true
+}
+
+// questionRecord renders the answered question as one block for the streaming
+// card of the running turn: the card then carries the whole Q&A history
+// instead of the trail of separate question cards.
+func questionRecord(q ask.Question, answer string) string {
+	question := strings.TrimSpace(q.Question)
+	if strings.TrimSpace(q.Header) != "" {
+		question = strings.TrimSpace(q.Header) + "：" + question
+	}
+	return "\n\n❓ " + truncateRunes(question, 300) + "\n✅ " + truncateRunes(strings.TrimSpace(answer), 500) + "\n\n"
+}
+
+// recordAnsweredQuestion appends the answered question onto the streaming card
+// the user is watching and deletes the separate question card. The delete runs
+// asynchronously so card callbacks return promptly; when it fails the question
+// card simply stays in its answered state.
+func (b *Bridge) recordAnsweredQuestion(p *pendingQuestion, answer string) {
+	conv := b.lookupConversation(p.key)
+	if conv == nil {
+		return
+	}
+	if rep := conv.activeRep.Load(); rep != nil {
+		rep.Append(questionRecord(p.question, answer))
+	}
+	p.mu.Lock()
+	messageID := p.cardID
+	p.mu.Unlock()
+	if messageID == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := b.feishu.DeleteMessage(ctx, messageID); err != nil {
+			b.logger.Printf("[%s] delete answered question card failed: %v", p.key, err)
+		}
+	}()
 }
 
 func (b *Bridge) resolvePending(p *pendingQuestion, answer string, cancelled bool, note string, answeredBy string) bool {

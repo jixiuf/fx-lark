@@ -14,20 +14,24 @@ import (
 	"testing"
 	"time"
 
+	"fx-lark/internal/ask"
 	"fx-lark/internal/card"
 	"fx-lark/internal/config"
 	"fx-lark/internal/feishu"
 	"fx-lark/internal/fxsession"
+	"fx-lark/internal/reply"
 	"fx-lark/internal/state"
 )
 
 type fakeFeishu struct {
-	mu          sync.Mutex
-	cardCreates int
-	cardUpdates int
-	replies     int
-	replyBody   []string
-	lastCard    map[string]any
+	mu            sync.Mutex
+	cardCreates   int
+	cardUpdates   int
+	replies       int
+	replyBody     []string
+	lastCard      map[string]any
+	streamContent string
+	deletes       []string
 }
 
 func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
@@ -51,15 +55,28 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			_ = json.Unmarshal([]byte(body.Content), &f.lastCard)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/im/v1/messages/"):
+			f.deletes = append(f.deletes, strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"))
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/cardkit/v1/cards/"):
 			f.cardUpdates++
-			var body struct {
-				Card struct {
-					Data string `json:"data"`
-				} `json:"card"`
+			if strings.Contains(r.URL.Path, "/elements/content/content") {
+				// CardKit streaming content push (PutCardContent): the full
+				// markdown of the streaming card.
+				var body struct {
+					Content string `json:"content"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				f.streamContent = body.Content
+			} else {
+				var body struct {
+					Card struct {
+						Data string `json:"data"`
+					} `json:"card"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				_ = json.Unmarshal([]byte(body.Card.Data), &f.lastCard)
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			_ = json.Unmarshal([]byte(body.Card.Data), &f.lastCard)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 		case strings.HasSuffix(r.URL.Path, "/reply"):
 			f.replies++
@@ -363,5 +380,111 @@ func TestAskToolTextReplyAndCancel(t *testing.T) {
 	}
 	if fake.cardUpdates < 1 {
 		t.Fatalf("text answer should patch the question card; updates=%d", fake.cardUpdates)
+	}
+}
+
+// waitDelete waits for the asynchronous question-card deletion to reach the
+// fake feishu server and reports the deleted message ids.
+func waitDelete(t *testing.T, fake *fakeFeishu) []string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fake.mu.Lock()
+		got := append([]string(nil), fake.deletes...)
+		fake.mu.Unlock()
+		if len(got) > 0 {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return nil
+}
+
+// TestQuestionRecordFormat: an answered ask_user question is recorded as one
+// compact block (question then answer) for the streaming card of the running
+// turn.
+func TestQuestionRecordFormat(t *testing.T) {
+	if got := questionRecord(ask.Question{Question: "部署方式？"}, "蓝绿"); got != "\n\n❓ 部署方式？\n✅ 蓝绿\n\n" {
+		t.Fatalf("record = %q", got)
+	}
+	if got := questionRecord(ask.Question{Header: "发布", Question: "部署方式？"}, "蓝绿"); got != "\n\n❓ 发布：部署方式？\n✅ 蓝绿\n\n" {
+		t.Fatalf("record with header = %q", got)
+	}
+}
+
+// TestAnsweredQuestionMergedIntoStreamingCard: after the user answers an
+// ask_user question (by text reply or card click), the Q&A block is appended
+// onto the running turn's streaming card and the separate question card is
+// deleted, so the thread keeps one card per turn.
+func TestAnsweredQuestionMergedIntoStreamingCard(t *testing.T) {
+	b, conv, fake := newTestBridge(t)
+
+	// A running turn's streaming card (CardKit create + reply recorded by the
+	// fake feishu server, tick patches pick up appended text).
+	rep := reply.New(b.feishu, "om_in", conv.key, "run_test", true, false, t.Logf)
+	rep.Start(context.Background())
+	conv.activeRep.Store(rep)
+	rep.Append("正在分析部署方案…")
+
+	raw := json.RawMessage(`{"questions":[{"header":"部署","question":"选择方案？","options":[{"label":"蓝绿"},{"label":"滚动"}]}]}`)
+	resultCh := make(chan string, 1)
+	go func() {
+		out, _ := b.handleAskTool(context.Background(), conv.key, raw)
+		resultCh <- out
+	}()
+	p := waitPending(t, b, conv.key)
+	if !b.resolvePending(p, "蓝绿", false, "", "ou_answerer") {
+		t.Fatal("resolvePending returned false")
+	}
+	select {
+	case out := <-resultCh:
+		if !strings.Contains(out, `"answer":"蓝绿"`) {
+			t.Fatalf("result = %s", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ask tool did not finish")
+	}
+
+	deleted := waitDelete(t, fake)
+	if len(deleted) == 0 || deleted[0] != p.cardID {
+		t.Fatalf("answered question card not deleted: %v (want %s)", deleted, p.cardID)
+	}
+
+	// The streaming card eventually carries the Q&A record after the agent
+	// text that was streamed before the question.
+	deadline := time.Now().Add(2 * time.Second)
+	var last string
+	for time.Now().Before(deadline) {
+		fake.mu.Lock()
+		last = fake.streamContent
+		fake.mu.Unlock()
+		if strings.Contains(last, "❓ 部署：选择方案？") && strings.Contains(last, "✅ 蓝绿") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(last, "❓ 部署：选择方案？") || !strings.Contains(last, "✅ 蓝绿") {
+		t.Fatalf("streaming card missing Q&A record: %q", last)
+	}
+}
+
+// TestCancelledQuestionCardKept: cancelled or timed-out questions keep their
+// card in the cancelled state — nothing was answered, so nothing is merged or
+// deleted.
+func TestCancelledQuestionCardKept(t *testing.T) {
+	b, conv, fake := newTestBridge(t)
+
+	raw := json.RawMessage(`{"questions":[{"question":"选择方案？","options":[{"label":"蓝绿"}]}]}`)
+	resultCh := make(chan string, 1)
+	go func() {
+		out, _ := b.handleAskTool(context.Background(), conv.key, raw)
+		resultCh <- out
+	}()
+	p := waitPending(t, b, conv.key)
+	b.resolvePending(p, "", true, "用户取消", "ou_answerer")
+	<-resultCh
+
+	if deleted := waitDelete(t, fake); len(deleted) != 0 {
+		t.Fatalf("cancelled question card should not be deleted, got %v", deleted)
 	}
 }

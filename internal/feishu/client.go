@@ -558,6 +558,15 @@ func (c *Client) PatchMessage(ctx context.Context, messageID, content string) er
 	return err
 }
 
+// DeleteMessage recalls a message previously sent by the bot. Answered
+// question cards are cleaned up this way once their content has been merged
+// into the running turn's streaming card.
+func (c *Client) DeleteMessage(ctx context.Context, messageID string) error {
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID)
+	_, err := c.doAPI(ctx, http.MethodDelete, path, nil, true)
+	return err
+}
+
 // CreateCard creates a CardKit card and returns its card_id.
 func (c *Client) CreateCard(ctx context.Context, card map[string]any) (string, error) {
 	cardJSON, err := json.Marshal(card)
