@@ -819,29 +819,29 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	if conv.sess.Status().Busy {
 		textOnly := msg.MsgType == "text" && len(feishu.ExtractImageKeys(msg)) == 0 && len(feishu.ExtractFileRefs(msg)) == 0
 		// Steering forwards the message into the RUNNING turn, which keeps
-		// executing under its own capability plan. Only steer when the
-		// incoming message's plan matches the running one; a mismatch falls
-		// back to queue/interrupt so the plan switch happens between turns
-		// (a non-admin must not steer into an admin's wider plan, and an
-		// admin's steering must not silently run with narrower limits).
-		runningPlan, _ := conv.planKey.Load().(string)
-		steerEligible := textOnly && plan.Key() == runningPlan
+		// executing under its own capability plan. That must never hand the
+		// sender more privilege than they already hold, so the running plan
+		// has to be no wider than the sender's own plan (same
+		// restrictionCount comparison as the widening/narrowing decision in
+		// applyCapabilities): an admin or a fully granted sender may steer
+		// into any turn of the conversation — their text then runs with the
+		// running turn's narrower limits — while a plain user steering into
+		// a wider, e.g. admin, turn would run beyond their own limits and
+		// falls back to queue/interrupt so the plan switch happens between
+		// turns. Exact key equality here would also block the common case of
+		// an admin replying inside a busy alarm-topic turn.
+		runningCount, _ := conv.oldCount.Load().(int64)
+		steerEligible := textOnly && maySteer(plan.restrictionCount(), int(runningCount))
 		switch nextTurnAction(b.effectiveQueuePolicy(msg.ChatID), steerEligible, len(conv.jobs) == 0) {
 		case "steer":
 			conv.addSteered(msg.MessageID)
-			if conv.sess.Steer(text) {
-				// Surface the new message on the card the user is already
-				// watching; the turn absorbs it at its next step boundary.
-				if rep := conv.activeRep.Load(); rep != nil {
-					// The trailing newline keeps later streamed output from
-					// running into the quoted message on the card.
-					rep.Append("\n\n↩️ 收到新消息，已并入当前处理：\n" + truncateRunes(text, 200) + "\n\n")
-				}
+			if conv.steerRunningTurn(text) {
 				return
 			}
-			// The turn just ended (fx will run the steered text as the next
-			// turn itself): drop the marker and fall through to a normal new
-			// turn through the queue.
+			// No running turn absorbed the text. Steer sends nothing to fx
+			// unless a turn is active, so fx will not run the text on its
+			// own: drop the marker and fall through to a normal new turn
+			// through the queue.
 			conv.removeSteered(msg.MessageID)
 		case "interrupt":
 			if old := conv.replyTarget(); old != "" && old != msg.MessageID {
@@ -884,6 +884,55 @@ func (c *conversation) takeSteered() []string {
 	c.steeredMsgs = nil
 	c.steeredMu.Unlock()
 	return ids
+}
+
+// steerWaitTimeout bounds how long a steered message waits for the running
+// prompt to start accepting steers. Building the streaming card, assembling
+// the prompt and (on a cold session) spawning the fx process all happen
+// before fx marks the turn active, and a message arriving in that window
+// belongs to the turn whose card the user is already watching — it should
+// land on that card, not open a new one. Vars so tests can shorten them.
+var (
+	steerWaitTimeout  = 3 * time.Second
+	steerWaitInterval = 50 * time.Millisecond
+)
+
+// maySteer reports whether a sender whose plan has senderCount restrictions
+// may steer into a turn running with runningCount restrictions. Steering
+// runs the text under the RUNNING plan, so that plan must be no wider than
+// the sender's own — otherwise the steered text would execute with
+// privileges beyond what the sender holds (e.g. a plain user steering into
+// an admin turn). The comparison mirrors the widening/narrowing decision in
+// applyCapabilities: fewer restrictions means a wider plan.
+func maySteer(senderCount, runningCount int) bool {
+	return senderCount <= runningCount
+}
+
+// steerRunningTurn forwards text into the conversation's running turn and
+// surfaces it on the streaming card the user is watching. When the prompt is
+// still being prepared (no active fx turn yet) it waits briefly for fx to
+// accept steers. Returns false when no running turn absorbed the text.
+func (c *conversation) steerRunningTurn(text string) bool {
+	deadline := time.Now().Add(steerWaitTimeout)
+	for {
+		if c.sess.Steer(text) {
+			// Surface the new message on the card the user is already
+			// watching; the turn absorbs it at its next step boundary. The
+			// trailing newline keeps later streamed output from running into
+			// the quoted message on the card.
+			if rep := c.activeRep.Load(); rep != nil {
+				rep.Append("\n\n↩️ 收到新消息，已并入当前处理：\n" + truncateRunes(text, 200) + "\n\n")
+			}
+			return true
+		}
+		// Keep waiting only while a prompt is actually being prepared
+		// (replyTarget spans the whole processPrompt); once the worker moves
+		// on, the text becomes a new turn.
+		if c.replyTarget() == "" || time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(steerWaitInterval)
+	}
 }
 
 // enqueuePlanChange queues a capability-plan switch when the message sender's
