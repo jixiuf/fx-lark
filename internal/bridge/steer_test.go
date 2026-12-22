@@ -79,19 +79,20 @@ func TestSteerRunningTurnWaitsForPrompt(t *testing.T) {
 	}
 }
 
-// TestSteerNote: the card receipt names merged attachments and quotes the
-// text; "[图片]" placeholders and attachment-only boilerplate captions are
-// dropped — the images render as width-fit img elements instead.
+// TestSteerNote: the receipt block leads with a heading so it stands out,
+// names merged attachments and quotes the text; "[图片]" placeholders and
+// attachment-only boilerplate captions are dropped — the images render as
+// width-fit img elements instead.
 func TestSteerNote(t *testing.T) {
 	got := steerNote("看这个报错 [图片]", 1, []feishu.FileRef{{FileName: "logs.tar.gz"}})
-	want := "\n\n↩️ 收到新消息（图片 1 张、文件 logs.tar.gz），已并入当前处理：\n看这个报错\n\n"
+	want := "### ↩️ 收到新消息（图片 1 张、文件 logs.tar.gz），已并入当前处理\n\n看这个报错"
 	if got != want {
 		t.Fatalf("note = %q, want %q", got, want)
 	}
-	if got := steerNote("用户发送了一张图片", 1, nil); got != "\n\n↩️ 收到新消息（图片 1 张），已并入当前处理\n\n" {
+	if got := steerNote("用户发送了一张图片", 1, nil); got != "### ↩️ 收到新消息（图片 1 张），已并入当前处理" {
 		t.Fatalf("image-only note = %q", got)
 	}
-	if got := steerNote("纯文本", 0, nil); got != "\n\n↩️ 收到新消息，已并入当前处理：\n纯文本\n\n" {
+	if got := steerNote("纯文本", 0, nil); got != "### ↩️ 收到新消息，已并入当前处理\n\n纯文本" {
 		t.Fatalf("text-only note = %q", got)
 	}
 }

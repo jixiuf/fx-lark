@@ -975,10 +975,10 @@ func steerCaption(text string) string {
 	return truncateRunes(t, 200)
 }
 
-// steerNote renders the card receipt for a steered message: it names merged
-// attachments and quotes the message text. Images are not embedded here —
-// reply.AddImages renders them as width-fit img elements right after this
-// note.
+// steerNote renders the card receipt block for a steered message: the receipt
+// line is a markdown heading so it stands out, the caption quotes the message
+// text. Images are not embedded here — reply.InsertBlock renders them as
+// width-fit img elements right below this note.
 func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) string {
 	var extras []string
 	if imageCount > 0 {
@@ -995,11 +995,11 @@ func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) string {
 	if len(extras) > 0 {
 		suffix = "（" + strings.Join(extras, "、") + "）"
 	}
-	note := "\n\n↩️ 收到新消息" + suffix + "，已并入当前处理"
+	note := "### ↩️ 收到新消息" + suffix + "，已并入当前处理"
 	if caption := steerCaption(text); caption != "" {
-		note += "：\n" + caption
+		note += "\n\n" + caption
 	}
-	return note + "\n\n"
+	return note
 }
 
 // enqueuePlanChange queues a capability-plan switch when the message sender's
