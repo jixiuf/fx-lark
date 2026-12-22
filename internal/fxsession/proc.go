@@ -16,17 +16,24 @@ import (
 	"time"
 )
 
+// ContentBlock is the text content of an agent or thought chunk update.
+type ContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
 // SessionUpdate is the subset of ACP session/update payloads the bridge reads.
 type SessionUpdate struct {
 	SessionUpdate string `json:"sessionUpdate"`
-	Content       struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	ToolCallID string `json:"toolCallId"`
-	Title      string `json:"title"`
-	Status     string `json:"status"`
-	Severity   string `json:"severity"`
+	// MessageID identifies the agent message a chunk belongs to; fx starts a
+	// new id when a different message begins (its own failure or summary
+	// text), which is the only reliable paragraph boundary in the stream.
+	MessageID  string       `json:"messageId"`
+	Content    ContentBlock `json:"content"`
+	ToolCallID string       `json:"toolCallId"`
+	Title      string       `json:"title"`
+	Status     string       `json:"status"`
+	Severity   string       `json:"severity"`
 }
 
 type acpError struct {

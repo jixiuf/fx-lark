@@ -12,6 +12,47 @@ import (
 	"fx-lark/internal/state"
 )
 
+// TestParagraphBreakBeforeMessageChange pins the streamed-text paragraph
+// rule: chunks of the same ACP message pass through unchanged, while the
+// first chunk of a new message id gets a blank line before it so Feishu card
+// markdown cannot collapse fx's own single-line-break texts into the
+// previous line.
+func TestParagraphBreakBeforeMessageChange(t *testing.T) {
+	sess := New("p2p:ou_breaks", "", "", "", nil, nil, nil)
+	var got []string
+	sess.turnMu.Lock()
+	sess.active = &activeTurn{onChunk: func(s string) { got = append(got, s) }}
+	sess.turnMu.Unlock()
+
+	cases := []struct {
+		messageID string
+		text      string
+		want      string
+	}{
+		{"m1", "第一句。", "第一句。"},
+		{"m1", "第二句。", "第二句。"},
+		{"m2", "失败原因。", "\n\n失败原因。"},
+		{"m2", "\n已重试。", "\n已重试。"},
+		{"m3", "\n\n已恢复。", "\n\n已恢复。"},
+		{"", "无 id 的文本。", "无 id 的文本。"},
+	}
+	for _, c := range cases {
+		sess.handleUpdate(SessionUpdate{
+			SessionUpdate: "agent_message_chunk",
+			MessageID:     c.messageID,
+			Content:       ContentBlock{Type: "text", Text: c.text},
+		})
+	}
+	if len(got) != len(cases) {
+		t.Fatalf("chunks = %#v", got)
+	}
+	for i, c := range cases {
+		if got[i] != c.want {
+			t.Fatalf("chunk %d = %q, want %q", i, got[i], c.want)
+		}
+	}
+}
+
 func TestPromptBlocksIncludeFileResources(t *testing.T) {
 	blocks := promptBlocks("请读取文件", []Image{{MimeType: "image/png", Data: "aGk="}}, []File{{
 		Name:     "note.txt",

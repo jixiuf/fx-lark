@@ -43,9 +43,33 @@ type Choice struct {
 type activeTurn struct {
 	cancelled atomic.Bool
 	onChunk   func(string)
+	// lastMessageID is the ACP message id of the previous chunk; fx starts a
+	// new id when a different message begins. Guarded by Session.turnMu.
+	lastMessageID string
+	sawText       bool
 }
 
 func (t *activeTurn) markCancelled() { t.cancelled.Store(true) }
+
+// paragraphBreakBefore separates chunks of different agent messages: fx
+// switches the ACP messageId when a new message starts, and those texts open
+// with a single line break that Feishu card markdown would collapse into the
+// previous line. The break is injected here so the streamed text a reply
+// renders keeps real paragraph boundaries. Called with Session.turnMu held.
+func (t *activeTurn) paragraphBreakBefore(messageID, text string) string {
+	if t.sawText && messageID != "" && t.lastMessageID != "" && messageID != t.lastMessageID {
+		switch {
+		case strings.HasPrefix(text, "\n\n"):
+		case strings.HasPrefix(text, "\n"):
+			text = "\n" + text
+		default:
+			text = "\n\n" + text
+		}
+	}
+	t.lastMessageID = messageID
+	t.sawText = true
+	return text
+}
 
 // Session binds one Feishu conversation to one long-lived `fx acp` process and
 // its persisted fx session id.
@@ -315,9 +339,13 @@ func (s *Session) handleUpdate(u SessionUpdate) {
 		}
 		s.turnMu.Lock()
 		turn := s.active
+		text := u.Content.Text
+		if turn != nil {
+			text = turn.paragraphBreakBefore(u.MessageID, u.Content.Text)
+		}
 		s.turnMu.Unlock()
 		if turn != nil {
-			turn.onChunk(u.Content.Text)
+			turn.onChunk(text)
 		}
 	case "config_option_update":
 		// Model changes made inside fx are not critical here.

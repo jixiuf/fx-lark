@@ -133,20 +133,21 @@ func (r *Reply) tick() {
 			if failed || cardID == "" || text == "" {
 				continue
 			}
+			rendered := card.RenderMarkdown(text)
 			r.streamMu.Lock()
-			if text == r.lastSent {
+			if rendered == r.lastSent {
 				r.streamMu.Unlock()
 				continue
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			seq := r.seq + 1
-			err := r.client.PutCardContent(ctx, cardID, text, seq)
+			err := r.client.PutCardContent(ctx, cardID, rendered, seq)
 			cancel()
 			if err != nil {
 				r.logf("cardkit content update failed: %v", err)
 			} else {
 				r.seq = seq
-				r.lastSent = text
+				r.lastSent = rendered
 			}
 			r.streamMu.Unlock()
 		}
@@ -199,10 +200,11 @@ func (r *Reply) finishStreaming(ctx context.Context, cardID, text, status, note 
 	r.streamMu.Lock()
 	defer r.streamMu.Unlock()
 
-	if text != "" && text != r.lastSent {
+	rendered := card.RenderMarkdown(text)
+	if rendered != "" && rendered != r.lastSent {
 		finalCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		seq := r.seq + 1
-		err := r.client.PutCardContent(finalCtx, cardID, text, seq)
+		err := r.client.PutCardContent(finalCtx, cardID, rendered, seq)
 		cancel()
 		if err != nil {
 			r.logf("cardkit final content failed: %v", err)
@@ -211,7 +213,7 @@ func (r *Reply) finishStreaming(ctx context.Context, cardID, text, status, note 
 			}
 		} else {
 			r.seq = seq
-			r.lastSent = text
+			r.lastSent = rendered
 		}
 	}
 
@@ -234,7 +236,7 @@ func (r *Reply) finishStreaming(ctx context.Context, cardID, text, status, note 
 		r.logf("cardkit close streaming failed: %v", err)
 	}
 
-	finalCard := card.BuildCard(status, text, note, r.key, r.runID, false, 50, 1)
+	finalCard := card.BuildCard(status, card.RenderMarkdown(text), note, r.key, r.runID, false, 50, 1)
 	updateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	r.seq++
 	err = r.client.UpdateCard(updateCtx, cardID, finalCard, r.seq)
@@ -246,7 +248,7 @@ func (r *Reply) finishStreaming(ctx context.Context, cardID, text, status, note 
 }
 
 func (r *Reply) finishPlain(ctx context.Context, text, status, note string) {
-	finalCard := card.BuildCard(status, text, note, r.key, r.runID, false, 50, 1)
+	finalCard := card.BuildCard(status, card.RenderMarkdown(text), note, r.key, r.runID, false, 50, 1)
 	encoded, err := json.Marshal(finalCard)
 	if err == nil {
 		replyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
