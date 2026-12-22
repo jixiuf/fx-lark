@@ -19,10 +19,12 @@ const waitingText = "正在回复…"
 
 // Block is a fixed segment pinned inside the streamed card: a receipt note
 // and/or images that must stay at their insertion position while later
-// streamed text keeps appending below them. Size is the note element's
-// text_size (heading-0 … notation); empty means the default body size.
+// streamed text keeps appending below them. Note renders with Size
+// (heading-0 … notation; empty means the default body size), Body renders
+// right below it at the default body size.
 type Block struct {
 	Note   string
+	Body   string
 	Images []string
 	Size   string
 }
@@ -44,25 +46,30 @@ func ElementID(run int) string {
 	return fmt.Sprintf("content_%d", run+1)
 }
 
-// blockElements renders one block: the receipt note markdown followed by
-// width-fit img elements (scale_type fit_horizontal shows each image at the
-// card's width with the aspect ratio preserved and no cropping). The note
-// element sets text_size explicitly instead of relying on "#" heading syntax —
-// element-level sizing is deterministic in CardKit streaming cards.
+// blockElements renders one block: note (sized via text_size), body and
+// width-fit images, all wrapped in a light-grey column so user-provided
+// content reads distinctly against the agent's plain white background.
+// scale_type fit_horizontal shows each image at the column's width with the
+// aspect ratio preserved and no cropping. The note element sets text_size
+// explicitly instead of relying on "#" heading syntax — element-level sizing
+// is deterministic in CardKit streaming cards.
 func blockElements(b Block) []any {
-	var out []any
+	var inner []any
 	if note := strings.TrimSpace(b.Note); note != "" {
 		el := map[string]any{"tag": "markdown", "content": note}
 		if b.Size != "" {
 			el["text_size"] = b.Size
 		}
-		out = append(out, el)
+		inner = append(inner, el)
+	}
+	if body := strings.TrimSpace(b.Body); body != "" {
+		inner = append(inner, mdElement("", body))
 	}
 	for _, key := range b.Images {
 		if key == "" {
 			continue
 		}
-		out = append(out, map[string]any{
+		inner = append(inner, map[string]any{
 			"tag":        "img",
 			"img_key":    key,
 			"scale_type": "fit_horizontal",
@@ -70,7 +77,22 @@ func blockElements(b Block) []any {
 			"alt":        map[string]any{"tag": "plain_text", "content": "图片"},
 		})
 	}
-	return out
+	if len(inner) == 0 {
+		return nil
+	}
+	return []any{map[string]any{
+		"tag":       "column_set",
+		"flex_mode": "none",
+		"columns": []any{map[string]any{
+			"tag":              "column",
+			"width":            "weighted",
+			"weight":           1,
+			"background_style": "grey",
+			"padding":          "8px",
+			"vertical_spacing": "4px",
+			"elements":         inner,
+		}},
+	}}
 }
 
 func mdElement(id, content string) map[string]any {

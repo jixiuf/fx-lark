@@ -84,15 +84,16 @@ func TestSteerRunningTurnWaitsForPrompt(t *testing.T) {
 // attachment-only boilerplate captions are dropped — the images render as
 // width-fit img elements instead.
 func TestSteerNote(t *testing.T) {
-	got := steerNote("看这个报错 [图片]", 1, []feishu.FileRef{{FileName: "logs.tar.gz"}})
-	want := "↩️ 收到新消息（图片 1 张、文件 logs.tar.gz），已并入当前处理\n\n看这个报错"
-	if got != want {
-		t.Fatalf("note = %q, want %q", got, want)
+	heading, caption := steerNote("看这个报错 [图片]", 1, []feishu.FileRef{{FileName: "logs.tar.gz"}})
+	if heading != "↩️ 收到新消息（图片 1 张、文件 logs.tar.gz），已并入当前处理" || caption != "看这个报错" {
+		t.Fatalf("note = %q / %q", heading, caption)
 	}
-	if got := steerNote("用户发送了一张图片", 1, nil); got != "↩️ 收到新消息（图片 1 张），已并入当前处理" {
-		t.Fatalf("image-only note = %q", got)
+	heading, caption = steerNote("用户发送了一张图片", 1, nil)
+	if heading != "↩️ 收到新消息（图片 1 张），已并入当前处理" || caption != "" {
+		t.Fatalf("image-only note = %q / %q", heading, caption)
 	}
-	if got := steerNote("纯文本", 0, nil); got != "↩️ 收到新消息，已并入当前处理\n\n纯文本" {
-		t.Fatalf("text-only note = %q", got)
+	heading, caption = steerNote("纯文本", 0, nil)
+	if heading != "↩️ 收到新消息，已并入当前处理" || caption != "纯文本" {
+		t.Fatalf("text-only note = %q / %q", heading, caption)
 	}
 }

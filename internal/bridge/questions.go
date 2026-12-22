@@ -429,15 +429,14 @@ func (b *Bridge) resolvePendingWithCard(p *pendingQuestion, answer string, cance
 // card of the running turn: the card then carries the whole Q&A history
 // instead of the trail of separate question cards. Every option is listed and
 // the chosen ones are marked — the answer alone would hide what the question
-// was even asking about.
-func questionRecord(q ask.Question, answer string) string {
+// was even asking about. note is the sized heading line; body (options and
+// answer) renders at the default body size below it.
+func questionRecord(q ask.Question, answer string) (note, body string) {
 	question := strings.TrimSpace(q.Question)
 	if strings.TrimSpace(q.Header) != "" {
 		question = strings.TrimSpace(q.Header) + "：" + question
 	}
-	var b strings.Builder
-	b.WriteString("❓ ")
-	b.WriteString(truncateRunes(question, 300))
+	note = "❓ " + truncateRunes(question, 300)
 	// The answer joins selected labels with "、" (selectedAnswer), so the
 	// chosen options follow from splitting it back apart — this marks the
 	// right options for both single-select (button click) and multi-select
@@ -456,6 +455,7 @@ func questionRecord(q ask.Question, answer string) string {
 		}
 		return false
 	}
+	var b strings.Builder
 	for _, opt := range q.Options {
 		mark := "☐"
 		if isChosen(opt.Label) {
@@ -466,7 +466,7 @@ func questionRecord(q ask.Question, answer string) string {
 	}
 	b.WriteString("\n✅ 回答：")
 	b.WriteString(truncateRunes(strings.TrimSpace(answer), 500))
-	return b.String()
+	return note, strings.TrimPrefix(b.String(), "\n")
 }
 
 // recordAnsweredQuestion pins the answered question onto the streaming card
@@ -480,8 +480,10 @@ func (b *Bridge) recordAnsweredQuestion(p *pendingQuestion, answer string) {
 		return
 	}
 	if rep := conv.activeRep.Load(); rep != nil {
+		note, body := questionRecord(p.question, answer)
 		rep.InsertBlock(card.Block{
-			Note: questionRecord(p.question, answer),
+			Note: note,
+			Body: body,
 			Size: "heading-2",
 		})
 	}

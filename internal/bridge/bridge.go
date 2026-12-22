@@ -929,10 +929,12 @@ func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text 
 	if rep := conv.activeRep.Load(); rep != nil {
 		// The note and the images form a fixed block at the current end of
 		// the stream: later agent output lands below it instead of pushing
-		// the images to the card bottom. heading-1 sizes the receipt line
-		// deterministically (element text_size, not "#" syntax).
+		// the images to the card bottom. Only the receipt heading is sized
+		// up (heading-1); the caption stays at body size.
+		heading, caption := steerNote(text, len(images), feishu.ExtractFileRefs(msg))
 		rep.InsertBlock(card.Block{
-			Note:   steerNote(text, len(images), feishu.ExtractFileRefs(msg)),
+			Note:   heading,
+			Body:   caption,
 			Images: imageKeys,
 			Size:   "heading-1",
 		})
@@ -980,11 +982,12 @@ func steerCaption(text string) string {
 	return truncateRunes(t, 200)
 }
 
-// steerNote renders the card receipt block for a steered message: the receipt
-// line is a markdown heading so it stands out, the caption quotes the message
-// text. Images are not embedded here — reply.InsertBlock renders them as
-// width-fit img elements right below this note.
-func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) string {
+// steerNote renders the card receipt block for a steered message: the heading
+// line (rendered with the block's text_size) names the merged attachments, the
+// caption quotes the message text at the default body size. Images are not
+// embedded here — reply.InsertBlock renders them as width-fit img elements
+// right below this note.
+func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) (heading, caption string) {
 	var extras []string
 	if imageCount > 0 {
 		extras = append(extras, fmt.Sprintf("图片 %d 张", imageCount))
@@ -1000,11 +1003,9 @@ func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) string {
 	if len(extras) > 0 {
 		suffix = "（" + strings.Join(extras, "、") + "）"
 	}
-	note := "↩️ 收到新消息" + suffix + "，已并入当前处理"
-	if caption := steerCaption(text); caption != "" {
-		note += "\n\n" + caption
-	}
-	return note
+	heading = "↩️ 收到新消息" + suffix + "，已并入当前处理"
+	caption = steerCaption(text)
+	return heading, caption
 }
 
 // enqueuePlanChange queues a capability-plan switch when the message sender's

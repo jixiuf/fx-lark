@@ -173,7 +173,7 @@ system_prompt = ""
 | `sessionMode`（app 内） | `topic` | `topic` / `shared` | 会话组织方式：`topic`=每次 @ 创建新话题会话（非 @ 消息进共享会话）；`shared`=所有消息共享一个 fx 会话（`/new` 重置，不创建话题）。群聊和单聊均可配置；`/mode` 命令持久化优先于配置 |
 | `sessionGapAskSec`（app 内） | `600` | 整数秒 / `0` | 共享会话间隔询问：新消息距上次处理超过该秒数时，先用 ask_user 卡片询问是否开启新会话；仅作用于共享会话（单聊普通消息、群聊 `shared` 模式），`0` 关闭 |
 | `sessionGapAutoReset`（app 内） | `false` | `true` / `false` | 距上一条消息超过 `sessionGapAskSec` 时是否自动开启新会话：`false`=ask_user 卡片询问（默认），`true`=自动重置并在回复中注明，不询问 |
-| `sessionQueuePolicy`（app 内） | `steer` | `wait` / `steer` / `interrupt` | 会话忙时新消息的处理：`steer`=消息（含图片/文件附件，附件随消息下载并入回合上下文，回实行加大字号、与图片作为固定块钉在其插入位置，图片等比铺满卡片宽度、不随后续输出漂移）作为 steering 转发给运行中的回合（fx 原生吸收，不打断上下文；运行中回合的计划比发送者自身计划更宽时降级排队，如普通用户回复管理员回合）；`interrupt`=取消当前回合并立即处理新消息；`wait`=排队等待（排队时回执）。可用 `/queue` 命令切换，命令持久化优先 |
+| `sessionQueuePolicy`（app 内） | `steer` | `wait` / `steer` / `interrupt` | 会话忙时新消息的处理：`steer`=消息（含图片/文件附件，附件随消息下载并入回合上下文，回实行加大字号、与图片包在浅灰底色块中钉在其插入位置，图片等比铺满宽度、不随后续输出漂移，用户内容与 AI 内容底色区分）作为 steering 转发给运行中的回合（fx 原生吸收，不打断上下文；运行中回合的计划比发送者自身计划更宽时降级排队，如普通用户回复管理员回合）；`interrupt`=取消当前回合并立即处理新消息；`wait`=排队等待（排队时回执）。可用 `/queue` 命令切换，命令持久化优先 |
 | `system_prompt`（app 内） | 模板写入飞书默认提示 | 桥接传给 fx 的 client system prompt 完整内容；`fx-lark init` 会把默认飞书提示写入这里，可直接修改或清空。桥接**不会**再额外附加隐藏的默认提示；清空后不会向 fx 追加任何 client 提示。多行内容使用 TOML `"""..."""` |
 | `groups`（app 表内） | - | `[apps.<app>.groups.<chat_id>]`，按 `chat_id` 覆盖/追加配置。**群聊和单聊（p2p）都有 `chat_id`（`oc_` 开头）**。支持字段：`system_prompt`（追加）、`mcp`、`skills`、`permissionMode`、`groupPolicy`、`allowedCommands`、`deniedCommands`、`allowedTools`、`deniedTools`、`allowedPaths`、`deniedPaths`、`writePaths`、`allowedDomains`、`deniedDomains`、`ignoreMessagePatterns`、`sessionMode`、`sessionGapAskSec`、`sessionGapAutoReset`、`sessionQueuePolicy`；未写或留空的字段继承 app 级配置 |
 
@@ -444,7 +444,7 @@ fx 内置的 `ask_user_question` 在 ACP 模式下不可用，因此桥接在进
 - **自由回答**：等待回答期间，直接回复文字消息即作为答案（不再新起一轮对话）
 - **多题**：一次多个问题按顺序逐题发卡片
 - **取消/超时**：点“取消”、发 `/stop`、点回复卡“停止”或超时后返回 `(user cancelled the question)`
-- **回答后合并**：问题与答案作为一个记录块追加到当前回合的流式卡片上（`### ❓ 问题` 标题 + 全部选项罗列、已选项 `☑️` 标记 + `✅ 回答`），随后的 agent 输出接在其后；单独的问题卡片随即撤回删除，话题里每个回合只留一张卡片。取消/超时不下架（卡片停留在已取消/超时状态）
+- **回答后合并**：问题与答案作为一个记录块追加到当前回合的流式卡片上（❓ 问题标题加大字号 + 全部选项罗列、已选项 `☑️` 标记 + `✅ 回答`，浅灰底色与 AI 内容区分），随后的 agent 输出接在其后；单独的问题卡片随即撤回删除，话题里每个回合只留一张卡片。取消/超时不下架（卡片停留在已取消/超时状态）
 - 回答后卡片更新为“已回答”并显示所选内容
 
 ## 聊天内命令

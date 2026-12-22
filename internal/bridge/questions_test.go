@@ -408,20 +408,19 @@ func waitDelete(t *testing.T, fake *fakeFeishu) []string {
 // block element's text_size, not "#" syntax.
 func TestQuestionRecordFormat(t *testing.T) {
 	q := ask.Question{Header: "部署", Question: "选择方案？", Options: []ask.Option{{Label: "蓝绿"}, {Label: "滚动"}, {Label: "灰度"}}}
-	got := questionRecord(q, "蓝绿")
-	want := "❓ 部署：选择方案？\n- ☑️ 蓝绿\n- ☐ 滚动\n- ☐ 灰度\n✅ 回答：蓝绿"
-	if got != want {
-		t.Fatalf("record = %q, want %q", got, want)
+	note, body := questionRecord(q, "蓝绿")
+	if note != "❓ 部署：选择方案？" || body != "- ☑️ 蓝绿\n- ☐ 滚动\n- ☐ 灰度\n✅ 回答：蓝绿" {
+		t.Fatalf("record = %q / %q", note, body)
 	}
 	// Multi-select marks every chosen option; free-text answers list all
 	// options unmarked.
-	multi := questionRecord(q, "蓝绿、灰度")
+	_, multi := questionRecord(q, "蓝绿、灰度")
 	if !strings.Contains(multi, "- ☑️ 蓝绿") || !strings.Contains(multi, "- ☐ 滚动") || !strings.Contains(multi, "- ☑️ 灰度") {
 		t.Fatalf("multi-select record = %q", multi)
 	}
-	free := questionRecord(ask.Question{Question: "补充信息？"}, "直接回复的文本")
-	if !strings.Contains(free, "❓ 补充信息？") || !strings.Contains(free, "✅ 回答：直接回复的文本") {
-		t.Fatalf("free-text record = %q", free)
+	note, body = questionRecord(ask.Question{Question: "补充信息？"}, "直接回复的文本")
+	if note != "❓ 补充信息？" || !strings.Contains(body, "✅ 回答：直接回复的文本") {
+		t.Fatalf("free-text record = %q / %q", note, body)
 	}
 }
 

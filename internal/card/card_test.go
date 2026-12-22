@@ -37,24 +37,40 @@ func TestDoneCardTitleAndContent(t *testing.T) {
 }
 
 // TestBuildRunCardBlocks: a block (receipt note + width-fit images) sits
-// between its surrounding runs; the second run streams into "content_2" and
-// the stop button stays last. Failed cards collapse to one element and drop
-// blocks — the error text is the message.
+// between its surrounding runs, wrapped in a light-grey column so user input
+// reads distinctly; the second run streams into "content_2" and the stop
+// button stays last. Failed cards collapse to one element and drop blocks —
+// the error text is the message.
 func TestBuildRunCardBlocks(t *testing.T) {
 	blocks := []Block{{Note: "↩️ 收到新消息", Images: []string{"img_v2_a", "img_v2_b"}}}
 	c := BuildRunCard(StatusRunning, "", []string{"已有正文", "补充说明"}, blocks, "p2p:ou_1", "run1", true, 50, 1)
-	raw, _ := json.Marshal(c["body"].(map[string]any)["elements"].([]any))
-	s := string(raw)
+	elements := c["body"].(map[string]any)["elements"].([]any)
+	if len(elements) != 4 { // content + block column_set + content_2 + stop button
+		raw, _ := json.Marshal(elements)
+		t.Fatalf("elements = %s", raw)
+	}
+	if first := elements[0].(map[string]any); first["element_id"] != "content" {
+		t.Fatalf("first element = %v, want content", first)
+	}
+	set := elements[1].(map[string]any)
+	if set["tag"] != "column_set" {
+		t.Fatalf("block element tag = %v, want column_set", set["tag"])
+	}
+	column := set["columns"].([]any)[0].(map[string]any)
+	if column["background_style"] != "grey" {
+		t.Fatalf("column background = %v, want grey", column["background_style"])
+	}
+	inner, _ := json.Marshal(column["elements"].([]any))
 	for _, want := range []string{
-		`"element_id":"content"`, `"content":"已有正文"`,
-		`"content":"↩️ 收到新消息"`,
-		`"img_key":"img_v2_a"`, `"scale_type":"fit_horizontal"`, `"img_key":"img_v2_b"`,
-		`"element_id":"content_2"`, `"content":"补充说明"`,
-		`"content":"停止"`,
+		`"content":"↩️ 收到新消息"`, `"img_key":"img_v2_a"`,
+		`"scale_type":"fit_horizontal"`, `"img_key":"img_v2_b"`,
 	} {
-		if !strings.Contains(s, want) {
-			t.Fatalf("elements missing %s: %s", want, s)
+		if !strings.Contains(string(inner), want) {
+			t.Fatalf("column elements missing %s: %s", want, inner)
 		}
+	}
+	if last := elements[3].(map[string]any); last["tag"] != "button" {
+		t.Fatalf("last element = %v, want the stop button", last)
 	}
 
 	// Failed cards drop the block layout and lead with the error note.
