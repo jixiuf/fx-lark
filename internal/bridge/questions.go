@@ -427,19 +427,17 @@ func (b *Bridge) resolvePendingWithCard(p *pendingQuestion, answer string, cance
 
 // questionRecord renders the answered question as one block for the streaming
 // card of the running turn: the card then carries the whole Q&A history
-// instead of the trail of separate question cards. The question renders as a
-// heading so it stands out from the surrounding agent output, every option is
-// listed and the chosen ones are marked — the answer alone would hide what
-// the question was even asking about.
+// instead of the trail of separate question cards. Every option is listed and
+// the chosen ones are marked — the answer alone would hide what the question
+// was even asking about.
 func questionRecord(q ask.Question, answer string) string {
 	question := strings.TrimSpace(q.Question)
 	if strings.TrimSpace(q.Header) != "" {
 		question = strings.TrimSpace(q.Header) + "：" + question
 	}
 	var b strings.Builder
-	b.WriteString("\n\n### ❓ ")
+	b.WriteString("❓ ")
 	b.WriteString(truncateRunes(question, 300))
-	b.WriteString("\n")
 	// The answer joins selected labels with "、" (selectedAnswer), so the
 	// chosen options follow from splitting it back apart — this marks the
 	// right options for both single-select (button click) and multi-select
@@ -468,21 +466,24 @@ func questionRecord(q ask.Question, answer string) string {
 	}
 	b.WriteString("\n✅ 回答：")
 	b.WriteString(truncateRunes(strings.TrimSpace(answer), 500))
-	b.WriteString("\n\n")
 	return b.String()
 }
 
-// recordAnsweredQuestion appends the answered question onto the streaming card
-// the user is watching and deletes the separate question card. The delete runs
-// asynchronously so card callbacks return promptly; when it fails the question
-// card simply stays in its answered state.
+// recordAnsweredQuestion pins the answered question onto the streaming card
+// the user is watching and deletes the separate question card. The block runs
+// before the tool call wakes so the record stays above the agent's continued
+// output; the delete runs asynchronously so card callbacks return promptly,
+// and when it fails the question card simply stays in its answered state.
 func (b *Bridge) recordAnsweredQuestion(p *pendingQuestion, answer string) {
 	conv := b.lookupConversation(p.key)
 	if conv == nil {
 		return
 	}
 	if rep := conv.activeRep.Load(); rep != nil {
-		rep.Append(questionRecord(p.question, answer))
+		rep.InsertBlock(card.Block{
+			Note: questionRecord(p.question, answer),
+			Size: "heading-2",
+		})
 	}
 	p.mu.Lock()
 	messageID := p.cardID

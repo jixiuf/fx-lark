@@ -19,10 +19,12 @@ const waitingText = "正在回复…"
 
 // Block is a fixed segment pinned inside the streamed card: a receipt note
 // and/or images that must stay at their insertion position while later
-// streamed text keeps appending below them.
+// streamed text keeps appending below them. Size is the note element's
+// text_size (heading-0 … notation); empty means the default body size.
 type Block struct {
 	Note   string
 	Images []string
+	Size   string
 }
 
 // BuildCard returns a schema 2.0 card. When streaming is true and status is
@@ -44,11 +46,17 @@ func ElementID(run int) string {
 
 // blockElements renders one block: the receipt note markdown followed by
 // width-fit img elements (scale_type fit_horizontal shows each image at the
-// card's width with the aspect ratio preserved and no cropping).
+// card's width with the aspect ratio preserved and no cropping). The note
+// element sets text_size explicitly instead of relying on "#" heading syntax —
+// element-level sizing is deterministic in CardKit streaming cards.
 func blockElements(b Block) []any {
 	var out []any
 	if note := strings.TrimSpace(b.Note); note != "" {
-		out = append(out, map[string]any{"tag": "markdown", "content": note})
+		el := map[string]any{"tag": "markdown", "content": note}
+		if b.Size != "" {
+			el["text_size"] = b.Size
+		}
+		out = append(out, el)
 	}
 	for _, key := range b.Images {
 		if key == "" {

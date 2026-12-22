@@ -929,8 +929,13 @@ func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text 
 	if rep := conv.activeRep.Load(); rep != nil {
 		// The note and the images form a fixed block at the current end of
 		// the stream: later agent output lands below it instead of pushing
-		// the images to the card bottom.
-		rep.InsertBlock(steerNote(text, len(images), feishu.ExtractFileRefs(msg)), imageKeys)
+		// the images to the card bottom. heading-1 sizes the receipt line
+		// deterministically (element text_size, not "#" syntax).
+		rep.InsertBlock(card.Block{
+			Note:   steerNote(text, len(images), feishu.ExtractFileRefs(msg)),
+			Images: imageKeys,
+			Size:   "heading-1",
+		})
 	}
 	return true
 }
@@ -995,7 +1000,7 @@ func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) string {
 	if len(extras) > 0 {
 		suffix = "（" + strings.Join(extras, "、") + "）"
 	}
-	note := "### ↩️ 收到新消息" + suffix + "，已并入当前处理"
+	note := "↩️ 收到新消息" + suffix + "，已并入当前处理"
 	if caption := steerCaption(text); caption != "" {
 		note += "\n\n" + caption
 	}

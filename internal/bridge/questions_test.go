@@ -30,6 +30,7 @@ type fakeFeishu struct {
 	replies       int
 	replyBody     []string
 	lastCard      map[string]any
+	kitCard       string // last full CardKit card pushed via UpdateCard
 	streamContent string
 	deletes       []string
 }
@@ -75,6 +76,7 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 					} `json:"card"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
+				f.kitCard = body.Card.Data
 				_ = json.Unmarshal([]byte(body.Card.Data), &f.lastCard)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
@@ -401,12 +403,13 @@ func waitDelete(t *testing.T, fake *fakeFeishu) []string {
 }
 
 // TestQuestionRecordFormat: an answered ask_user question is recorded as one
-// block for the streaming card of the running turn — question as a heading,
-// every option listed with the chosen ones marked, then the answer.
+// block for the streaming card of the running turn — question, every option
+// listed with the chosen ones marked, then the answer. Sizing comes from the
+// block element's text_size, not "#" syntax.
 func TestQuestionRecordFormat(t *testing.T) {
 	q := ask.Question{Header: "部署", Question: "选择方案？", Options: []ask.Option{{Label: "蓝绿"}, {Label: "滚动"}, {Label: "灰度"}}}
 	got := questionRecord(q, "蓝绿")
-	want := "\n\n### ❓ 部署：选择方案？\n\n- ☑️ 蓝绿\n- ☐ 滚动\n- ☐ 灰度\n✅ 回答：蓝绿\n\n"
+	want := "❓ 部署：选择方案？\n- ☑️ 蓝绿\n- ☐ 滚动\n- ☐ 灰度\n✅ 回答：蓝绿"
 	if got != want {
 		t.Fatalf("record = %q, want %q", got, want)
 	}
@@ -417,7 +420,7 @@ func TestQuestionRecordFormat(t *testing.T) {
 		t.Fatalf("multi-select record = %q", multi)
 	}
 	free := questionRecord(ask.Question{Question: "补充信息？"}, "直接回复的文本")
-	if !strings.Contains(free, "### ❓ 补充信息？") || !strings.Contains(free, "✅ 回答：直接回复的文本") {
+	if !strings.Contains(free, "❓ 补充信息？") || !strings.Contains(free, "✅ 回答：直接回复的文本") {
 		t.Fatalf("free-text record = %q", free)
 	}
 }
@@ -460,20 +463,20 @@ func TestAnsweredQuestionMergedIntoStreamingCard(t *testing.T) {
 		t.Fatalf("answered question card not deleted: %v (want %s)", deleted, p.cardID)
 	}
 
-	// The streaming card eventually carries the Q&A record after the agent
-	// text that was streamed before the question.
+	// The full-card block update eventually carries the Q&A record: question
+	// (heading-2 sized), the option list and the answer.
 	deadline := time.Now().Add(2 * time.Second)
 	var last string
 	for time.Now().Before(deadline) {
 		fake.mu.Lock()
-		last = fake.streamContent
+		last = fake.kitCard
 		fake.mu.Unlock()
-		if strings.Contains(last, "### ❓ 部署：选择方案？") && strings.Contains(last, "☑️ 蓝绿") && strings.Contains(last, "☐ 滚动") {
+		if strings.Contains(last, "❓ 部署：选择方案？") && strings.Contains(last, "☑️ 蓝绿") && strings.Contains(last, "☐ 滚动") {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !strings.Contains(last, "### ❓ 部署：选择方案？") || !strings.Contains(last, "☑️ 蓝绿") || !strings.Contains(last, "☐ 滚动") {
+	if !strings.Contains(last, "❓ 部署：选择方案？") || !strings.Contains(last, "✅ 回答：蓝绿") || !strings.Contains(last, `"text_size":"heading-2"`) {
 		t.Fatalf("streaming card missing Q&A record: %q", last)
 	}
 }

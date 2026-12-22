@@ -122,15 +122,14 @@ func (r *Reply) Append(delta string) {
 	r.mu.Unlock()
 }
 
-// InsertBlock pins a note plus width-fit images at the current end of the
-// stream: everything streamed so far stays above the block, and later output
-// lands in a new run below it — the block never drifts with the stream. The
-// full-card update runs outside the streaming lock after reserving the
-// sequence; CardKit applies updates in sequence order, so a content push
-// racing this one still lands last and wins.
-func (r *Reply) InsertBlock(note string, images []string) {
-	block := card.Block{Note: strings.TrimSpace(note), Images: images}
-	if block.Note == "" && len(block.Images) == 0 {
+// InsertBlock pins a block (receipt note + width-fit images) at the current
+// end of the stream: everything streamed so far stays above the block, and
+// later output lands in a new run below it — the block never drifts with the
+// stream. The full-card update runs outside the streaming lock after
+// reserving the sequence; CardKit applies updates in sequence order, so a
+// content push racing this one still lands last and wins.
+func (r *Reply) InsertBlock(block card.Block) {
+	if strings.TrimSpace(block.Note) == "" && len(block.Images) == 0 {
 		return
 	}
 	r.mu.Lock()
