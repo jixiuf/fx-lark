@@ -3,6 +3,8 @@ package bridge
 import (
 	"testing"
 	"time"
+
+	"fx-lark/internal/feishu"
 )
 
 // TestMaySteer locks the privilege rule for steering into a running turn:
@@ -41,15 +43,15 @@ func TestMaySteer(t *testing.T) {
 // falls through to a normal new turn without a pointless wait.
 func TestSteerRunningTurnNoTurn(t *testing.T) {
 	b, conv, _ := newTestBridge(t)
-	_ = b
 	conv.setReplyTarget("") // no prompt job in flight
 
 	oldTimeout, oldInterval := steerWaitTimeout, steerWaitInterval
 	steerWaitTimeout, steerWaitInterval = 200*time.Millisecond, 20*time.Millisecond
 	t.Cleanup(func() { steerWaitTimeout, steerWaitInterval = oldTimeout, oldInterval })
 
+	msg := &feishu.Message{MessageID: "om_steer", ChatID: "oc_1", ChatType: "p2p", MsgType: "text"}
 	start := time.Now()
-	if conv.steerRunningTurn("补充信息") {
+	if b.steerRunningTurn(conv, msg, "补充信息") {
 		t.Fatal("steer must fail without a running turn")
 	}
 	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
@@ -62,17 +64,29 @@ func TestSteerRunningTurnNoTurn(t *testing.T) {
 // accept input instead of falling through and opening a second card.
 func TestSteerRunningTurnWaitsForPrompt(t *testing.T) {
 	b, conv, _ := newTestBridge(t)
-	_ = b
 
 	oldTimeout, oldInterval := steerWaitTimeout, steerWaitInterval
 	steerWaitTimeout, steerWaitInterval = 150*time.Millisecond, 10*time.Millisecond
 	t.Cleanup(func() { steerWaitTimeout, steerWaitInterval = oldTimeout, oldInterval })
 
+	msg := &feishu.Message{MessageID: "om_steer", ChatID: "oc_1", ChatType: "p2p", MsgType: "text"}
 	start := time.Now()
-	if conv.steerRunningTurn("补充信息") {
+	if b.steerRunningTurn(conv, msg, "补充信息") {
 		t.Fatal("steer must fail when fx never activates (fake session has no process)")
 	}
 	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
 		t.Fatalf("steer gave up after %v, want it to wait out the prompt-preparation window", elapsed)
+	}
+}
+
+// TestSteerNote: the card receipt names merged attachments.
+func TestSteerNote(t *testing.T) {
+	got := steerNote("看这个报错", 1, []feishu.FileRef{{FileName: "logs.tar.gz"}})
+	want := "\n\n↩️ 收到新消息（图片 1 张、文件 logs.tar.gz），已并入当前处理：\n看这个报错\n\n"
+	if got != want {
+		t.Fatalf("note = %q, want %q", got, want)
+	}
+	if got := steerNote("纯文本", 0, nil); got != "\n\n↩️ 收到新消息，已并入当前处理：\n纯文本\n\n" {
+		t.Fatalf("text-only note = %q", got)
 	}
 }

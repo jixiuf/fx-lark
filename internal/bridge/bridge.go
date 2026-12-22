@@ -817,7 +817,6 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	// queue policy: steer it into the running turn (fx absorbs the new input
 	// mid-turn), interrupt the running turn, or queue behind it.
 	if conv.sess.Status().Busy {
-		textOnly := msg.MsgType == "text" && len(feishu.ExtractImageKeys(msg)) == 0 && len(feishu.ExtractFileRefs(msg)) == 0
 		// Steering forwards the message into the RUNNING turn, which keeps
 		// executing under its own capability plan. That must never hand the
 		// sender more privilege than they already hold, so the running plan
@@ -829,16 +828,18 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		// a wider, e.g. admin, turn would run beyond their own limits and
 		// falls back to queue/interrupt so the plan switch happens between
 		// turns. Exact key equality here would also block the common case of
-		// an admin replying inside a busy alarm-topic turn.
+		// an admin replying inside a busy alarm-topic turn. Text, images and
+		// files all steer: attachments are fetched like a normal turn's and
+		// ride along as ACP blocks.
 		runningCount, _ := conv.oldCount.Load().(int64)
-		steerEligible := textOnly && maySteer(plan.restrictionCount(), int(runningCount))
+		steerEligible := maySteer(plan.restrictionCount(), int(runningCount))
 		switch nextTurnAction(b.effectiveQueuePolicy(msg.ChatID), steerEligible, len(conv.jobs) == 0) {
 		case "steer":
 			conv.addSteered(msg.MessageID)
-			if conv.steerRunningTurn(text) {
+			if b.steerRunningTurn(conv, msg, text) {
 				return
 			}
-			// No running turn absorbed the text. Steer sends nothing to fx
+			// No running turn absorbed the input. Steer sends nothing to fx
 			// unless a turn is active, so fx will not run the text on its
 			// own: drop the marker and fall through to a normal new turn
 			// through the queue.
@@ -908,31 +909,75 @@ func maySteer(senderCount, runningCount int) bool {
 	return senderCount <= runningCount
 }
 
-// steerRunningTurn forwards text into the conversation's running turn and
-// surfaces it on the streaming card the user is watching. When the prompt is
-// still being prepared (no active fx turn yet) it waits briefly for fx to
-// accept steers. Returns false when no running turn absorbed the text.
-func (c *conversation) steerRunningTurn(text string) bool {
+// steerRunningTurn forwards the message into the conversation's running turn
+// and surfaces it on the streaming card the user is watching. When the prompt
+// is still being prepared (no active fx turn yet) it waits briefly for fx to
+// accept steers; images and files are fetched once a turn is actually there
+// and ride along as ACP blocks. Returns false when no running turn absorbed
+// the input.
+func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text string) bool {
+	if !b.waitSteerable(conv) {
+		return false
+	}
+	images := b.fetchMessageImages(context.Background(), msg.MessageID, feishu.ExtractImageKeys(msg))
+	files := b.fetchMessageFiles(context.Background(), b.conversationWorkspace(conv), msg.MessageID, feishu.ExtractFileRefs(msg))
+	if !conv.sess.Steer(text, images, files) {
+		// The turn ended while the attachments were being fetched.
+		return false
+	}
+	if rep := conv.activeRep.Load(); rep != nil {
+		// The trailing newline keeps later streamed output from running into
+		// the quoted message on the card.
+		rep.Append(steerNote(text, len(images), feishu.ExtractFileRefs(msg)))
+	}
+	return true
+}
+
+// waitSteerable reports whether a steer target is available now or appears
+// within steerWaitTimeout: building the streaming card, assembling the prompt
+// and (on a cold session) spawning the fx process all happen before fx marks
+// the turn active, and a message arriving in that window belongs to the turn
+// whose card the user is already watching — it should land on that card, not
+// open a new one.
+func (b *Bridge) waitSteerable(conv *conversation) bool {
+	if conv.sess.Status().Busy {
+		return true
+	}
 	deadline := time.Now().Add(steerWaitTimeout)
-	for {
-		if c.sess.Steer(text) {
-			// Surface the new message on the card the user is already
-			// watching; the turn absorbs it at its next step boundary. The
-			// trailing newline keeps later streamed output from running into
-			// the quoted message on the card.
-			if rep := c.activeRep.Load(); rep != nil {
-				rep.Append("\n\n↩️ 收到新消息，已并入当前处理：\n" + truncateRunes(text, 200) + "\n\n")
-			}
-			return true
-		}
+	for time.Now().Before(deadline) {
 		// Keep waiting only while a prompt is actually being prepared
 		// (replyTarget spans the whole processPrompt); once the worker moves
-		// on, the text becomes a new turn.
-		if c.replyTarget() == "" || time.Now().After(deadline) {
+		// on, the message becomes a new turn.
+		if conv.replyTarget() == "" {
 			return false
+		}
+		if conv.sess.Status().Busy {
+			return true
 		}
 		time.Sleep(steerWaitInterval)
 	}
+	return false
+}
+
+// steerNote renders the card receipt for a steered message, naming any image
+// and file attachments that were merged into the running turn.
+func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) string {
+	var extras []string
+	if imageCount > 0 {
+		extras = append(extras, fmt.Sprintf("图片 %d 张", imageCount))
+	}
+	if len(fileRefs) > 0 {
+		names := make([]string, 0, len(fileRefs))
+		for _, ref := range fileRefs {
+			names = append(names, truncateRunes(ref.FileName, 60))
+		}
+		extras = append(extras, "文件 "+strings.Join(names, "、"))
+	}
+	suffix := ""
+	if len(extras) > 0 {
+		suffix = "（" + strings.Join(extras, "、") + "）"
+	}
+	return "\n\n↩️ 收到新消息" + suffix + "，已并入当前处理：\n" + truncateRunes(text, 200) + "\n\n"
 }
 
 // enqueuePlanChange queues a capability-plan switch when the message sender's

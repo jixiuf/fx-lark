@@ -488,12 +488,14 @@ func (s *Session) Cancel() bool {
 	return true
 }
 
-// Steer forwards text into the running turn as an fx steering prompt
+// Steer forwards input into the running turn as an fx steering prompt
 // (session/prompt with _meta.fx.steer): fx queues it and the turn absorbs the
-// new input at its next step boundary. Fire-and-forget — fx answers the
-// steering request asynchronously, so a short-timeout reply is discarded.
+// new input at its next step boundary. Images and files ride along as the
+// same ACP blocks a normal prompt uses, so a busy turn can absorb image or
+// file replies too. Fire-and-forget — fx answers the steering request
+// asynchronously, so a short-timeout reply is discarded.
 // Returns false when the session is idle (no running turn to steer).
-func (s *Session) Steer(text string) bool {
+func (s *Session) Steer(text string, images []Image, files []File) bool {
 	s.turnMu.Lock()
 	turn := s.active
 	sessionID := s.sessionID
@@ -507,12 +509,13 @@ func (s *Session) Steer(text string) bool {
 	if p == nil {
 		return false
 	}
+	blocks := promptBlocks(text, images, files)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, _ = p.Request(ctx, "session/prompt", map[string]any{
 			"sessionId": sessionID,
-			"prompt":    []any{map[string]any{"type": "text", "text": text}},
+			"prompt":    blocks,
 			"_meta":     map[string]any{"fx": map[string]any{"steer": true}},
 		})
 	}()
