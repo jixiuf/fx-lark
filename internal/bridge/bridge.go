@@ -929,7 +929,8 @@ func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text 
 	if rep := conv.activeRep.Load(); rep != nil {
 		// The trailing newline keeps later streamed output from running into
 		// the quoted message on the card.
-		rep.Append(steerNote(text, imageKeys, feishu.ExtractFileRefs(msg)))
+		rep.Append(steerNote(text, len(images), feishu.ExtractFileRefs(msg)))
+		rep.AddImages(imageKeys)
 	}
 	return true
 }
@@ -960,14 +961,28 @@ func (b *Bridge) waitSteerable(conv *conversation) bool {
 	return false
 }
 
+// steerCaption trims the "[图片]"-style placeholders ParseContent writes for
+// media nodes — the real images render as card img elements — and drops the
+// boilerplate captions synthesized for attachment-only messages, which would
+// only repeat what the receipt line already says.
+func steerCaption(text string) string {
+	t := strings.ReplaceAll(text, "[图片]", "")
+	t = strings.ReplaceAll(t, "[媒体]", "")
+	t = strings.TrimSpace(t)
+	if t == "" || strings.HasPrefix(t, "用户发送了") || t == "你好" {
+		return ""
+	}
+	return truncateRunes(t, 200)
+}
+
 // steerNote renders the card receipt for a steered message: it names merged
-// attachments, quotes the text, and embeds the received images inline via the
-// markdown image syntax so the card shows what was merged without leaving the
-// card (schema 2.0 markdown renders message image keys).
-func steerNote(text string, imageKeys []string, fileRefs []feishu.FileRef) string {
+// attachments and quotes the message text. Images are not embedded here —
+// reply.AddImages renders them as width-fit img elements right after this
+// note.
+func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) string {
 	var extras []string
-	if len(imageKeys) > 0 {
-		extras = append(extras, fmt.Sprintf("图片 %d 张", len(imageKeys)))
+	if imageCount > 0 {
+		extras = append(extras, fmt.Sprintf("图片 %d 张", imageCount))
 	}
 	if len(fileRefs) > 0 {
 		names := make([]string, 0, len(fileRefs))
@@ -980,15 +995,11 @@ func steerNote(text string, imageKeys []string, fileRefs []feishu.FileRef) strin
 	if len(extras) > 0 {
 		suffix = "（" + strings.Join(extras, "、") + "）"
 	}
-	note := "\n\n↩️ 收到新消息" + suffix + "，已并入当前处理：\n" + truncateRunes(text, 200) + "\n\n"
-	for i, key := range imageKeys {
-		name := "图片"
-		if len(imageKeys) > 1 {
-			name = fmt.Sprintf("图片 %d", i+1)
-		}
-		note += "![" + name + "](" + key + ")\n\n"
+	note := "\n\n↩️ 收到新消息" + suffix + "，已并入当前处理"
+	if caption := steerCaption(text); caption != "" {
+		note += "：\n" + caption
 	}
-	return note
+	return note + "\n\n"
 }
 
 // enqueuePlanChange queues a capability-plan switch when the message sender's

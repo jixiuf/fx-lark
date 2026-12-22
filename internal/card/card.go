@@ -141,6 +141,49 @@ func titleForStatus(status string) string {
 	}
 }
 
+// AddImages inserts img elements after the content element of a built card.
+// scale_type fit_horizontal renders each image at the card's width with the
+// aspect ratio preserved and no cropping.
+func AddImages(cardMap map[string]any, keys []string) {
+	if cardMap == nil || len(keys) == 0 {
+		return
+	}
+	body, _ := cardMap["body"].(map[string]any)
+	elements, _ := body["elements"].([]any)
+	if len(elements) == 0 {
+		return
+	}
+	imgs := make([]any, 0, len(keys))
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		imgs = append(imgs, map[string]any{
+			"tag":        "img",
+			"img_key":    key,
+			"scale_type": "fit_horizontal",
+			"preview":    true,
+			"alt":        map[string]any{"tag": "plain_text", "content": "图片"},
+		})
+	}
+	if len(imgs) == 0 {
+		return
+	}
+	out := make([]any, 0, len(elements)+len(imgs))
+	inserted := false
+	for _, el := range elements {
+		out = append(out, el)
+		if m, ok := el.(map[string]any); ok && m["element_id"] == "content" && !inserted {
+			out = append(out, imgs...)
+			inserted = true
+		}
+	}
+	if !inserted {
+		out = append(out, imgs...)
+	}
+	body["elements"] = out
+}
+
 func headerTemplate(status string) string {
 	switch status {
 	case StatusDone:

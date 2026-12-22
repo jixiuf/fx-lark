@@ -114,6 +114,38 @@ func (r *Reply) Append(delta string) {
 	r.mu.Unlock()
 }
 
+// AddImages replaces the card with a version that carries the given images as
+// img elements (width-fit, aspect preserved) right after the content element.
+// Content streaming keeps pushing to that same element afterwards, so the
+// replacement is a one-shot full-card update between content pushes.
+func (r *Reply) AddImages(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	// Snapshot before taking streamMu: the streaming tick snapshots first and
+	// then locks streamMu, so acquiring in the reverse order here could
+	// deadlock.
+	text, cardID, failed := r.snapshot()
+	if failed || cardID == "" {
+		return
+	}
+	cardJSON := card.BuildCard(card.StatusRunning, card.RenderMarkdown(text), "", r.key, r.runID, true, 50, 1)
+	card.AddImages(cardJSON, keys)
+	// Reserve the sequence under the streaming lock so the tick cannot claim
+	// the same one, then run the update outside the lock: CardKit applies
+	// updates in sequence order, so a content push racing this update still
+	// lands last and wins.
+	r.streamMu.Lock()
+	seq := r.seq + 1
+	r.seq = seq
+	r.streamMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := r.client.UpdateCard(ctx, cardID, cardJSON, seq); err != nil {
+		r.logf("card image elements update failed: %v", err)
+	}
+}
+
 func (r *Reply) snapshot() (string, string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
