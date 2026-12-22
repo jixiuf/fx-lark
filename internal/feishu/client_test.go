@@ -87,8 +87,8 @@ func TestClientCardAndReplyFlow(t *testing.T) {
 	if merged.Children[0].MsgType != "text" || merged.Children[1].MsgType != "image" {
 		t.Fatalf("merge children = %+v", merged.Children)
 	}
-	if err := c.PutCardContent(ctx, cardID, "hi", 2); err != nil {
-		t.Fatalf("PutCardContent: %v", err)
+	if err := c.PutElementContent(ctx, cardID, "content", "hi", 2); err != nil {
+		t.Fatalf("PutElementContent: %v", err)
 	}
 	if err := c.CloseCardStreaming(ctx, cardID, "hi", 3); err != nil {
 		t.Fatalf("CloseCardStreaming: %v", err)

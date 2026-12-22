@@ -618,9 +618,10 @@ func (c *Client) ReplyCardInThread(ctx context.Context, messageID, cardID string
 	return c.reply(ctx, messageID, "interactive", string(content), true)
 }
 
-// PutCardContent pushes the full streaming text of a CardKit card's content element.
-func (c *Client) PutCardContent(ctx context.Context, cardID, text string, seq int) error {
-	path := "/open-apis/cardkit/v1/cards/" + url.PathEscape(cardID) + "/elements/content/content"
+// PutElementContent pushes the full streaming text of one CardKit card
+// markdown element (element ids: "content", "content_2", …).
+func (c *Client) PutElementContent(ctx context.Context, cardID, elementID, text string, seq int) error {
+	path := "/open-apis/cardkit/v1/cards/" + url.PathEscape(cardID) + "/elements/" + url.PathEscape(elementID) + "/content"
 	body := map[string]any{
 		"content":  text,
 		"sequence": seq,

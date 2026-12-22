@@ -927,10 +927,10 @@ func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text 
 		return false
 	}
 	if rep := conv.activeRep.Load(); rep != nil {
-		// The trailing newline keeps later streamed output from running into
-		// the quoted message on the card.
-		rep.Append(steerNote(text, len(images), feishu.ExtractFileRefs(msg)))
-		rep.AddImages(imageKeys)
+		// The note and the images form a fixed block at the current end of
+		// the stream: later agent output lands below it instead of pushing
+		// the images to the card bottom.
+		rep.InsertBlock(steerNote(text, len(images), feishu.ExtractFileRefs(msg)), imageKeys)
 	}
 	return true
 }

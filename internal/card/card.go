@@ -2,7 +2,10 @@
 // used by both CardKit streaming cards and regular interactive replies.
 package card
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 const (
 	StatusRunning = "running"
@@ -14,72 +17,143 @@ const (
 const StopAction = "fx_lark_stop"
 const waitingText = "正在回复…"
 
+// Block is a fixed segment pinned inside the streamed card: a receipt note
+// and/or images that must stay at their insertion position while later
+// streamed text keeps appending below them.
+type Block struct {
+	Note   string
+	Images []string
+}
+
 // BuildCard returns a schema 2.0 card. When streaming is true and status is
 // running the card is marked streaming_mode so CardKit prints content as it
 // is pushed.
 func BuildCard(status, body, note, key, runID string, streaming bool, printFrequencyMs, printStep int) map[string]any {
-	running := status == StatusRunning
-	body = strings.TrimSpace(body)
-	note = normalizeNote(note)
+	return BuildRunCard(status, note, []string{body}, nil, key, runID, streaming, printFrequencyMs, printStep)
+}
 
-	elements := make([]any, 0, 2)
-	if running {
-		if body == "" {
-			body = waitingText
+// elementID names the streaming content elements: the first run streams into
+// "content", later runs (below inserted blocks) stream into "content_2" and so
+// on. Each id stays within CardKit's 20-char letters/digits/underscores rule.
+func ElementID(run int) string {
+	if run == 0 {
+		return "content"
+	}
+	return fmt.Sprintf("content_%d", run+1)
+}
+
+// blockElements renders one block: the receipt note markdown followed by
+// width-fit img elements (scale_type fit_horizontal shows each image at the
+// card's width with the aspect ratio preserved and no cropping).
+func blockElements(b Block) []any {
+	var out []any
+	if note := strings.TrimSpace(b.Note); note != "" {
+		out = append(out, map[string]any{"tag": "markdown", "content": note})
+	}
+	for _, key := range b.Images {
+		if key == "" {
+			continue
 		}
-		elements = append(elements, map[string]any{
-			"tag":        "markdown",
-			"content":    body,
-			"element_id": "content",
+		out = append(out, map[string]any{
+			"tag":        "img",
+			"img_key":    key,
+			"scale_type": "fit_horizontal",
+			"preview":    true,
+			"alt":        map[string]any{"tag": "plain_text", "content": "图片"},
 		})
-		if key != "" {
-			elements = append(elements, map[string]any{
-				"tag":  "button",
-				"type": "danger",
-				"text": map[string]any{"tag": "plain_text", "content": "停止"},
+	}
+	return out
+}
+
+func mdElement(id, content string) map[string]any {
+	el := map[string]any{"tag": "markdown", "content": content}
+	if id != "" {
+		el["element_id"] = id
+	}
+	return el
+}
+
+func stopButton(key, runID string) map[string]any {
+	return map[string]any{
+		"tag":  "button",
+		"type": "danger",
+		"text": map[string]any{"tag": "plain_text", "content": "停止"},
+		"value": map[string]any{
+			"action": StopAction,
+			"key":    key,
+			"runId":  runID,
+		},
+		"behaviors": []any{
+			map[string]any{
+				"type": "callback",
 				"value": map[string]any{
 					"action": StopAction,
 					"key":    key,
 					"runId":  runID,
 				},
-				"behaviors": []any{
-					map[string]any{
-						"type": "callback",
-						"value": map[string]any{
-							"action": StopAction,
-							"key":    key,
-							"runId":  runID,
-						},
-					},
-				},
-			})
+			},
+		},
+	}
+}
+
+// BuildRunCard builds a schema 2.0 card from streamed text runs separated by
+// fixed blocks: runs[i] renders into element ElementID(i) and blocks[i] sits
+// between runs[i] and runs[i+1]. A single run without blocks reproduces the
+// historical BuildCard layout. Failed and stopped cards collapse back to one
+// element (note first, blocks dropped): the error text is the message.
+func BuildRunCard(status, note string, runs []string, blocks []Block, key, runID string, streaming bool, printFrequencyMs, printStep int) map[string]any {
+	running := status == StatusRunning
+	if len(runs) == 0 {
+		runs = []string{""}
+	}
+
+	var elements []any
+	switch {
+	case running:
+		for i, run := range runs {
+			content := strings.TrimSpace(run)
+			if i == 0 && content == "" {
+				if len(blocks) == 0 {
+					content = waitingText
+				} else {
+					content = " "
+				}
+			}
+			elements = append(elements, mdElement(ElementID(i), content))
+			if i < len(blocks) {
+				elements = append(elements, blockElements(blocks[i])...)
+			}
 		}
-	} else if status == StatusDone {
-		if body == "" {
-			body = " "
+		if key != "" {
+			elements = append(elements, stopButton(key, runID))
 		}
-		elements = append(elements, map[string]any{
-			"tag":        "markdown",
-			"content":    body,
-			"element_id": "content",
-		})
-	} else {
-		parts := make([]string, 0, 2)
+	case status == StatusDone:
+		for i, run := range runs {
+			content := strings.TrimSpace(run)
+			if content == "" {
+				content = " "
+			}
+			elements = append(elements, mdElement(ElementID(i), content))
+			if i < len(blocks) {
+				elements = append(elements, blockElements(blocks[i])...)
+			}
+		}
 		if note != "" {
-			parts = append(parts, note)
+			elements = append(elements, mdElement("", note))
 		}
-		if body != "" {
-			parts = append(parts, body)
+	default:
+		var parts []string
+		if note != "" {
+			parts = append(parts, normalizeNote(note))
+		}
+		if flat := strings.TrimSpace(strings.Join(runs, "\n\n")); flat != "" {
+			parts = append(parts, flat)
 		}
 		content := strings.Join(parts, "\n\n")
 		if content == "" {
 			content = " "
 		}
-		elements = append(elements, map[string]any{
-			"tag":        "markdown",
-			"content":    content,
-			"element_id": "content",
-		})
+		elements = append(elements, mdElement("content", content))
 	}
 
 	if printFrequencyMs < 20 {
@@ -139,49 +213,6 @@ func titleForStatus(status string) string {
 	default:
 		return "回复中"
 	}
-}
-
-// AddImages inserts img elements after the content element of a built card.
-// scale_type fit_horizontal renders each image at the card's width with the
-// aspect ratio preserved and no cropping.
-func AddImages(cardMap map[string]any, keys []string) {
-	if cardMap == nil || len(keys) == 0 {
-		return
-	}
-	body, _ := cardMap["body"].(map[string]any)
-	elements, _ := body["elements"].([]any)
-	if len(elements) == 0 {
-		return
-	}
-	imgs := make([]any, 0, len(keys))
-	for _, key := range keys {
-		if key == "" {
-			continue
-		}
-		imgs = append(imgs, map[string]any{
-			"tag":        "img",
-			"img_key":    key,
-			"scale_type": "fit_horizontal",
-			"preview":    true,
-			"alt":        map[string]any{"tag": "plain_text", "content": "图片"},
-		})
-	}
-	if len(imgs) == 0 {
-		return
-	}
-	out := make([]any, 0, len(elements)+len(imgs))
-	inserted := false
-	for _, el := range elements {
-		out = append(out, el)
-		if m, ok := el.(map[string]any); ok && m["element_id"] == "content" && !inserted {
-			out = append(out, imgs...)
-			inserted = true
-		}
-	}
-	if !inserted {
-		out = append(out, imgs...)
-	}
-	body["elements"] = out
 }
 
 func headerTemplate(status string) string {

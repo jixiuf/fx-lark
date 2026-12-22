@@ -22,15 +22,20 @@ type Reply struct {
 	inThread  bool
 	logf      func(format string, args ...any)
 
-	mu          sync.Mutex
-	text        strings.Builder
+	mu sync.Mutex
+	// runs holds the streamed text; blocks[i] is a fixed segment (receipt
+	// note + images) rendered between runs[i] and runs[i+1]. With no block
+	// inserted there is exactly one run, matching the original single-element
+	// card.
+	runs        []strings.Builder
+	blocks      []card.Block
 	cardID      string
 	sentMsgID   string
 	startFailed bool
 
 	streamMu sync.Mutex
 	seq      int
-	lastSent string
+	lastSent map[string]string // element id -> last pushed markdown
 
 	tickCtx    context.Context
 	tickCancel context.CancelFunc
@@ -50,6 +55,8 @@ func New(client *feishu.Client, replyTo, key, runID string, streaming bool, inTh
 		streaming: streaming,
 		inThread:  inThread,
 		logf:      logf,
+		runs:      []strings.Builder{{}},
+		lastSent:  map[string]string{},
 	}
 }
 
@@ -104,37 +111,38 @@ func (r *Reply) markStartFailed(err error) {
 	r.mu.Unlock()
 }
 
-// Append adds streamed assistant text deltas.
+// Append adds streamed assistant text deltas to the last run: above any
+// inserted block while none exists, below the newest one afterwards.
 func (r *Reply) Append(delta string) {
 	if delta == "" {
 		return
 	}
 	r.mu.Lock()
-	r.text.WriteString(delta)
+	r.runs[len(r.runs)-1].WriteString(delta)
 	r.mu.Unlock()
 }
 
-// AddImages replaces the card with a version that carries the given images as
-// img elements (width-fit, aspect preserved) right after the content element.
-// Content streaming keeps pushing to that same element afterwards, so the
-// replacement is a one-shot full-card update between content pushes.
-func (r *Reply) AddImages(keys []string) {
-	if len(keys) == 0 {
+// InsertBlock pins a note plus width-fit images at the current end of the
+// stream: everything streamed so far stays above the block, and later output
+// lands in a new run below it — the block never drifts with the stream. The
+// full-card update runs outside the streaming lock after reserving the
+// sequence; CardKit applies updates in sequence order, so a content push
+// racing this one still lands last and wins.
+func (r *Reply) InsertBlock(note string, images []string) {
+	block := card.Block{Note: strings.TrimSpace(note), Images: images}
+	if block.Note == "" && len(block.Images) == 0 {
 		return
 	}
-	// Snapshot before taking streamMu: the streaming tick snapshots first and
-	// then locks streamMu, so acquiring in the reverse order here could
-	// deadlock.
-	text, cardID, failed := r.snapshot()
+	r.mu.Lock()
+	r.blocks = append(r.blocks, block)
+	r.runs = append(r.runs, strings.Builder{})
+	r.mu.Unlock()
+
+	text, cardID, failed := r.snapshotRuns()
 	if failed || cardID == "" {
 		return
 	}
-	cardJSON := card.BuildCard(card.StatusRunning, card.RenderMarkdown(text), "", r.key, r.runID, true, 50, 1)
-	card.AddImages(cardJSON, keys)
-	// Reserve the sequence under the streaming lock so the tick cannot claim
-	// the same one, then run the update outside the lock: CardKit applies
-	// updates in sequence order, so a content push racing this update still
-	// lands last and wins.
+	cardJSON := r.buildCard(card.StatusRunning, "", text)
 	r.streamMu.Lock()
 	seq := r.seq + 1
 	r.seq = seq
@@ -142,14 +150,38 @@ func (r *Reply) AddImages(keys []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := r.client.UpdateCard(ctx, cardID, cardJSON, seq); err != nil {
-		r.logf("card image elements update failed: %v", err)
+		r.logf("card block update failed: %v", err)
 	}
 }
 
-func (r *Reply) snapshot() (string, string, bool) {
+// snapshotRuns copies the streamed text per run.
+func (r *Reply) snapshotRuns() ([]string, string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.text.String(), r.cardID, r.startFailed
+	runs := make([]string, len(r.runs))
+	for i := range r.runs {
+		runs[i] = r.runs[i].String()
+	}
+	return runs, r.cardID, r.startFailed
+}
+
+// flatten joins the runs for text-only consumers (sent-text memory, summary,
+// final-text length comparison).
+func (r *Reply) flatten() string {
+	runs, _, _ := r.snapshotRuns()
+	return strings.Join(runs, "\n\n")
+}
+
+// buildCard assembles the card for the current runs/blocks layout.
+func (r *Reply) buildCard(status, note string, runs []string) map[string]any {
+	rendered := make([]string, len(runs))
+	for i, run := range runs {
+		rendered[i] = card.RenderMarkdown(run)
+	}
+	r.mu.Lock()
+	blocks := append([]card.Block(nil), r.blocks...)
+	r.mu.Unlock()
+	return card.BuildRunCard(status, note, rendered, blocks, r.key, r.runID, r.streaming, 50, 1)
 }
 
 func (r *Reply) tick() {
@@ -161,25 +193,26 @@ func (r *Reply) tick() {
 		case <-r.tickCtx.Done():
 			return
 		case <-ticker.C:
-			text, cardID, failed := r.snapshot()
-			if failed || cardID == "" || text == "" {
+			runs, cardID, failed := r.snapshotRuns()
+			if failed || cardID == "" {
 				continue
 			}
-			rendered := card.RenderMarkdown(text)
 			r.streamMu.Lock()
-			if rendered == r.lastSent {
-				r.streamMu.Unlock()
-				continue
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			seq := r.seq + 1
-			err := r.client.PutCardContent(ctx, cardID, rendered, seq)
-			cancel()
-			if err != nil {
-				r.logf("cardkit content update failed: %v", err)
-			} else {
+			for i, run := range runs {
+				rendered := card.RenderMarkdown(run)
+				if rendered == "" || rendered == r.lastSent[card.ElementID(i)] {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				seq := r.seq + 1
+				err := r.client.PutElementContent(ctx, cardID, card.ElementID(i), rendered, seq)
+				cancel()
+				if err != nil {
+					r.logf("cardkit content update failed: %v", err)
+					continue
+				}
 				r.seq = seq
-				r.lastSent = rendered
+				r.lastSent[card.ElementID(i)] = rendered
 			}
 			r.streamMu.Unlock()
 		}
@@ -189,15 +222,21 @@ func (r *Reply) tick() {
 // Finish closes the reply with the final text and status. status is one of
 // card.StatusDone, card.StatusStopped or card.StatusFailed.
 func (r *Reply) Finish(ctx context.Context, finalText, status, note string) {
-	text, cardID, startFailed := r.snapshot()
+	text := r.flatten()
 	if finalText != "" && (strings.TrimSpace(text) == "" || len(finalText) >= len(text)) {
+		// The final text wins outright: drop the block layout so the reply is
+		// one clean element.
 		r.mu.Lock()
-		r.text.Reset()
-		r.text.WriteString(finalText)
+		r.runs = []strings.Builder{{}}
+		r.runs[0].WriteString(finalText)
+		r.blocks = nil
 		r.mu.Unlock()
 		text = finalText
 	}
 	if strings.TrimSpace(text) == "" && status == card.StatusDone {
+		r.mu.Lock()
+		r.runs[0].WriteString("（无内容）")
+		r.mu.Unlock()
 		text = "（无内容）"
 	}
 	r.mu.Lock()
@@ -220,33 +259,42 @@ func (r *Reply) Finish(ctx context.Context, finalText, status, note string) {
 		}
 	}
 
+	runs, cardID, startFailed := r.snapshotRuns()
 	if r.streaming && cardID != "" && !startFailed {
-		if r.finishStreaming(ctx, cardID, text, status, note) {
+		if r.finishStreaming(ctx, cardID, runs, status, note) {
 			return
 		}
 	}
 	r.finishPlain(ctx, text, status, note)
 }
 
-func (r *Reply) finishStreaming(ctx context.Context, cardID, text, status, note string) bool {
+func (r *Reply) finishStreaming(ctx context.Context, cardID string, runs []string, status, note string) bool {
 	r.streamMu.Lock()
-	defer r.streamMu.Unlock()
 
-	rendered := card.RenderMarkdown(text)
-	if rendered != "" && rendered != r.lastSent {
+	// Push every run's final content once more so nothing buffered is lost.
+	pushed := true
+	for i, run := range runs {
+		rendered := card.RenderMarkdown(run)
+		if rendered == "" || rendered == r.lastSent[card.ElementID(i)] {
+			continue
+		}
 		finalCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		seq := r.seq + 1
-		err := r.client.PutCardContent(finalCtx, cardID, rendered, seq)
+		err := r.client.PutElementContent(finalCtx, cardID, card.ElementID(i), rendered, seq)
 		cancel()
 		if err != nil {
 			r.logf("cardkit final content failed: %v", err)
-			if r.lastSent == "" {
-				return false
+			if r.lastSent[card.ElementID(i)] == "" {
+				pushed = false
 			}
-		} else {
-			r.seq = seq
-			r.lastSent = rendered
+			continue
 		}
+		r.seq = seq
+		r.lastSent[card.ElementID(i)] = rendered
+	}
+	r.streamMu.Unlock()
+	if !pushed {
+		return false
 	}
 
 	// Let clients finish printing buffered characters before switching off
@@ -256,22 +304,28 @@ func (r *Reply) finishStreaming(ctx context.Context, cardID, text, status, note 
 	case <-ctx.Done():
 	}
 
-	summary := strings.Join(strings.Fields(firstRunes(text, 50)), " ")
+	summary := strings.Join(strings.Fields(firstRunes(r.flatten(), 50)), " ")
 	if summary == "" {
 		summary = "fx"
 	}
 	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	r.streamMu.Lock()
 	r.seq++
-	err := r.client.CloseCardStreaming(closeCtx, cardID, summary, r.seq)
+	seq := r.seq
+	r.streamMu.Unlock()
+	err := r.client.CloseCardStreaming(closeCtx, cardID, summary, seq)
 	cancel()
 	if err != nil {
 		r.logf("cardkit close streaming failed: %v", err)
 	}
 
-	finalCard := card.BuildCard(status, card.RenderMarkdown(text), note, r.key, r.runID, false, 50, 1)
+	finalCard := r.buildCard(status, note, runs)
 	updateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	r.streamMu.Lock()
 	r.seq++
-	err = r.client.UpdateCard(updateCtx, cardID, finalCard, r.seq)
+	seq = r.seq
+	r.streamMu.Unlock()
+	err = r.client.UpdateCard(updateCtx, cardID, finalCard, seq)
 	cancel()
 	if err != nil {
 		r.logf("cardkit final card update failed: %v", err)
@@ -280,7 +334,8 @@ func (r *Reply) finishStreaming(ctx context.Context, cardID, text, status, note 
 }
 
 func (r *Reply) finishPlain(ctx context.Context, text, status, note string) {
-	finalCard := card.BuildCard(status, card.RenderMarkdown(text), note, r.key, r.runID, false, 50, 1)
+	runs, _, _ := r.snapshotRuns()
+	finalCard := r.buildCard(status, note, runs)
 	encoded, err := json.Marshal(finalCard)
 	if err == nil {
 		replyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)

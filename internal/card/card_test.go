@@ -36,34 +36,35 @@ func TestDoneCardTitleAndContent(t *testing.T) {
 	}
 }
 
-// TestAddImages: img elements (width-fit, aspect preserved) are inserted right
-// after the content element, keeping the stop button and content streaming
-// intact.
-func TestAddImages(t *testing.T) {
-	c := BuildCard(StatusRunning, "已有正文", "", "p2p:ou_1", "run1", true, 50, 1)
-	AddImages(c, []string{"img_v2_a", "img_v2_b", ""})
-	body := c["body"].(map[string]any)
-	elements := body["elements"].([]any)
-	if len(elements) != 4 { // content + 2 images + stop button
-		raw, _ := json.Marshal(elements)
-		t.Fatalf("elements = %s", raw)
+// TestBuildRunCardBlocks: a block (receipt note + width-fit images) sits
+// between its surrounding runs; the second run streams into "content_2" and
+// the stop button stays last. Failed cards collapse to one element and drop
+// blocks — the error text is the message.
+func TestBuildRunCardBlocks(t *testing.T) {
+	blocks := []Block{{Note: "↩️ 收到新消息", Images: []string{"img_v2_a", "img_v2_b"}}}
+	c := BuildRunCard(StatusRunning, "", []string{"已有正文", "补充说明"}, blocks, "p2p:ou_1", "run1", true, 50, 1)
+	raw, _ := json.Marshal(c["body"].(map[string]any)["elements"].([]any))
+	s := string(raw)
+	for _, want := range []string{
+		`"element_id":"content"`, `"content":"已有正文"`,
+		`"content":"↩️ 收到新消息"`,
+		`"img_key":"img_v2_a"`, `"scale_type":"fit_horizontal"`, `"img_key":"img_v2_b"`,
+		`"element_id":"content_2"`, `"content":"补充说明"`,
+		`"content":"停止"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("elements missing %s: %s", want, s)
+		}
 	}
-	first, _ := elements[0].(map[string]any)
-	if first["element_id"] != "content" {
-		t.Fatalf("first element = %v, want content", first)
+
+	// Failed cards drop the block layout and lead with the error note.
+	c = BuildRunCard(StatusFailed, "处理失败：boom", []string{"第一段", "第二段"}, blocks, "", "run1", false, 50, 1)
+	els := c["body"].(map[string]any)["elements"].([]any)
+	if len(els) != 1 {
+		raw, _ := json.Marshal(els)
+		t.Fatalf("failed card elements = %s", raw)
 	}
-	img, _ := elements[1].(map[string]any)
-	if img["img_key"] != "img_v2_a" || img["scale_type"] != "fit_horizontal" || img["preview"] != true {
-		t.Fatalf("img element = %v", img)
-	}
-	last, _ := elements[3].(map[string]any)
-	if last["tag"] != "button" {
-		t.Fatalf("last element = %v, want the stop button", last)
-	}
-	// Empty keys change nothing.
-	AddImages(c, nil)
-	AddImages(c, []string{""})
-	if len(body["elements"].([]any)) != 4 {
-		t.Fatal("empty/blank keys must not add elements")
+	if m := els[0].(map[string]any); !strings.Contains(m["content"].(string), "处理失败：boom") || !strings.Contains(m["content"].(string), "第一段") {
+		t.Fatalf("failed card content = %v", m["content"])
 	}
 }
