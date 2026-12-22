@@ -919,7 +919,8 @@ func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text 
 	if !b.waitSteerable(conv) {
 		return false
 	}
-	images := b.fetchMessageImages(context.Background(), msg.MessageID, feishu.ExtractImageKeys(msg))
+	imageKeys := feishu.ExtractImageKeys(msg)
+	images := b.fetchMessageImages(context.Background(), msg.MessageID, imageKeys)
 	files := b.fetchMessageFiles(context.Background(), b.conversationWorkspace(conv), msg.MessageID, feishu.ExtractFileRefs(msg))
 	if !conv.sess.Steer(text, images, files) {
 		// The turn ended while the attachments were being fetched.
@@ -928,7 +929,7 @@ func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text 
 	if rep := conv.activeRep.Load(); rep != nil {
 		// The trailing newline keeps later streamed output from running into
 		// the quoted message on the card.
-		rep.Append(steerNote(text, len(images), feishu.ExtractFileRefs(msg)))
+		rep.Append(steerNote(text, imageKeys, feishu.ExtractFileRefs(msg)))
 	}
 	return true
 }
@@ -959,12 +960,14 @@ func (b *Bridge) waitSteerable(conv *conversation) bool {
 	return false
 }
 
-// steerNote renders the card receipt for a steered message, naming any image
-// and file attachments that were merged into the running turn.
-func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) string {
+// steerNote renders the card receipt for a steered message: it names merged
+// attachments, quotes the text, and embeds the received images inline via the
+// markdown image syntax so the card shows what was merged without leaving the
+// card (schema 2.0 markdown renders message image keys).
+func steerNote(text string, imageKeys []string, fileRefs []feishu.FileRef) string {
 	var extras []string
-	if imageCount > 0 {
-		extras = append(extras, fmt.Sprintf("图片 %d 张", imageCount))
+	if len(imageKeys) > 0 {
+		extras = append(extras, fmt.Sprintf("图片 %d 张", len(imageKeys)))
 	}
 	if len(fileRefs) > 0 {
 		names := make([]string, 0, len(fileRefs))
@@ -977,7 +980,15 @@ func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) string {
 	if len(extras) > 0 {
 		suffix = "（" + strings.Join(extras, "、") + "）"
 	}
-	return "\n\n↩️ 收到新消息" + suffix + "，已并入当前处理：\n" + truncateRunes(text, 200) + "\n\n"
+	note := "\n\n↩️ 收到新消息" + suffix + "，已并入当前处理：\n" + truncateRunes(text, 200) + "\n\n"
+	for i, key := range imageKeys {
+		name := "图片"
+		if len(imageKeys) > 1 {
+			name = fmt.Sprintf("图片 %d", i+1)
+		}
+		note += "![" + name + "](" + key + ")\n\n"
+	}
+	return note
 }
 
 // enqueuePlanChange queues a capability-plan switch when the message sender's
