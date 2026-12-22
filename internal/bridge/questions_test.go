@@ -401,14 +401,24 @@ func waitDelete(t *testing.T, fake *fakeFeishu) []string {
 }
 
 // TestQuestionRecordFormat: an answered ask_user question is recorded as one
-// compact block (question then answer) for the streaming card of the running
-// turn.
+// block for the streaming card of the running turn — question as a heading,
+// every option listed with the chosen ones marked, then the answer.
 func TestQuestionRecordFormat(t *testing.T) {
-	if got := questionRecord(ask.Question{Question: "部署方式？"}, "蓝绿"); got != "\n\n❓ 部署方式？\n✅ 蓝绿\n\n" {
-		t.Fatalf("record = %q", got)
+	q := ask.Question{Header: "部署", Question: "选择方案？", Options: []ask.Option{{Label: "蓝绿"}, {Label: "滚动"}, {Label: "灰度"}}}
+	got := questionRecord(q, "蓝绿")
+	want := "\n\n### ❓ 部署：选择方案？\n\n- ☑️ 蓝绿\n- ☐ 滚动\n- ☐ 灰度\n✅ 回答：蓝绿\n\n"
+	if got != want {
+		t.Fatalf("record = %q, want %q", got, want)
 	}
-	if got := questionRecord(ask.Question{Header: "发布", Question: "部署方式？"}, "蓝绿"); got != "\n\n❓ 发布：部署方式？\n✅ 蓝绿\n\n" {
-		t.Fatalf("record with header = %q", got)
+	// Multi-select marks every chosen option; free-text answers list all
+	// options unmarked.
+	multi := questionRecord(q, "蓝绿、灰度")
+	if !strings.Contains(multi, "- ☑️ 蓝绿") || !strings.Contains(multi, "- ☐ 滚动") || !strings.Contains(multi, "- ☑️ 灰度") {
+		t.Fatalf("multi-select record = %q", multi)
+	}
+	free := questionRecord(ask.Question{Question: "补充信息？"}, "直接回复的文本")
+	if !strings.Contains(free, "### ❓ 补充信息？") || !strings.Contains(free, "✅ 回答：直接回复的文本") {
+		t.Fatalf("free-text record = %q", free)
 	}
 }
 
@@ -458,12 +468,12 @@ func TestAnsweredQuestionMergedIntoStreamingCard(t *testing.T) {
 		fake.mu.Lock()
 		last = fake.streamContent
 		fake.mu.Unlock()
-		if strings.Contains(last, "❓ 部署：选择方案？") && strings.Contains(last, "✅ 蓝绿") {
+		if strings.Contains(last, "### ❓ 部署：选择方案？") && strings.Contains(last, "☑️ 蓝绿") && strings.Contains(last, "☐ 滚动") {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !strings.Contains(last, "❓ 部署：选择方案？") || !strings.Contains(last, "✅ 蓝绿") {
+	if !strings.Contains(last, "### ❓ 部署：选择方案？") || !strings.Contains(last, "☑️ 蓝绿") || !strings.Contains(last, "☐ 滚动") {
 		t.Fatalf("streaming card missing Q&A record: %q", last)
 	}
 }

@@ -427,13 +427,49 @@ func (b *Bridge) resolvePendingWithCard(p *pendingQuestion, answer string, cance
 
 // questionRecord renders the answered question as one block for the streaming
 // card of the running turn: the card then carries the whole Q&A history
-// instead of the trail of separate question cards.
+// instead of the trail of separate question cards. The question renders as a
+// heading so it stands out from the surrounding agent output, every option is
+// listed and the chosen ones are marked — the answer alone would hide what
+// the question was even asking about.
 func questionRecord(q ask.Question, answer string) string {
 	question := strings.TrimSpace(q.Question)
 	if strings.TrimSpace(q.Header) != "" {
 		question = strings.TrimSpace(q.Header) + "：" + question
 	}
-	return "\n\n❓ " + truncateRunes(question, 300) + "\n✅ " + truncateRunes(strings.TrimSpace(answer), 500) + "\n\n"
+	var b strings.Builder
+	b.WriteString("\n\n### ❓ ")
+	b.WriteString(truncateRunes(question, 300))
+	b.WriteString("\n")
+	// The answer joins selected labels with "、" (selectedAnswer), so the
+	// chosen options follow from splitting it back apart — this marks the
+	// right options for both single-select (button click) and multi-select
+	// (submit) answers, without depending on the pending question's state.
+	var chosen []string
+	for _, a := range strings.Split(answer, "、") {
+		if trimmed := strings.TrimSpace(a); trimmed != "" {
+			chosen = append(chosen, trimmed)
+		}
+	}
+	isChosen := func(label string) bool {
+		for _, a := range chosen {
+			if a == label {
+				return true
+			}
+		}
+		return false
+	}
+	for _, opt := range q.Options {
+		mark := "☐"
+		if isChosen(opt.Label) {
+			mark = "☑️"
+		}
+		b.WriteString("\n- ")
+		b.WriteString(mark + " " + truncateRunes(opt.Label, 100))
+	}
+	b.WriteString("\n✅ 回答：")
+	b.WriteString(truncateRunes(strings.TrimSpace(answer), 500))
+	b.WriteString("\n\n")
+	return b.String()
 }
 
 // recordAnsweredQuestion appends the answered question onto the streaming card
