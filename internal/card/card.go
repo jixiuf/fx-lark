@@ -70,11 +70,12 @@ func blockElements(b Block) []any {
 			continue
 		}
 		inner = append(inner, map[string]any{
-			"tag":        "img",
-			"img_key":    key,
-			"scale_type": "fit_horizontal",
-			"preview":    true,
-			"alt":        map[string]any{"tag": "plain_text", "content": "图片"},
+			"tag":           "img",
+			"img_key":       key,
+			"scale_type":    "fit_horizontal",
+			"compact_width": true,
+			"preview":       true,
+			"alt":           map[string]any{"tag": "plain_text", "content": "图片"},
 		})
 	}
 	if len(inner) == 0 {

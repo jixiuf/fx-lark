@@ -63,7 +63,7 @@ func TestBuildRunCardBlocks(t *testing.T) {
 	inner, _ := json.Marshal(column["elements"].([]any))
 	for _, want := range []string{
 		`"content":"↩️ 收到新消息"`, `"img_key":"img_v2_a"`,
-		`"scale_type":"fit_horizontal"`, `"img_key":"img_v2_b"`,
+		`"scale_type":"fit_horizontal"`, `"compact_width":true`, `"img_key":"img_v2_b"`,
 	} {
 		if !strings.Contains(string(inner), want) {
 			t.Fatalf("column elements missing %s: %s", want, inner)
