@@ -33,9 +33,11 @@ type Reply struct {
 	sentMsgID   string
 	startFailed bool
 
-	streamMu sync.Mutex
-	seq      int
-	lastSent map[string]string // element id -> last pushed markdown
+	streamMu     sync.Mutex
+	seq          int
+	lastSent     map[string]string // element id -> last pushed markdown
+	allSent      string            // last full-card content push (streaming-closed fallback)
+	streamClosed bool              // CardKit closed streaming; push full cards instead
 
 	tickCtx    context.Context
 	tickCancel context.CancelFunc
@@ -148,9 +150,59 @@ func (r *Reply) InsertBlock(block card.Block) {
 	r.streamMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := r.client.UpdateCard(ctx, cardID, cardJSON, seq); err != nil {
+	if err := r.client.UpdateCard(ctx, cardID, cardJSON, seq); err == nil {
+		return
+	} else {
 		r.logf("card block update failed: %v", err)
 	}
+	if len(block.Images) == 0 {
+		r.rollbackBlock()
+		return
+	}
+	// Retry without the images: CardKit rejected the img element ("img mode
+	// is not supported" in some containers) — the grey receipt block alone is
+	// the requested placeholder form.
+	r.mu.Lock()
+	r.blocks[len(r.blocks)-1].Images = nil
+	r.mu.Unlock()
+	text, _, _ = r.snapshotRuns()
+	cardJSON = r.buildCard(card.StatusRunning, "", text)
+	r.streamMu.Lock()
+	seq = r.seq + 1
+	r.seq = seq
+	r.streamMu.Unlock()
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer retryCancel()
+	if err := r.client.UpdateCard(retryCtx, cardID, cardJSON, seq); err != nil {
+		r.logf("card block update without images failed: %v", err)
+		r.rollbackBlock()
+	}
+}
+
+// rollbackBlock undoes the newest block insertion: the note and body return
+// into the stream as plain text (the receipt stays visible, inline) and the
+// runs merge back, keeping all pushes on the pre-block element.
+func (r *Reply) rollbackBlock() {
+	r.mu.Lock()
+	if len(r.blocks) == 0 || len(r.runs) < 2 {
+		r.mu.Unlock()
+		return
+	}
+	block := r.blocks[len(r.blocks)-1]
+	r.blocks = r.blocks[:len(r.blocks)-1]
+	tail := r.runs[len(r.runs)-1].String()
+	r.runs = r.runs[:len(r.runs)-1]
+	head := &r.runs[len(r.runs)-1]
+	if note := strings.TrimSpace(block.Note); note != "" {
+		head.WriteString("\n\n" + note)
+	}
+	if body := strings.TrimSpace(block.Body); body != "" {
+		head.WriteString("\n\n" + body)
+	}
+	head.WriteString("\n\n" + tail)
+	r.mu.Unlock()
+	// The merged text differs from what the card shows, so the next tick
+	// pushes it to "content" again without any lastSent cleanup.
 }
 
 // snapshotRuns copies the streamed text per run.
@@ -197,6 +249,14 @@ func (r *Reply) tick() {
 				continue
 			}
 			r.streamMu.Lock()
+			if r.streamClosed {
+				// CardKit closed streaming for this card (timeout): content
+				// pushes are refused, so keep the card current with full-card
+				// updates instead.
+				r.pushRunsUpdateLocked(cardID, runs, "cardkit live update failed")
+				r.streamMu.Unlock()
+				continue
+			}
 			for i, run := range runs {
 				rendered := card.RenderMarkdown(run)
 				if rendered == "" || rendered == r.lastSent[card.ElementID(i)] {
@@ -208,6 +268,12 @@ func (r *Reply) tick() {
 				cancel()
 				if err != nil {
 					r.logf("cardkit content update failed: %v", err)
+					// A closed or timed-out stream refuses every element
+					// push; switch this card to full-card updates.
+					if strings.Contains(err.Error(), "300309") || strings.Contains(err.Error(), "200850") {
+						r.streamClosed = true
+						r.pushRunsUpdateLocked(cardID, runs, "cardkit live update failed")
+					}
 					continue
 				}
 				r.seq = seq
@@ -216,6 +282,33 @@ func (r *Reply) tick() {
 			r.streamMu.Unlock()
 		}
 	}
+}
+
+// pushRunsUpdateLocked replaces the whole card with the current runs and
+// blocks. Caller holds streamMu; used when element pushes are refused
+// (streaming closed) so content still renders for the rest of the turn.
+func (r *Reply) pushRunsUpdateLocked(cardID string, runs []string, logCtx string) {
+	rendered := make([]string, len(runs))
+	for i, run := range runs {
+		rendered[i] = card.RenderMarkdown(run)
+	}
+	joined := strings.Join(rendered, "\n\n")
+	if joined == r.allSent {
+		return
+	}
+	r.mu.Lock()
+	blocks := append([]card.Block(nil), r.blocks...)
+	r.mu.Unlock()
+	cardJSON := card.BuildRunCard(card.StatusRunning, "", rendered, blocks, r.key, r.runID, false, 50, 1)
+	seq := r.seq + 1
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := r.client.UpdateCard(ctx, cardID, cardJSON, seq); err != nil {
+		r.logf(logCtx+": %v", err)
+		return
+	}
+	r.seq = seq
+	r.allSent = joined
 }
 
 // Finish closes the reply with the final text and status. status is one of
@@ -269,27 +362,34 @@ func (r *Reply) Finish(ctx context.Context, finalText, status, note string) {
 
 func (r *Reply) finishStreaming(ctx context.Context, cardID string, runs []string, status, note string) bool {
 	r.streamMu.Lock()
+	closed := r.streamClosed
 
 	// Push every run's final content once more so nothing buffered is lost.
 	pushed := true
-	for i, run := range runs {
-		rendered := card.RenderMarkdown(run)
-		if rendered == "" || rendered == r.lastSent[card.ElementID(i)] {
-			continue
-		}
-		finalCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		seq := r.seq + 1
-		err := r.client.PutElementContent(finalCtx, cardID, card.ElementID(i), rendered, seq)
-		cancel()
-		if err != nil {
-			r.logf("cardkit final content failed: %v", err)
-			if r.lastSent[card.ElementID(i)] == "" {
-				pushed = false
+	if !closed {
+		for i, run := range runs {
+			rendered := card.RenderMarkdown(run)
+			if rendered == "" || rendered == r.lastSent[card.ElementID(i)] {
+				continue
 			}
-			continue
+			finalCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			seq := r.seq + 1
+			err := r.client.PutElementContent(finalCtx, cardID, card.ElementID(i), rendered, seq)
+			cancel()
+			if err != nil {
+				r.logf("cardkit final content failed: %v", err)
+				if r.lastSent[card.ElementID(i)] == "" {
+					pushed = false
+				}
+				if strings.Contains(err.Error(), "300309") || strings.Contains(err.Error(), "200850") {
+					r.streamClosed = true
+					closed = true
+				}
+				continue
+			}
+			r.seq = seq
+			r.lastSent[card.ElementID(i)] = rendered
 		}
-		r.seq = seq
-		r.lastSent[card.ElementID(i)] = rendered
 	}
 	r.streamMu.Unlock()
 	if !pushed {
@@ -307,29 +407,71 @@ func (r *Reply) finishStreaming(ctx context.Context, cardID string, runs []strin
 	if summary == "" {
 		summary = "fx"
 	}
-	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if !closed {
+		closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		r.streamMu.Lock()
+		r.seq++
+		seq := r.seq
+		r.streamMu.Unlock()
+		err := r.client.CloseCardStreaming(closeCtx, cardID, summary, seq)
+		cancel()
+		if err != nil {
+			r.logf("cardkit close streaming failed: %v", err)
+		}
+	}
+
+	// The final full-card update also carries the block layout; if CardKit
+	// rejects it, retry once without blocks (notes flattened into the text) so
+	// the turn's content still renders instead of freezing on the card.
+	r.finishCardUpdate(ctx, cardID, r.buildCard(status, note, runs))
+	return true
+}
+
+// finishCardUpdate pushes the final card; when the update is rejected it
+// retries once without the block layout (notes flattened into the text) so
+// the turn's content still renders.
+func (r *Reply) finishCardUpdate(ctx context.Context, cardID string, finalCard map[string]any) {
+	updateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	r.streamMu.Lock()
 	r.seq++
 	seq := r.seq
 	r.streamMu.Unlock()
-	err := r.client.CloseCardStreaming(closeCtx, cardID, summary, seq)
+	err := r.client.UpdateCard(updateCtx, cardID, finalCard, seq)
 	cancel()
-	if err != nil {
-		r.logf("cardkit close streaming failed: %v", err)
+	if err == nil {
+		return
 	}
-
-	finalCard := r.buildCard(status, note, runs)
-	updateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	r.logf("cardkit final card update failed: %v", err)
+	plain := card.BuildRunCard(card.StatusDone, "", r.flattenWithNotes(), nil, r.key, r.runID, false, 50, 1)
 	r.streamMu.Lock()
 	r.seq++
 	seq = r.seq
 	r.streamMu.Unlock()
-	err = r.client.UpdateCard(updateCtx, cardID, finalCard, seq)
-	cancel()
-	if err != nil {
-		r.logf("cardkit final card update failed: %v", err)
+	plainCtx, plainCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer plainCancel()
+	if err := r.client.UpdateCard(plainCtx, cardID, plain, seq); err != nil {
+		r.logf("cardkit plain final card failed: %v", err)
 	}
-	return true
+}
+
+// flattenWithNotes joins the runs with each block's note and body as plain
+// text, for the no-block fallback card.
+func (r *Reply) flattenWithNotes() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for i, run := range r.runs {
+		out = append(out, run.String())
+		if i < len(r.blocks) {
+			if n := strings.TrimSpace(r.blocks[i].Note); n != "" {
+				out = append(out, n)
+			}
+			if bd := strings.TrimSpace(r.blocks[i].Body); bd != "" {
+				out = append(out, bd)
+			}
+		}
+	}
+	return out
 }
 
 func (r *Reply) finishPlain(ctx context.Context, text, status, note string) {

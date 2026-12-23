@@ -46,14 +46,15 @@ func ElementID(run int) string {
 	return fmt.Sprintf("content_%d", run+1)
 }
 
-// blockElements renders one block: note (sized via text_size), body and
-// width-fit images, all wrapped in a light-grey column so user-provided
-// content reads distinctly against the agent's plain white background.
-// scale_type fit_horizontal shows each image at the column's width with the
-// aspect ratio preserved and no cropping. The note element sets text_size
-// explicitly instead of relying on "#" heading syntax — element-level sizing
-// is deterministic in CardKit streaming cards.
+// blockElements renders one block: note (sized via text_size) and body in a
+// light-grey column so user-provided text reads distinctly against the agent's
+// plain white background, followed by the images as top-level elements —
+// CardKit rejects 通栏 img modes inside columns ("img mode is not supported"),
+// and the compact top-level img keeps the footprint small. scale_type
+// fit_horizontal + compact_width shows each image at max 278px width with the
+// aspect ratio preserved and no cropping.
 func blockElements(b Block) []any {
+	var out []any
 	var inner []any
 	if note := strings.TrimSpace(b.Note); note != "" {
 		el := map[string]any{"tag": "markdown", "content": note}
@@ -65,11 +66,26 @@ func blockElements(b Block) []any {
 	if body := strings.TrimSpace(b.Body); body != "" {
 		inner = append(inner, mdElement("", body))
 	}
+	if len(inner) > 0 {
+		out = append(out, map[string]any{
+			"tag":       "column_set",
+			"flex_mode": "none",
+			"columns": []any{map[string]any{
+				"tag":              "column",
+				"width":            "weighted",
+				"weight":           1,
+				"background_style": "grey",
+				"padding":          "8px",
+				"vertical_spacing": "4px",
+				"elements":         inner,
+			}},
+		})
+	}
 	for _, key := range b.Images {
 		if key == "" {
 			continue
 		}
-		inner = append(inner, map[string]any{
+		out = append(out, map[string]any{
 			"tag":           "img",
 			"img_key":       key,
 			"scale_type":    "fit_horizontal",
@@ -78,22 +94,7 @@ func blockElements(b Block) []any {
 			"alt":           map[string]any{"tag": "plain_text", "content": "图片"},
 		})
 	}
-	if len(inner) == 0 {
-		return nil
-	}
-	return []any{map[string]any{
-		"tag":       "column_set",
-		"flex_mode": "none",
-		"columns": []any{map[string]any{
-			"tag":              "column",
-			"width":            "weighted",
-			"weight":           1,
-			"background_style": "grey",
-			"padding":          "8px",
-			"vertical_spacing": "4px",
-			"elements":         inner,
-		}},
-	}}
+	return out
 }
 
 func mdElement(id, content string) map[string]any {

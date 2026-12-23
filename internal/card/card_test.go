@@ -36,16 +36,16 @@ func TestDoneCardTitleAndContent(t *testing.T) {
 	}
 }
 
-// TestBuildRunCardBlocks: a block (receipt note + width-fit images) sits
-// between its surrounding runs, wrapped in a light-grey column so user input
-// reads distinctly; the second run streams into "content_2" and the stop
-// button stays last. Failed cards collapse to one element and drop blocks —
-// the error text is the message.
+// TestBuildRunCardBlocks: a block sits between its surrounding runs — the
+// receipt note in a light-grey column, then the images as top-level compact
+// elements (CardKit rejects 通栏 img modes inside columns) — the second run
+// streams into "content_2" and the stop button stays last. Failed cards
+// collapse to one element and drop blocks — the error text is the message.
 func TestBuildRunCardBlocks(t *testing.T) {
 	blocks := []Block{{Note: "↩️ 收到新消息", Images: []string{"img_v2_a", "img_v2_b"}}}
 	c := BuildRunCard(StatusRunning, "", []string{"已有正文", "补充说明"}, blocks, "p2p:ou_1", "run1", true, 50, 1)
 	elements := c["body"].(map[string]any)["elements"].([]any)
-	if len(elements) != 4 { // content + block column_set + content_2 + stop button
+	if len(elements) != 6 { // content + grey column + 2 images + content_2 + stop button
 		raw, _ := json.Marshal(elements)
 		t.Fatalf("elements = %s", raw)
 	}
@@ -61,15 +61,17 @@ func TestBuildRunCardBlocks(t *testing.T) {
 		t.Fatalf("column background = %v, want grey", column["background_style"])
 	}
 	inner, _ := json.Marshal(column["elements"].([]any))
-	for _, want := range []string{
-		`"content":"↩️ 收到新消息"`, `"img_key":"img_v2_a"`,
-		`"scale_type":"fit_horizontal"`, `"compact_width":true`, `"img_key":"img_v2_b"`,
-	} {
-		if !strings.Contains(string(inner), want) {
-			t.Fatalf("column elements missing %s: %s", want, inner)
-		}
+	if !strings.Contains(string(inner), `"content":"↩️ 收到新消息"`) || strings.Contains(string(inner), "img_key") {
+		t.Fatalf("grey column should hold only the note, got %s", inner)
 	}
-	if last := elements[3].(map[string]any); last["tag"] != "button" {
+	img := elements[2].(map[string]any)
+	if img["img_key"] != "img_v2_a" || img["scale_type"] != "fit_horizontal" || img["compact_width"] != true {
+		t.Fatalf("img element = %v", img)
+	}
+	if el := elements[4].(map[string]any); el["element_id"] != "content_2" {
+		t.Fatalf("element[4] = %v, want content_2", el)
+	}
+	if last := elements[5].(map[string]any); last["tag"] != "button" {
 		t.Fatalf("last element = %v, want the stop button", last)
 	}
 
