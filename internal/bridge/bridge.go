@@ -786,9 +786,10 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	// the in-conversation order.
 	if root := msg.RootID; root != "" {
 		if busy := b.busyConvReplyingTo(msg.ChatID, root); busy != nil {
-			if pending := b.pendingForKey(busy.key); pending != nil {
-				b.resolvePending(pending, text, false, "", msg.SenderOpenID)
-				return
+			if pending := b.pendingForKey(busy.key); pending != nil && pending.acceptsText() {
+				if b.resolvePending(pending, text, false, "", msg.SenderOpenID) {
+					return
+				}
 			}
 			if b.steerInto(busy, msg, text, plan) {
 				return
@@ -833,13 +834,18 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 
 	// A text reply while a question card is pending answers that question
 	// instead of starting a new agent turn. It runs in the session that asked,
-	// so the sender's capability plan is not switched here.
-	if pending := b.pendingForKey(key); pending != nil {
+	// so the sender's capability plan is not switched here. Prompts that are
+	// answered by buttons alone (session gap) are skipped: the message then
+	// queues behind the prompt like any other input.
+	if pending := b.pendingForKey(key); pending != nil && pending.acceptsText() {
 		if text == "" {
 			return
 		}
-		b.resolvePending(pending, text, false, "", msg.SenderOpenID)
-		return
+		if b.resolvePending(pending, text, false, "", msg.SenderOpenID) {
+			return
+		}
+		// The prompt was resolved concurrently (card click racing this
+		// message): fall through so the text is not lost.
 	}
 
 	// Route the message into the busy conversation according to the chat's
@@ -1850,7 +1856,7 @@ func (b *Bridge) askSessionGap(ctx context.Context, conv *conversation, msg *fei
 			{Label: "继续当前会话", Description: "沿用现有上下文"},
 		},
 	}
-	answer, cancelled, err := b.askQuestionCard(ctx, conv.key, replyTo, question, 0, 1)
+	answer, cancelled, err := b.askQuestionCard(ctx, pendingKindGap, conv.key, replyTo, question, 0, 1)
 	if err != nil {
 		b.logger.Printf("[%s] session gap prompt failed: %v", conv.key, err)
 		return false

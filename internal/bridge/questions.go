@@ -26,6 +26,10 @@ type questionOutcome struct {
 const (
 	pendingKindAsk    = "ask"
 	pendingKindBypass = "bypass"
+	// pendingKindGap is the session-gap prompt. It only accepts card buttons:
+	// an unrelated text message arriving while the prompt is open (e.g. the
+	// message the user is forwarding) must not answer it.
+	pendingKindGap = "gap"
 )
 
 // Fixed bypass approval card options.
@@ -41,7 +45,7 @@ type pendingQuestion struct {
 	qi       int
 	total    int
 	question ask.Question
-	kind     string // pendingKindAsk or pendingKindBypass
+	kind     string // pendingKindAsk, pendingKindBypass or pendingKindGap
 
 	// Bypass request metadata; only set when kind == pendingKindBypass.
 	restriction string
@@ -101,6 +105,14 @@ func (b *Bridge) lookupPending(qid string) *pendingQuestion {
 	return b.pendingByID[qid]
 }
 
+// acceptsText reports whether a plain text message may answer this pending
+// question: ask_user questions yes, button-only prompts (session gap) no —
+// an unrelated message arriving while such a prompt is open must queue
+// behind it instead of silently choosing an option.
+func (p *pendingQuestion) acceptsText() bool {
+	return p.kind == pendingKindAsk
+}
+
 func (b *Bridge) pendingForKey(key string) *pendingQuestion {
 	b.qMu.Lock()
 	defer b.qMu.Unlock()
@@ -136,7 +148,7 @@ func (b *Bridge) handleAskTool(ctx context.Context, key string, rawArgs json.Raw
 
 	answers := make([]string, 0, len(args.Questions))
 	for i, q := range args.Questions {
-		answer, cancelled, err := b.askQuestionCard(ctx, key, replyTo, q, i, len(args.Questions))
+		answer, cancelled, err := b.askQuestionCard(ctx, pendingKindAsk, key, replyTo, q, i, len(args.Questions))
 		if err != nil {
 			return "", err
 		}
@@ -148,19 +160,20 @@ func (b *Bridge) handleAskTool(ctx context.Context, key string, rawArgs json.Raw
 	return ask.EncodeAnswers(args.Questions, answers), nil
 }
 
-// askQuestionCard renders one ask_user card and waits for a button click,
-// multi-select submit, or a text reply from the conversation. cancelled is
-// true when the card was cancelled or the wait timed out. The MCP tool adds
-// the feishuMCP capability gate on top; internal callers (session-gap prompt)
-// may ask without it.
-func (b *Bridge) askQuestionCard(ctx context.Context, key, replyTo string, q ask.Question, qi, total int) (answer string, cancelled bool, err error) {
+// askQuestionCard renders one question card and waits for a button click,
+// multi-select submit, or — for pendingKindAsk only — a text reply from the
+// conversation; the session-gap prompt (pendingKindGap) is answered by its
+// buttons alone. cancelled is true when the card was cancelled or the wait
+// timed out. The MCP tool adds the feishuMCP capability gate on top;
+// internal callers (session-gap prompt) may ask without it.
+func (b *Bridge) askQuestionCard(ctx context.Context, kind, key, replyTo string, q ask.Question, qi, total int) (answer string, cancelled bool, err error) {
 	p := &pendingQuestion{
 		qid:      mcphttp.RandomToken(),
 		key:      key,
 		qi:       qi,
 		total:    total,
 		question: q,
-		kind:     pendingKindAsk,
+		kind:     kind,
 		selected: make(map[int]bool),
 		ch:       make(chan questionOutcome, 1),
 	}

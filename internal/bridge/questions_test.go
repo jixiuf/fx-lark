@@ -503,3 +503,53 @@ func TestCancelledQuestionCardKept(t *testing.T) {
 		t.Fatalf("cancelled question card should not be deleted, got %v", deleted)
 	}
 }
+
+// TestSessionGapPromptIgnoresTextMessages: while the session-gap prompt is
+// open, an unrelated text message (e.g. the message the user is forwarding)
+// must not answer it — the prompt only takes its buttons, and the message
+// queues behind the running turn instead of starting a new one. This is the
+// regression behind "it asked about a new session, then started processing
+// before I answered, and the button said the question had ended".
+func TestSessionGapPromptIgnoresTextMessages(t *testing.T) {
+	b, conv, _ := newTestBridge(t)
+	conv.setReplyTarget("om_in")
+	conv.feishuMCP.Store(true)
+
+	question := ask.Question{Header: "新会话", Question: "距离上一条消息已超过 30 秒，是否开启新会话？",
+		Options: []ask.Option{{Label: "开启新会话"}, {Label: "继续当前会话"}}}
+	type outcome struct {
+		answer    string
+		cancelled bool
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		answer, cancelled, _ := b.askQuestionCard(context.Background(), pendingKindGap, conv.key, "om_in", question, 0, 1)
+		done <- outcome{answer: answer, cancelled: cancelled}
+	}()
+	p := waitPending(t, b, conv.key)
+	if p.acceptsText() {
+		t.Fatal("the session-gap prompt must not accept text answers")
+	}
+
+	// An unrelated text message arrives while the prompt is open: it must
+	// leave the prompt pending (no fx process is live, so the steer falls
+	// through and the message just queues).
+	b.handleMessage(&feishu.Message{
+		MessageID: "om_unrelated", ChatID: "oc_1", ChatType: "p2p",
+		SenderOpenID: "ou_1", MsgType: "text", Content: `{"text":"顺便看一下这个"}`,
+	})
+	if b.pendingForKey(conv.key) == nil {
+		t.Fatal("a text message resolved the session-gap prompt")
+	}
+
+	// The button still answers it.
+	b.handleQuestionCardAction(map[string]any{"action": card.ActionAnswer, "qid": p.qid, "oi": 0}, "ou_1")
+	select {
+	case out := <-done:
+		if out.answer != "开启新会话" || out.cancelled {
+			t.Fatalf("button answer = %+v", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("button did not resolve the session-gap prompt")
+	}
+}
