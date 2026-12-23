@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"fx-lark/internal/caps"
 	"fx-lark/internal/feishu"
 )
 
@@ -17,26 +18,32 @@ import (
 // replying inside such a busy turn must steer onto the running card instead
 // of opening a new one.
 func TestMaySteer(t *testing.T) {
+	unrestricted := capabilityPlan{mcpFilter: caps.Parse("all"), skillsFilter: caps.Parse("all")} // restrictionCount 0
+	paths := capabilityPlan{mcpFilter: caps.Parse("all"), skillsFilter: caps.Parse("all"), allowedPaths: []string{"~/code/"}}
+	domains := capabilityPlan{mcpFilter: caps.Parse("all"), skillsFilter: caps.Parse("all"), allowedDomains: []string{"example.com"}}
+	if unrestricted.restrictionCount() != 0 || paths.restrictionCount() != 1 || domains.restrictionCount() != 1 {
+		t.Fatal("fixture plans must have restriction counts 0/1/1")
+	}
 	cases := []struct {
-		name         string
-		senderCount  int
-		runningCount int
-		want         bool
+		name    string
+		sender  capabilityPlan
+		running capabilityPlan
+		want    bool
 	}{
 		// 回归场景：管理员回复告警 turn（普通计划带 allowedPaths 限制）。
-		{"admin into plain alarm turn", 0, 1, true},
+		{"admin into plain alarm turn", unrestricted, paths, true},
 		// 反向必须保持禁止：普通用户 steer 进管理员 turn 是提权。
-		{"plain user into admin turn", 1, 0, false},
+		{"plain user into admin turn", paths, unrestricted, false},
 		// 计划相同（例如普通用户互 Steer、告警消息互 Steer）。
-		{"equal plain plans", 1, 1, true},
+		{"equal plain plans", paths, paths, true},
+		// 同为一条限制但类别不同：count 相等不代表同样窄，必须拒绝。
+		{"differently shaped plain plans", paths, domains, false},
 		// 授予全部 bypass 的发送者与管理员同宽。
-		{"fully granted sender into plain turn", 0, 1, true},
-		// 部分授权的发送者 steer 进更宽的 turn 仍被拒绝。
-		{"partially granted into wider turn", 2, 1, false},
+		{"fully granted sender into plain turn", unrestricted, paths, true},
 	}
 	for _, tc := range cases {
-		if got := maySteer(tc.senderCount, tc.runningCount); got != tc.want {
-			t.Fatalf("%s: maySteer(%d,%d) = %v, want %v", tc.name, tc.senderCount, tc.runningCount, got, tc.want)
+		if got := maySteer(tc.sender, tc.running.Key()); got != tc.want {
+			t.Fatalf("%s: maySteer = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
@@ -47,10 +54,7 @@ func TestMaySteer(t *testing.T) {
 func TestSteerRunningTurnNoTurn(t *testing.T) {
 	b, conv, _ := newTestBridge(t)
 	conv.setReplyTarget("") // no prompt job in flight
-
-	oldTimeout, oldInterval := steerWaitTimeout, steerWaitInterval
-	steerWaitTimeout, steerWaitInterval = 200*time.Millisecond, 20*time.Millisecond
-	t.Cleanup(func() { steerWaitTimeout, steerWaitInterval = oldTimeout, oldInterval })
+	b.steerWait, b.steerPoll = 200*time.Millisecond, 20*time.Millisecond
 
 	msg := &feishu.Message{MessageID: "om_steer", ChatID: "oc_1", ChatType: "p2p", MsgType: "text"}
 	start := time.Now()
@@ -67,11 +71,7 @@ func TestSteerRunningTurnNoTurn(t *testing.T) {
 // accept input instead of falling through and opening a second card.
 func TestSteerRunningTurnWaitsForPrompt(t *testing.T) {
 	b, conv, _ := newTestBridge(t)
-
-	oldTimeout, oldInterval := steerWaitTimeout, steerWaitInterval
-	steerWaitTimeout, steerWaitInterval = 150*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { steerWaitTimeout, steerWaitInterval = oldTimeout, oldInterval })
-
+	b.steerWait, b.steerPoll = 150*time.Millisecond, 10*time.Millisecond
 	msg := &feishu.Message{MessageID: "om_steer", ChatID: "oc_1", ChatType: "p2p", MsgType: "text"}
 	start := time.Now()
 	if b.steerRunningTurn(conv, msg, "补充信息") {
@@ -126,10 +126,7 @@ func TestBusyConvReplyingTo(t *testing.T) {
 // marker is rolled back so the caller can fall through cleanly.
 func TestSteerIntoFallback(t *testing.T) {
 	b, conv, _ := newTestBridge(t)
-
-	oldTimeout, oldInterval := steerWaitTimeout, steerWaitInterval
-	steerWaitTimeout, steerWaitInterval = 120*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { steerWaitTimeout, steerWaitInterval = oldTimeout, oldInterval })
+	b.steerWait, b.steerPoll = 120*time.Millisecond, 10*time.Millisecond
 
 	msg := &feishu.Message{MessageID: "om_steer", ChatID: "oc_1", ChatType: "p2p", MsgType: "text"}
 	plan := b.planForMessage("oc_1", conv.key, "ou_1", false)

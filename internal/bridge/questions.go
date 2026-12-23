@@ -437,10 +437,10 @@ func questionRecord(q ask.Question, answer string) (note, body string) {
 		question = strings.TrimSpace(q.Header) + "：" + question
 	}
 	note = "❓ " + truncateRunes(question, 300)
-	// The answer joins selected labels with "、" (selectedAnswer), so the
-	// chosen options follow from splitting it back apart — this marks the
-	// right options for both single-select (button click) and multi-select
-	// (submit) answers, without depending on the pending question's state.
+	// Mark the chosen options. Single-select answers and card clicks carry
+	// one label, so an exact match is authoritative; only multi-select answers
+	// (labels joined with "、" by selectedAnswer) need the split fallback,
+	// which would mis-mark a label that itself contains "、".
 	var chosen []string
 	for _, a := range strings.Split(answer, "、") {
 		if trimmed := strings.TrimSpace(a); trimmed != "" {
@@ -448,6 +448,9 @@ func questionRecord(q ask.Question, answer string) (note, body string) {
 		}
 	}
 	isChosen := func(label string) bool {
+		if answer == label {
+			return true
+		}
 		for _, a := range chosen {
 			if a == label {
 				return true

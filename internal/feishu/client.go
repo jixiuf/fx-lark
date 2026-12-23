@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -695,12 +696,44 @@ func (c *Client) doAPIWithToken(ctx context.Context, method, path string, body a
 		return nil, fmt.Errorf("%s %s: parse response: %w", method, path, err)
 	}
 	if env.Code != 0 {
-		return nil, fmt.Errorf("%s %s: code=%d msg=%s", method, path, env.Code, env.Msg)
+		return nil, &APIError{Method: method, Path: path, Code: env.Code, Msg: env.Msg}
 	}
 	if len(env.Data) > 0 {
 		return env.Data, nil
 	}
 	return raw, nil
+}
+
+// APIError is a Feishu OpenAPI error envelope with its numeric code, so
+// callers branch on specific codes instead of matching message text.
+type APIError struct {
+	Method string
+	Path   string
+	Code   int
+	Msg    string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("%s %s: code=%d msg=%s", e.Method, e.Path, e.Code, e.Msg)
+}
+
+// Feishu CardKit error codes for a card whose streaming mode has ended:
+// 200850 is the client-side streaming timeout, 300309 the explicit refusal
+// of element pushes once the stream is closed.
+const (
+	codeStreamingTimeout = 200850
+	codeStreamingClosed  = 300309
+)
+
+// IsStreamingClosed reports whether err is CardKit refusing an element push
+// because the card's streaming mode ended. Callers then fall back to
+// full-card updates.
+func IsStreamingClosed(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.Code == codeStreamingTimeout || apiErr.Code == codeStreamingClosed
 }
 
 func (c *Client) postJSON(ctx context.Context, method, path string, body any, bearer string) ([]byte, error) {

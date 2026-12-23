@@ -148,12 +148,17 @@ func (c *conversation) replyTarget() string {
 
 // Bridge wires Feishu long-connection events to per-conversation fx ACP sessions.
 type Bridge struct {
-	cfg        *config.Config
-	feishu     *feishu.Client
-	store      *state.Store
-	logger     *log.Logger
-	debugf     func(string, ...any)
-	botOpenID  string
+	cfg       *config.Config
+	feishu    *feishu.Client
+	store     *state.Store
+	logger    *log.Logger
+	debugf    func(string, ...any)
+	botOpenID string
+	// steerWait bounds how long a steered message waits for the running
+	// prompt to start accepting steers (and the poll interval). Fields so
+	// tests can shorten them without racing other tests.
+	steerWait  time.Duration
+	steerPoll  time.Duration
 	mu         sync.Mutex
 	convs      map[string]*conversation
 	seen       map[string]int64
@@ -194,6 +199,8 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 		logger:       logger,
 		convs:        make(map[string]*conversation),
 		seen:         make(map[string]int64),
+		steerWait:    3 * time.Second,
+		steerPoll:    50 * time.Millisecond,
 		pendingByID:  make(map[string]*pendingQuestion),
 		pendingByKey: make(map[string]*pendingQuestion),
 		chatCache:    make(map[string]feishu.ChatInfo),
@@ -853,8 +860,8 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		// an admin replying inside a busy alarm-topic turn. Text, images and
 		// files all steer: attachments are fetched like a normal turn's and
 		// ride along as ACP blocks.
-		runningCount, _ := conv.oldCount.Load().(int64)
-		steerEligible := maySteer(plan.restrictionCount(), int(runningCount))
+		runningKey, _ := conv.planKey.Load().(string)
+		steerEligible := maySteer(plan, runningKey)
 		switch nextTurnAction(b.effectiveQueuePolicy(msg.ChatID), steerEligible, len(conv.jobs) == 0) {
 		case "steer":
 			conv.addSteered(msg.MessageID)
@@ -909,26 +916,18 @@ func (c *conversation) takeSteered() []string {
 	return ids
 }
 
-// steerWaitTimeout bounds how long a steered message waits for the running
-// prompt to start accepting steers. Building the streaming card, assembling
-// the prompt and (on a cold session) spawning the fx process all happen
-// before fx marks the turn active, and a message arriving in that window
-// belongs to the turn whose card the user is already watching — it should
-// land on that card, not open a new one. Vars so tests can shorten them.
-var (
-	steerWaitTimeout  = 3 * time.Second
-	steerWaitInterval = 50 * time.Millisecond
-)
-
-// maySteer reports whether a sender whose plan has senderCount restrictions
-// may steer into a turn running with runningCount restrictions. Steering
-// runs the text under the RUNNING plan, so that plan must be no wider than
-// the sender's own — otherwise the steered text would execute with
-// privileges beyond what the sender holds (e.g. a plain user steering into
-// an admin turn). The comparison mirrors the widening/narrowing decision in
-// applyCapabilities: fewer restrictions means a wider plan.
-func maySteer(senderCount, runningCount int) bool {
-	return senderCount <= runningCount
+// maySteer reports whether a sender may steer into a turn running under
+// runningKey. Steering runs the text under the RUNNING plan, so that plan
+// must never be wider than the sender's own. An unrestricted sender — admin
+// or fully bypass-granted, restrictionCount 0 — may steer into any turn since
+// every plan is no wider than theirs; their text then runs under the running
+// turn's limits. Every other sender must match the running plan exactly:
+// restrictionCount only counts restriction categories, so two differently
+// shaped plans (paths vs domains) compare equal without being equally narrow,
+// which would let a plain user steer into a turn whose limits differ from
+// their own.
+func maySteer(sender capabilityPlan, runningKey string) bool {
+	return sender.restrictionCount() == 0 || sender.Key() == runningKey
 }
 
 // busyConvReplyingTo finds a conversation of the chat whose worker is
@@ -953,8 +952,8 @@ func (b *Bridge) busyConvReplyingTo(chatID, rootID string) *conversation {
 // steer and the privilege rule allows it; it never interrupts or queues —
 // those fall back to the message's own conversation via the caller.
 func (b *Bridge) steerInto(conv *conversation, msg *feishu.Message, text string, plan capabilityPlan) bool {
-	runningCount, _ := conv.oldCount.Load().(int64)
-	if !maySteer(plan.restrictionCount(), int(runningCount)) {
+	runningKey, _ := conv.planKey.Load().(string)
+	if !maySteer(plan, runningKey) {
 		return false
 	}
 	if nextTurnAction(b.effectiveQueuePolicy(conv.chatID), true, len(conv.jobs) == 0) != "steer" {
@@ -1002,16 +1001,16 @@ func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text 
 }
 
 // waitSteerable reports whether a steer target is available now or appears
-// within steerWaitTimeout: building the streaming card, assembling the prompt
-// and (on a cold session) spawning the fx process all happen before fx marks
-// the turn active, and a message arriving in that window belongs to the turn
+// within b.steerWait: building the streaming card, assembling the prompt and
+// (on a cold session) spawning the fx process all happen before fx marks the
+// turn active, and a message arriving in that window belongs to the turn
 // whose card the user is already watching — it should land on that card, not
 // open a new one.
 func (b *Bridge) waitSteerable(conv *conversation) bool {
 	if conv.sess.Status().Busy {
 		return true
 	}
-	deadline := time.Now().Add(steerWaitTimeout)
+	deadline := time.Now().Add(b.steerWait)
 	for time.Now().Before(deadline) {
 		// Keep waiting only while a prompt is actually being prepared
 		// (replyTarget spans the whole processPrompt); once the worker moves
@@ -1022,7 +1021,7 @@ func (b *Bridge) waitSteerable(conv *conversation) bool {
 		if conv.sess.Status().Busy {
 			return true
 		}
-		time.Sleep(steerWaitInterval)
+		time.Sleep(b.steerPoll)
 	}
 	return false
 }
