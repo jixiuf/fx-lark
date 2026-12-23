@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"fx-lark/internal/caps"
+	"fx-lark/internal/card"
 	"fx-lark/internal/feishu"
+	"fx-lark/internal/reply"
 )
 
 // TestMaySteer locks the privilege rule for steering into a running turn:
@@ -171,5 +173,54 @@ func TestCrossConvReplyResolvesPending(t *testing.T) {
 	}
 	if deleted := waitDelete(t, fake); len(deleted) == 0 {
 		t.Fatal("answered question card should be deleted")
+	}
+}
+
+// TestInsertBlockSwitchesToFullCardUpdates: once a block layout is committed
+// CardKit does not register the new trailing element as a push target, so
+// text streamed after the block must reach the card through full-card
+// updates — never through an element push to "content_2". This is the
+// regression behind "the card froze after my reply was merged".
+func TestInsertBlockSwitchesToFullCardUpdates(t *testing.T) {
+	b, conv, fake := newTestBridge(t)
+
+	rep := reply.New(b.feishu, "om_in", conv.key, "run_block", true, false, t.Logf)
+	rep.Start(context.Background())
+	conv.activeRep.Store(rep)
+	rep.Append("第一段输出")
+
+	rep.InsertBlock(card.Block{Note: "↩️ 收到新消息，已并入当前处理", Body: "不错", Size: "heading-1"})
+	rep.Append("第二段输出")
+
+	// The full-card update eventually carries text streamed AFTER the block.
+	deadline := time.Now().Add(2 * time.Second)
+	var last string
+	for time.Now().Before(deadline) {
+		fake.mu.Lock()
+		last = fake.kitCard
+		fake.mu.Unlock()
+		if strings.Contains(last, "第二段输出") && strings.Contains(last, "↩️ 收到新消息") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(last, "第二段输出") {
+		t.Fatalf("post-block text never reached the card via full-card update: %q", last)
+	}
+	if !strings.Contains(last, "↩️ 收到新消息") {
+		t.Fatalf("block receipt missing from the full-card update: %q", last)
+	}
+	// The receipt sits above the text streamed after it.
+	if strings.Index(last, "↩️ 收到新消息") > strings.Index(last, "第二段输出") {
+		t.Fatalf("block must stay above the text streamed after it: %q", last)
+	}
+	// No element push may target the trailing element: CardKit rejects it.
+	fake.mu.Lock()
+	pushes := append([]string(nil), fake.elementPushes...)
+	fake.mu.Unlock()
+	for _, id := range pushes {
+		if id != "content" {
+			t.Fatalf("element push targeted %q; after a block only full-card updates may carry text", id)
+		}
 	}
 }

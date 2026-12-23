@@ -34,11 +34,16 @@ type Reply struct {
 	sentMsgID   string
 	startFailed bool
 
-	streamMu     sync.Mutex
-	seq          int
-	lastSent     map[string]string // element id -> last pushed markdown
-	allSent      string            // last full-card content push (streaming-closed fallback)
-	streamClosed bool              // CardKit closed streaming; push full cards instead
+	streamMu sync.Mutex
+	seq      int
+	lastSent map[string]string // element id -> last pushed markdown
+	allSent  string            // last full-card content push (full-card mode)
+	// fullCard switches the card from per-element streaming pushes to
+	// full-card updates. Set when CardKit refuses element pushes (streaming
+	// closed) or when a block layout was committed: CardKit does not register
+	// elements added by an update as push targets ("not find elementID"), so
+	// the multi-element layout can only be kept current as a whole.
+	fullCard bool
 
 	tickCtx    context.Context
 	tickCancel context.CancelFunc
@@ -125,16 +130,14 @@ func (r *Reply) Append(delta string) {
 	r.mu.Unlock()
 }
 
-// InsertBlock pins a block (receipt note + width-fit images) at the current
-// end of the stream: everything streamed so far stays above the block, and
-// later output lands in a new run below it — the block never drifts with the
-// stream. The layout is pushed first and only committed to the stream state
-// once CardKit accepted it, so a rejected update never leaves the stream
-// split around an element the card does not have. Sequence numbers are
-// reserved under the streaming lock; CardKit applies updates in sequence
-// order, so a content push racing this one still lands last and wins.
+// InsertBlock pins a block (receipt note + body) at the current end of the
+// stream: everything streamed so far stays above the block, and later output
+// lands below it — the block never drifts with the stream. The layout is
+// pushed first and only committed to the stream state once CardKit accepted
+// it; a rejected update keeps the receipt inline in the stream instead.
+// Committing switches the card to full-card updates (see fullCard).
 func (r *Reply) InsertBlock(block card.Block) {
-	if strings.TrimSpace(block.Note) == "" && len(block.Images) == 0 {
+	if strings.TrimSpace(block.Note) == "" && strings.TrimSpace(block.Body) == "" {
 		return
 	}
 	runs, cardID, failed := r.snapshotRuns()
@@ -146,21 +149,11 @@ func (r *Reply) InsertBlock(block card.Block) {
 	r.mu.Unlock()
 
 	if r.pushLayout(cardID, runs, blocks) {
-		r.commitBlocks(blocks)
+		r.commitBlocks(blocks, strings.Join(runs, "\n\n"))
 		return
 	}
-	if len(block.Images) > 0 {
-		// Retry without the images: CardKit rejected the img element ("img
-		// mode is not supported" in some containers) — the grey receipt block
-		// alone is the placeholder form.
-		blocks[len(blocks)-1] = card.Block{Note: block.Note, Body: block.Body, Size: block.Size}
-		if r.pushLayout(cardID, runs, blocks) {
-			r.commitBlocks(blocks)
-			return
-		}
-	}
-	// Neither layout was accepted: keep the receipt inline in the stream so
-	// it stays visible and every later push targets the existing element.
+	// The layout was rejected: keep the receipt inline so it stays visible
+	// and every later push targets the existing element.
 	r.Append("\n\n" + strings.TrimSpace(block.Note))
 	if body := strings.TrimSpace(block.Body); body != "" {
 		r.Append("\n\n" + body)
@@ -168,10 +161,12 @@ func (r *Reply) InsertBlock(block card.Block) {
 	r.Append("\n\n")
 }
 
-// pushLayout pushes a running card for the given runs and blocks and reports
-// whether CardKit accepted it.
+// pushLayout pushes a running card for the given runs and blocks (as a
+// non-streaming card: full-card mode) and reports whether CardKit accepted
+// it. The sequence is reserved under the streaming lock and only advanced on
+// success, so a concurrent element push keeps its ordering.
 func (r *Reply) pushLayout(cardID string, runs []string, blocks []card.Block) bool {
-	cardJSON := buildRunCard(card.StatusRunning, "", runs, blocks, r.key, r.runID, r.streaming)
+	cardJSON := buildRunCard(card.StatusRunning, "", runs, blocks, r.key, r.runID, false)
 	r.streamMu.Lock()
 	seq := r.seq + 1
 	r.streamMu.Unlock()
@@ -188,12 +183,17 @@ func (r *Reply) pushLayout(cardID string, runs []string, blocks []card.Block) bo
 }
 
 // commitBlocks makes the pushed layout the stream state: later Append calls
-// land in the new trailing run, below the block.
-func (r *Reply) commitBlocks(blocks []card.Block) {
+// land in the new trailing run, below the block, and the card moves to
+// full-card updates because the new element is not a push target.
+func (r *Reply) commitBlocks(blocks []card.Block, joined string) {
 	r.mu.Lock()
 	r.blocks = blocks
 	r.runs = append(r.runs, &strings.Builder{})
 	r.mu.Unlock()
+	r.streamMu.Lock()
+	r.fullCard = true
+	r.allSent = joined
+	r.streamMu.Unlock()
 }
 
 // snapshotRuns copies the streamed text per run.
@@ -245,7 +245,7 @@ func (r *Reply) tick() {
 				continue
 			}
 			r.streamMu.Lock()
-			if r.streamClosed {
+			if r.fullCard {
 				// CardKit closed streaming for this card (timeout): content
 				// pushes are refused, so keep the card current with full-card
 				// updates instead.
@@ -267,7 +267,7 @@ func (r *Reply) tick() {
 					// A closed or timed-out stream refuses every element
 					// push; switch this card to full-card updates.
 					if feishu.IsStreamingClosed(err) {
-						r.streamClosed = true
+						r.fullCard = true
 						r.pushRunsUpdateLocked(cardID, runs, "cardkit live update failed")
 					}
 					continue
@@ -351,7 +351,7 @@ func (r *Reply) Finish(ctx context.Context, finalText, status, note string) {
 
 func (r *Reply) finishStreaming(ctx context.Context, cardID string, runs []string, status, note string) bool {
 	r.streamMu.Lock()
-	closed := r.streamClosed
+	closed := r.fullCard
 
 	// Push every run's final content once more so nothing buffered is lost.
 	pushed := true
@@ -371,7 +371,7 @@ func (r *Reply) finishStreaming(ctx context.Context, cardID string, runs []strin
 					pushed = false
 				}
 				if feishu.IsStreamingClosed(err) {
-					r.streamClosed = true
+					r.fullCard = true
 					closed = true
 				}
 				continue

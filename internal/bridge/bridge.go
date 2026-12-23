@@ -977,24 +977,23 @@ func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text 
 	if !b.waitSteerable(conv) {
 		return false
 	}
-	imageKeys := feishu.ExtractImageKeys(msg)
-	images := b.fetchMessageImages(context.Background(), msg.MessageID, imageKeys)
+	images := b.fetchMessageImages(context.Background(), msg.MessageID, feishu.ExtractImageKeys(msg))
 	files := b.fetchMessageFiles(context.Background(), b.conversationWorkspace(conv), msg.MessageID, feishu.ExtractFileRefs(msg))
 	if !conv.sess.Steer(text, images, files) {
 		// The turn ended while the attachments were being fetched.
 		return false
 	}
 	if rep := conv.activeRep.Load(); rep != nil {
-		// The note and the images form a fixed block at the current end of
-		// the stream: later agent output lands below it instead of pushing
-		// the images to the card bottom. Only the receipt heading is sized
-		// up (heading-1); the caption stays at body size.
+		// The note and caption form a fixed block at the current end of the
+		// stream: later agent output lands below it instead of pushing it to
+		// the card bottom. Only the receipt heading is sized up (heading-1);
+		// the caption stays at body size. Images are not rendered on the card
+		// (CardKit rejects img elements here) — the heading names the count.
 		heading, caption := steerNote(text, len(images), feishu.ExtractFileRefs(msg))
 		rep.InsertBlock(card.Block{
-			Note:   heading,
-			Body:   caption,
-			Images: imageKeys,
-			Size:   "heading-1",
+			Note: heading,
+			Body: caption,
+			Size: "heading-1",
 		})
 	}
 	return true

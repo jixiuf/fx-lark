@@ -36,16 +36,15 @@ func TestDoneCardTitleAndContent(t *testing.T) {
 	}
 }
 
-// TestBuildRunCardBlocks: a block sits between its surrounding runs — the
-// receipt note in a light-grey column, then the images as top-level compact
-// elements (CardKit rejects 通栏 img modes inside columns) — the second run
-// streams into "content_2" and the stop button stays last. Failed cards
-// collapse to one element and drop blocks — the error text is the message.
+// TestBuildRunCardBlocks: a block sits between its surrounding runs as one
+// light-grey column holding the receipt note and body; the second run renders
+// into "content_2" and the stop button stays last. Failed cards collapse to
+// one element and drop blocks — the error text is the message.
 func TestBuildRunCardBlocks(t *testing.T) {
-	blocks := []Block{{Note: "↩️ 收到新消息", Images: []string{"img_v2_a", "img_v2_b"}}}
+	blocks := []Block{{Note: "↩️ 收到新消息", Body: "看这个报错", Size: "heading-1"}}
 	c := BuildRunCard(StatusRunning, "", []string{"已有正文", "补充说明"}, blocks, "p2p:ou_1", "run1", true, 50, 1)
 	elements := c["body"].(map[string]any)["elements"].([]any)
-	if len(elements) != 6 { // content + grey column + 2 images + content_2 + stop button
+	if len(elements) != 4 { // content + grey column + content_2 + stop button
 		raw, _ := json.Marshal(elements)
 		t.Fatalf("elements = %s", raw)
 	}
@@ -60,19 +59,29 @@ func TestBuildRunCardBlocks(t *testing.T) {
 	if column["background_style"] != "grey" {
 		t.Fatalf("column background = %v, want grey", column["background_style"])
 	}
-	inner, _ := json.Marshal(column["elements"].([]any))
-	if !strings.Contains(string(inner), `"content":"↩️ 收到新消息"`) || strings.Contains(string(inner), "img_key") {
-		t.Fatalf("grey column should hold only the note, got %s", inner)
+	inner := column["elements"].([]any)
+	note, _ := inner[0].(map[string]any)
+	body, _ := inner[1].(map[string]any)
+	if note["content"] != "↩️ 收到新消息" || note["text_size"] != "heading-1" {
+		t.Fatalf("note element = %v", note)
 	}
-	img := elements[2].(map[string]any)
-	if img["img_key"] != "img_v2_a" || img["scale_type"] != "fit_horizontal" || img["compact_width"] != true {
-		t.Fatalf("img element = %v", img)
+	if body["content"] != "看这个报错" {
+		t.Fatalf("body element = %v", body)
 	}
-	if el := elements[4].(map[string]any); el["element_id"] != "content_2" {
-		t.Fatalf("element[4] = %v, want content_2", el)
+	if _, has := body["text_size"]; has {
+		t.Fatalf("body must keep the default size: %v", body)
 	}
-	if last := elements[5].(map[string]any); last["tag"] != "button" {
+	if el := elements[2].(map[string]any); el["element_id"] != "content_2" {
+		t.Fatalf("element[2] = %v, want content_2", el)
+	}
+	if last := elements[3].(map[string]any); last["tag"] != "button" {
 		t.Fatalf("last element = %v, want the stop button", last)
+	}
+
+	// A block without a note or body renders nothing.
+	c = BuildRunCard(StatusRunning, "", []string{"正文"}, []Block{{}}, "p2p:ou_1", "run1", true, 50, 1)
+	if n := len(c["body"].(map[string]any)["elements"].([]any)); n != 2 {
+		t.Fatalf("empty block must not add elements, got %d", n)
 	}
 
 	// Failed cards drop the block layout and lead with the error note.

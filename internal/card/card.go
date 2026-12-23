@@ -18,15 +18,16 @@ const StopAction = "fx_lark_stop"
 const waitingText = "正在回复…"
 
 // Block is a fixed segment pinned inside the streamed card: a receipt note
-// and/or images that must stay at their insertion position while later
+// and/or body text that must stay at its insertion position while later
 // streamed text keeps appending below them. Note renders with Size
 // (heading-0 … notation; empty means the default body size), Body renders
-// right below it at the default body size.
+// right below it at the default body size. Images are not rendered here:
+// CardKit rejects the img element in the containers a block can use, so the
+// receipt text names the attachment count instead.
 type Block struct {
-	Note   string
-	Body   string
-	Images []string
-	Size   string
+	Note string
+	Body string
+	Size string
 }
 
 // BuildCard returns a schema 2.0 card. When streaming is true and status is
@@ -46,15 +47,10 @@ func ElementID(run int) string {
 	return fmt.Sprintf("content_%d", run+1)
 }
 
-// blockElements renders one block: note (sized via text_size) and body in a
-// light-grey column so user-provided text reads distinctly against the agent's
-// plain white background, followed by the images as top-level elements —
-// CardKit rejects 通栏 img modes inside columns ("img mode is not supported"),
-// and the compact top-level img keeps the footprint small. scale_type
-// fit_horizontal + compact_width shows each image at max 278px width with the
-// aspect ratio preserved and no cropping.
+// blockElements renders one block as a single light-grey column holding the
+// note (sized via text_size) and the body, so user-provided text reads
+// distinctly against the agent's plain white background.
 func blockElements(b Block) []any {
-	var out []any
 	var inner []any
 	if note := strings.TrimSpace(b.Note); note != "" {
 		el := map[string]any{"tag": "markdown", "content": note}
@@ -66,35 +62,22 @@ func blockElements(b Block) []any {
 	if body := strings.TrimSpace(b.Body); body != "" {
 		inner = append(inner, mdElement("", body))
 	}
-	if len(inner) > 0 {
-		out = append(out, map[string]any{
-			"tag":       "column_set",
-			"flex_mode": "none",
-			"columns": []any{map[string]any{
-				"tag":              "column",
-				"width":            "weighted",
-				"weight":           1,
-				"background_style": "grey",
-				"padding":          "8px",
-				"vertical_spacing": "4px",
-				"elements":         inner,
-			}},
-		})
+	if len(inner) == 0 {
+		return nil
 	}
-	for _, key := range b.Images {
-		if key == "" {
-			continue
-		}
-		out = append(out, map[string]any{
-			"tag":           "img",
-			"img_key":       key,
-			"scale_type":    "fit_horizontal",
-			"compact_width": true,
-			"preview":       true,
-			"alt":           map[string]any{"tag": "plain_text", "content": "图片"},
-		})
-	}
-	return out
+	return []any{map[string]any{
+		"tag":       "column_set",
+		"flex_mode": "none",
+		"columns": []any{map[string]any{
+			"tag":              "column",
+			"width":            "weighted",
+			"weight":           1,
+			"background_style": "grey",
+			"padding":          "8px",
+			"vertical_spacing": "4px",
+			"elements":         inner,
+		}},
+	}}
 }
 
 func mdElement(id, content string) map[string]any {

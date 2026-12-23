@@ -30,8 +30,9 @@ type fakeFeishu struct {
 	replies       int
 	replyBody     []string
 	lastCard      map[string]any
-	kitCard       string // last full CardKit card pushed via UpdateCard
-	streamContent string
+	kitCard       string   // last full CardKit card pushed via UpdateCard
+	streamContent string   // last element content push
+	elementPushes []string // element ids of every element content push
 	deletes       []string
 }
 
@@ -61,9 +62,11 @@ func startFakeFeishu(t *testing.T) (*httptest.Server, *fakeFeishu) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/cardkit/v1/cards/"):
 			f.cardUpdates++
-			if strings.Contains(r.URL.Path, "/elements/content/content") {
-				// CardKit streaming content push (PutCardContent): the full
-				// markdown of the streaming card.
+			if strings.Contains(r.URL.Path, "/elements/") {
+				// CardKit element content push (PutElementContent): record the
+				// element id so tests can assert no push targets a trailing
+				// element CardKit never registered.
+				f.elementPushes = append(f.elementPushes, strings.TrimSuffix(strings.SplitAfter(r.URL.Path, "/elements/")[1], "/content"))
 				var body struct {
 					Content string `json:"content"`
 				}
