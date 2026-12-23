@@ -1,6 +1,9 @@
 package bridge
 
 import (
+	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,5 +98,81 @@ func TestSteerNote(t *testing.T) {
 	heading, caption = steerNote("纯文本", 0, nil)
 	if heading != "↩️ 收到新消息，已并入当前处理" || caption != "纯文本" {
 		t.Fatalf("text-only note = %q / %q", heading, caption)
+	}
+}
+
+// TestBusyConvReplyingTo: a reply whose thread root is the message a
+// conversation is currently answering maps back to that conversation — this is
+// the p2p / group topic-mode case where the bot's in-thread reply moves the
+// conversation surface to a topic the running conversation cannot see.
+func TestBusyConvReplyingTo(t *testing.T) {
+	b, conv, _ := newTestBridge(t)
+	conv.setReplyTarget("om_root")
+
+	if got := b.busyConvReplyingTo("oc_1", "om_root"); got != conv {
+		t.Fatal("reply targeting the conversation's answer must map back to it")
+	}
+	if got := b.busyConvReplyingTo("oc_other", "om_root"); got != nil {
+		t.Fatal("a different chat must not match")
+	}
+	conv.setReplyTarget("")
+	if got := b.busyConvReplyingTo("oc_1", "om_root"); got != nil {
+		t.Fatal("a conversation that stopped answering must not match")
+	}
+}
+
+// TestSteerIntoFallback: steerInto only acts when the policy is steer and the
+// privilege rule allows it; when no fx turn absorbs the text the steered
+// marker is rolled back so the caller can fall through cleanly.
+func TestSteerIntoFallback(t *testing.T) {
+	b, conv, _ := newTestBridge(t)
+
+	oldTimeout, oldInterval := steerWaitTimeout, steerWaitInterval
+	steerWaitTimeout, steerWaitInterval = 120*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { steerWaitTimeout, steerWaitInterval = oldTimeout, oldInterval })
+
+	msg := &feishu.Message{MessageID: "om_steer", ChatID: "oc_1", ChatType: "p2p", MsgType: "text"}
+	plan := b.planForMessage("oc_1", conv.key, "ou_1", false)
+	if b.steerInto(conv, msg, "补充信息", plan) {
+		t.Fatal("steer must fail without a live fx process")
+	}
+	if steered := conv.takeSteered(); len(steered) != 0 {
+		t.Fatalf("failed steer must not leave markers: %v", steered)
+	}
+}
+
+// TestCrossConvReplyResolvesPending: a reply inside the topic of the message a
+// busy conversation is answering resolves that conversation's pending question
+// instead of opening a fresh topic session.
+func TestCrossConvReplyResolvesPending(t *testing.T) {
+	b, conv, fake := newTestBridge(t)
+
+	raw := json.RawMessage(`{"questions":[{"question":"选择方案？","options":[{"label":"蓝绿"}]}]}`)
+	resultCh := make(chan string, 1)
+	go func() {
+		out, _ := b.handleAskTool(context.Background(), conv.key, raw)
+		resultCh <- out
+	}()
+	waitPending(t, b, conv.key)
+
+	// The reply carries the thread root of the message being answered.
+	b.handleMessage(&feishu.Message{
+		MessageID: "om_topic_reply", ChatID: "oc_1", ChatType: "p2p",
+		SenderOpenID: "ou_1", MsgType: "text", RootID: "om_in",
+		Content: `{"text":"蓝绿"}`,
+	})
+	select {
+	case out := <-resultCh:
+		if !strings.Contains(out, `"answer":"蓝绿"`) {
+			t.Fatalf("result = %s", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ask tool did not finish")
+	}
+	if _, ok := b.convs["p2p:ou_1:thread:om_in"]; ok {
+		t.Fatal("cross-conv pending resolution must not create the topic conversation")
+	}
+	if deleted := waitDelete(t, fake); len(deleted) == 0 {
+		t.Fatal("answered question card should be deleted")
 	}
 }

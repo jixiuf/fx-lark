@@ -740,8 +740,55 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		return
 	}
 
+	// Fill in a caption for attachment-only messages before any steering
+	// decision: a steered image must reach fx with a text block.
+	if text == "" {
+		switch {
+		case msg.MsgType == "merge_forward":
+			text = "用户发送了一条合并转发消息"
+		case len(feishu.ExtractImageKeys(msg)) > 0:
+			text = "用户发送了一张图片"
+		case len(feishu.ExtractFileRefs(msg)) > 0:
+			var names []string
+			for _, ref := range feishu.ExtractFileRefs(msg) {
+				if name := strings.TrimSpace(ref.FileName); name != "" {
+					names = append(names, name)
+				}
+			}
+			if len(names) > 0 {
+				text = "用户发送了文件：" + strings.Join(names, "、")
+			} else {
+				text = "用户发送了文件"
+			}
+		default:
+			// A bare @mention in a group with no text: prompt the agent with a
+			// short acknowledgment request rather than dropping the message.
+			text = "你好"
+		}
+	}
+
 	admin := b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID)
 	plan := b.planForMessage(msg.ChatID, key, msg.SenderOpenID, admin)
+
+	// A reply inside the topic rooted at the message a busy conversation is
+	// currently answering belongs to that running turn — steer it there
+	// instead of opening a fresh topic session whose card would start behind
+	// the running one. This is the p2p / group topic-mode case: the bot's
+	// in-thread reply moves the conversation surface to a topic the running
+	// conversation cannot see. Pending questions win over steering, mirroring
+	// the in-conversation order.
+	if root := msg.RootID; root != "" {
+		if busy := b.busyConvReplyingTo(msg.ChatID, root); busy != nil {
+			if pending := b.pendingForKey(busy.key); pending != nil {
+				b.resolvePending(pending, text, false, "", msg.SenderOpenID)
+				return
+			}
+			if b.steerInto(busy, msg, text, plan) {
+				return
+			}
+		}
+	}
+
 	conv := b.getConversation(key, msg.ChatID, plan)
 	if cmd == "/new" {
 		b.cancelPendingForConversation(key, "已开始新会话")
@@ -786,31 +833,6 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		}
 		b.resolvePending(pending, text, false, "", msg.SenderOpenID)
 		return
-	}
-
-	if text == "" {
-		switch {
-		case msg.MsgType == "merge_forward":
-			text = "用户发送了一条合并转发消息"
-		case len(feishu.ExtractImageKeys(msg)) > 0:
-			text = "用户发送了一张图片"
-		case len(feishu.ExtractFileRefs(msg)) > 0:
-			var names []string
-			for _, ref := range feishu.ExtractFileRefs(msg) {
-				if name := strings.TrimSpace(ref.FileName); name != "" {
-					names = append(names, name)
-				}
-			}
-			if len(names) > 0 {
-				text = "用户发送了文件：" + strings.Join(names, "、")
-			} else {
-				text = "用户发送了文件"
-			}
-		default:
-			// A bare @mention in a group with no text: prompt the agent with a
-			// short acknowledgment request rather than dropping the message.
-			text = "你好"
-		}
 	}
 
 	// Route the message into the busy conversation according to the chat's
@@ -907,6 +929,43 @@ var (
 // applyCapabilities: fewer restrictions means a wider plan.
 func maySteer(senderCount, runningCount int) bool {
 	return senderCount <= runningCount
+}
+
+// busyConvReplyingTo finds a conversation of the chat whose worker is
+// currently answering rootID — the thread root an incoming reply points at.
+// replyTarget spans the whole prompt turn (set at processPrompt entry), so
+// this matches turns that are streaming as well as turns still preparing.
+func (b *Bridge) busyConvReplyingTo(chatID, rootID string) *conversation {
+	if rootID == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, conv := range b.convs {
+		if conv.chatID == chatID && conv.replyTarget() == rootID {
+			return conv
+		}
+	}
+	return nil
+}
+
+// steerInto forwards msg into conv's running turn when the queue policy is
+// steer and the privilege rule allows it; it never interrupts or queues —
+// those fall back to the message's own conversation via the caller.
+func (b *Bridge) steerInto(conv *conversation, msg *feishu.Message, text string, plan capabilityPlan) bool {
+	runningCount, _ := conv.oldCount.Load().(int64)
+	if !maySteer(plan.restrictionCount(), int(runningCount)) {
+		return false
+	}
+	if nextTurnAction(b.effectiveQueuePolicy(conv.chatID), true, len(conv.jobs) == 0) != "steer" {
+		return false
+	}
+	conv.addSteered(msg.MessageID)
+	if b.steerRunningTurn(conv, msg, text) {
+		return true
+	}
+	conv.removeSteered(msg.MessageID)
+	return false
 }
 
 // steerRunningTurn forwards the message into the conversation's running turn
