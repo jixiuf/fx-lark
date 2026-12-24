@@ -669,7 +669,7 @@ func TestIgnoreMessagePatternsDropsMessages(t *testing.T) {
 func TestP2PTopicSessions(t *testing.T) {
 	b, fake := gateBridge(t)
 
-	mentionMsg := func(id, content string, mentions []feishu.Mention, rootID string) *feishu.Message {
+	mentionMsg := func(id, content string, mentions []feishu.Mention, rootID, threadID string) *feishu.Message {
 		return &feishu.Message{
 			MessageID:    id,
 			ChatID:       "oc_p2p",
@@ -680,13 +680,14 @@ func TestP2PTopicSessions(t *testing.T) {
 			Content:      content,
 			Mentions:     mentions,
 			RootID:       rootID,
+			ThreadID:     threadID,
 		}
 	}
 	botMention := []feishu.Mention{{Key: "@_user_1", OpenID: "ou_bot", MentionedType: "bot"}}
 
 	// The @-mention opens its own topic session and the bot's reply asks
 	// Feishu to create a topic anchored on it.
-	b.handleMessage(mentionMsg("om_p2p_mention", `{"text":"@_user_1 帮我做个事"}`, botMention, ""))
+	b.handleMessage(mentionMsg("om_p2p_mention", `{"text":"@_user_1 帮我做个事"}`, botMention, "", ""))
 	key := "p2p:ou_owner:thread:om_p2p_mention"
 	conv := b.lookupConversation(key)
 	if conv == nil {
@@ -701,13 +702,13 @@ func TestP2PTopicSessions(t *testing.T) {
 	}
 
 	// A reply inside that thread lands in the same session.
-	b.handleMessage(mentionMsg("om_p2p_reply", `{"text":"继续这个话题"}`, nil, "om_p2p_mention"))
+	b.handleMessage(mentionMsg("om_p2p_reply", `{"text":"继续这个话题"}`, nil, "om_p2p_mention", "omt_p2p"))
 	if b.lookupConversation(key) != conv {
 		t.Fatal("p2p thread reply should continue the topic session")
 	}
 
 	// A plain p2p message keeps the chat-wide shared session.
-	b.handleMessage(mentionMsg("om_p2p_plain", `{"text":"普通消息"}`, nil, ""))
+	b.handleMessage(mentionMsg("om_p2p_plain", `{"text":"普通消息"}`, nil, "", ""))
 	if b.lookupConversation("p2p:ou_owner") == nil {
 		t.Fatal("plain p2p message should use the shared session")
 	}

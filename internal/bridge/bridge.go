@@ -2,7 +2,9 @@ package bridge
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -20,7 +22,6 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
-	"fx-lark/internal/ask"
 	"fx-lark/internal/bypass"
 	"fx-lark/internal/caps"
 	"fx-lark/internal/card"
@@ -29,6 +30,7 @@ import (
 	"fx-lark/internal/fxsession"
 	"fx-lark/internal/mcphttp"
 	"fx-lark/internal/reply"
+	"fx-lark/internal/routing"
 	"fx-lark/internal/skillhook"
 	"fx-lark/internal/state"
 )
@@ -39,7 +41,6 @@ const (
 	jobPrompt jobKind = iota
 	jobReset
 	jobWorkspace
-	jobCapabilities
 	jobIdleReap
 	jobConfig
 )
@@ -61,9 +62,6 @@ type conversation struct {
 	// only written by the serialized worker (applyCapabilities) and read by
 	// message handlers; atomic avoids a data race between them.
 	planKey atomic.Value
-	// oldCount is the restriction count of the active plan, used to tell a
-	// widening switch (keep context) from a narrowing one (reset context).
-	oldCount atomic.Value
 	// admin mirrors planKey == adminPlan for display and tests.
 	admin atomic.Bool
 	// feishuMCP records whether the session's plan allows the built-in feishu
@@ -74,16 +72,12 @@ type conversation struct {
 	sender   atomic.Value
 	mcpToken string
 	sess     *fxsession.Session
-	jobs     chan job
+	actor    *conversationActor
 
 	// activeRep is the streaming reply of the running turn, stored by
 	// processPrompt so a steered message can append its receipt onto the card
 	// the user is already watching; nil when no turn is streaming.
 	activeRep atomic.Pointer[reply.Reply]
-	// steeredMsgs holds the message ids steered into the running turn; each
-	// gets a short completion reply when the turn ends. Guarded by steeredMu.
-	steeredMu   sync.Mutex
-	steeredMsgs []string
 
 	// lastActivity is the time of the last user-driven job (prompt, /new,
 	// /workspace). Guarded by the bridge mutex; idle reaping uses it.
@@ -148,17 +142,13 @@ func (c *conversation) replyTarget() string {
 
 // Bridge wires Feishu long-connection events to per-conversation fx ACP sessions.
 type Bridge struct {
-	cfg       *config.Config
-	feishu    *feishu.Client
-	store     *state.Store
-	logger    *log.Logger
-	debugf    func(string, ...any)
-	botOpenID string
-	// steerWait bounds how long a steered message waits for the running
-	// prompt to start accepting steers (and the poll interval). Fields so
-	// tests can shorten them without racing other tests.
-	steerWait  time.Duration
-	steerPoll  time.Duration
+	cfg        *config.Config
+	feishu     *feishu.Client
+	store      *state.Store
+	logger     *log.Logger
+	debugf     func(string, ...any)
+	botOpenID  string
+	router     *routing.Router
 	mu         sync.Mutex
 	convs      map[string]*conversation
 	seen       map[string]int64
@@ -166,10 +156,17 @@ type Bridge struct {
 	rootCtx    context.Context
 	cancelRoot context.CancelFunc
 
+	ingressMu      sync.Mutex
+	ingressClosed  bool
+	ingressWorkers sync.WaitGroup
+
 	qMu          sync.Mutex
 	qServer      *mcphttp.Server
 	pendingByID  map[string]*pendingQuestion
 	pendingByKey map[string]*pendingQuestion
+
+	gapMu sync.Mutex
+	gaps  *gapRegistry
 
 	defaultPlan capabilityPlan
 	chatPlans   map[string]capabilityPlan
@@ -192,15 +189,17 @@ func New(cfg *config.Config, fc *feishu.Client, store *state.Store, logger *log.
 	if logger == nil {
 		logger = log.Default()
 	}
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
 	b := &Bridge{
 		cfg:          cfg,
 		feishu:       fc,
 		store:        store,
+		router:       routing.New(store),
 		logger:       logger,
 		convs:        make(map[string]*conversation),
 		seen:         make(map[string]int64),
-		steerWait:    3 * time.Second,
-		steerPoll:    50 * time.Millisecond,
+		rootCtx:      rootCtx,
+		cancelRoot:   cancelRoot,
 		pendingByID:  make(map[string]*pendingQuestion),
 		pendingByKey: make(map[string]*pendingQuestion),
 		chatCache:    make(map[string]feishu.ChatInfo),
@@ -511,7 +510,23 @@ func (b *Bridge) Run(ctx context.Context) error {
 }
 
 func (b *Bridge) shutdown() {
+	b.ingressMu.Lock()
+	b.ingressClosed = true
+	b.ingressMu.Unlock()
 	b.cancelRoot()
+
+	ingressDone := make(chan struct{})
+	go func() {
+		b.ingressWorkers.Wait()
+		close(ingressDone)
+	}()
+	select {
+	case <-ingressDone:
+	case <-time.After(5 * time.Second):
+		b.logger.Printf("shutdown: timed out waiting for inbound messages")
+		return
+	}
+
 	done := make(chan struct{})
 	go func() {
 		b.wg.Wait()
@@ -529,7 +544,17 @@ func (b *Bridge) onMessageEvent(ctx context.Context, e *larkim.P2MessageReceiveV
 	if msg == nil {
 		return nil
 	}
-	go b.handleMessage(msg)
+	b.ingressMu.Lock()
+	if b.ingressClosed {
+		b.ingressMu.Unlock()
+		return nil
+	}
+	b.ingressWorkers.Add(1)
+	b.ingressMu.Unlock()
+	go func() {
+		defer b.ingressWorkers.Done()
+		b.handleMessage(msg)
+	}()
 	return nil
 }
 
@@ -542,9 +567,11 @@ func (b *Bridge) onCardAction(ctx context.Context, e *larkcallback.CardActionTri
 	switch action {
 	case card.StopAction:
 		key, _ := value["key"].(string)
-		stopped := b.cancelPendingForConversation(key, "已停止")
-		if conv := b.lookupConversation(key); conv != nil && conv.sess.Cancel() {
-			stopped = true
+		stopped := false
+		if conv := b.lookupConversation(key); conv != nil && conv.actor != nil {
+			ctx, cancel := context.WithTimeout(b.rootCtx, 2*time.Second)
+			stopped = conv.actor.stop(ctx)
+			cancel()
 		}
 		content := "当前没有进行中的处理。"
 		if stopped {
@@ -554,6 +581,14 @@ func (b *Bridge) onCardAction(ctx context.Context, e *larkcallback.CardActionTri
 			Toast: &larkcallback.Toast{Type: "info", Content: content},
 		}, nil
 	case card.ActionAnswer, card.ActionToggle, card.ActionSubmit, card.ActionCancel:
+		qid := stringValue(value["qid"])
+		if b.gapActor(qid) != nil {
+			operator := ""
+			if e.Event.Operator != nil {
+				operator = e.Event.Operator.OpenID
+			}
+			return b.handleGapCardAction(value, operator), nil
+		}
 		operator := ""
 		if e.Event.Operator != nil {
 			operator = e.Event.Operator.OpenID
@@ -598,6 +633,50 @@ func (b *Bridge) engagedTopic(key string) bool {
 	return b.store.Get(key).SessionID != ""
 }
 
+func routeSurface(msg *feishu.Message) routing.Surface {
+	if msg == nil {
+		return routing.Surface{}
+	}
+	mentions := make([]routing.Mention, 0, len(msg.Mentions))
+	for _, mention := range msg.Mentions {
+		mentions = append(mentions, routing.Mention{
+			OpenID: mention.OpenID, UnionID: mention.UnionID,
+			UserID: mention.UserID, MentionedType: mention.MentionedType,
+		})
+	}
+	return routing.Surface{
+		MessageID: msg.MessageID, ChatID: msg.ChatID, ChatType: msg.ChatType,
+		ThreadID: msg.ThreadID, RootID: msg.RootID, ParentID: msg.ParentID,
+		SenderOpenID: msg.SenderOpenID, Mentions: mentions,
+	}
+}
+
+func (b *Bridge) resolveRoute(msg *feishu.Message) (routing.Decision, error) {
+	return b.router.Resolve(routeSurface(msg), b.effectiveSessionMode(msg.ChatID), b.botOpenID)
+}
+
+func (b *Bridge) observeRoute(decision routing.Decision, msg *feishu.Message) {
+	if err := b.router.Observe(decision, routeSurface(msg)); err != nil {
+		b.logger.Printf("[%s] persist inbound route failed: %v", decision.ConversationID, err)
+	}
+}
+
+func (b *Bridge) bindReplySurface(id routing.ConversationID, inbound *feishu.Message, surface reply.Surface) {
+	out := routing.Surface{ChatID: inbound.ChatID, MessageID: surface.MessageID}
+	if surface.InThread {
+		out.ThreadID = inbound.ThreadID
+		out.RootID = inbound.MessageID
+		// The inbound root was deliberately not observed before admission when it
+		// requested topic creation. Commit it only after Feishu confirms the topic.
+		if err := b.router.Bind(id, routeSurface(inbound)); err != nil {
+			b.logger.Printf("[%s] persist topic root failed: %v", id, err)
+		}
+	}
+	if err := b.router.Bind(id, out); err != nil {
+		b.logger.Printf("[%s] persist reply surface failed: %v", id, err)
+	}
+}
+
 func (b *Bridge) handleMessage(msg *feishu.Message) {
 	// Feishu reports sender_type "bot" for messages other bots/apps sent into
 	// a chat. They are processed like user messages so automations can talk
@@ -616,16 +695,14 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		b.debugf("duplicate message ignored: %s", msg.MessageID)
 		return
 	}
-	key := feishu.ConversationKey(msg)
-	if b.effectiveSessionMode(msg.ChatID) == "shared" {
-		// Shared session mode: every message of the chat lands in the
-		// chat-wide session instead of per-topic sessions.
-		if msg.ChatType == "group" {
-			key = "group:" + msg.ChatID
-		} else if msg.ChatType == "p2p" {
-			key = "p2p:" + msg.SenderOpenID
-		}
+	decision, routeErr := b.resolveRoute(msg)
+	if routeErr != nil {
+		b.logger.Printf("route message %s failed: %v", msg.MessageID, routeErr)
+		b.reactReceived(msg.MessageID)
+		b.replyText(msg.MessageID, "无法确定会话上下文，请稍后重试。")
+		return
 	}
+	key := decision.ConversationID.String()
 	text, err := feishu.ParseContent(msg, b.botOpenID)
 	engaged := b.engagedTopic(key)
 	policy := b.effectiveGroupPolicy(msg.ChatID)
@@ -641,6 +718,9 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 				return
 			}
 		}
+		if !decision.CreateTopic {
+			b.observeRoute(decision, msg)
+		}
 		b.reactReceived(msg.MessageID)
 		b.replyText(msg.MessageID, err.Error())
 		return
@@ -650,17 +730,16 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	if msg.ChatType == "group" {
 		mentioned := msg.IsMentioned(b.botOpenID)
 		// A message that @-addresses a concrete member other than us is not
-		// for this bot — whoever sent it (a human or another bot simulating
-		// a person). It is left alone even in an engaged topic or an open
-		// group.
+		// for this bot — whoever sent it. It is left alone even in an engaged
+		// topic or an open group.
 		if !mentioned && msg.AddressesOthers(b.botOpenID) {
 			b.debugf("group message addressed to others, ignored: %s", msg.MessageID)
 			return
 		}
 		// Reply mode: the topic override (memory) when set, else the
 		// inherited group mode. mention-only answers only @-mentions and
-		// slash commands. The effective groupPolicy (adjusted by the group
-		// reply mode) still quiets non-engaged conversations.
+		// slash commands. The effective groupPolicy still quiets unrelated
+		// conversations.
 		mentionOnly, _ := b.topicReplyMentionOnly(key, msg.ChatID)
 		if !mentioned && !isSlashCommand(text) {
 			if mentionOnly || (policy != "open" && !engaged) {
@@ -677,6 +756,14 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		return
 	}
 
+	// Route persistence begins only after admission and ignore filtering pass.
+	// A top-level mention becomes a durable topic route only after Feishu
+	// confirms reply_in_thread; otherwise the plain-reply fallback must not leave
+	// a fake topic binding.
+	if !decision.CreateTopic {
+		b.observeRoute(decision, msg)
+	}
+
 	// Acknowledge receipt with one emoji reaction before processing.
 	b.reactReceived(msg.MessageID)
 
@@ -690,17 +777,13 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 
 	// Immediate commands, handled even while a turn runs.
 	if cmd == "/stop" {
-		// The /stop may arrive outside the busy topic (a bare message maps to
-		// the chat-wide key); cancel this conversation first, then every other
-		// conversation of the same chat so the request still reaches a running
-		// topic session.
-		cancelled := b.cancelPendingForConversation(key, "已停止")
-		if conv := b.lookupConversation(key); conv != nil && conv.sess.Cancel() {
-			cancelled = true
-		}
 		stopped := 0
-		if cancelled {
-			stopped = 1
+		if conv := b.lookupConversation(key); conv != nil && conv.actor != nil {
+			ctx, cancel := context.WithTimeout(b.rootCtx, 2*time.Second)
+			if conv.actor.stop(ctx) {
+				stopped = 1
+			}
+			cancel()
 		}
 		stopped += b.stopChatBusy(key, chatPrefix(msg))
 		switch {
@@ -777,37 +860,20 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 	admin := b.cfg.IsAdminForChat(msg.ChatID, msg.SenderOpenID)
 	plan := b.planForMessage(msg.ChatID, key, msg.SenderOpenID, admin)
 
-	// A reply inside the topic rooted at the message a busy conversation is
-	// currently answering belongs to that running turn — steer it there
-	// instead of opening a fresh topic session whose card would start behind
-	// the running one. This is the p2p / group topic-mode case: the bot's
-	// in-thread reply moves the conversation surface to a topic the running
-	// conversation cannot see. Pending questions win over steering, mirroring
-	// the in-conversation order.
-	if root := msg.RootID; root != "" {
-		if busy := b.busyConvReplyingTo(msg.ChatID, root); busy != nil {
-			if pending := b.pendingForKey(busy.key); pending != nil && pending.acceptsText() {
-				if b.resolvePending(pending, text, false, "", msg.SenderOpenID) {
-					return
-				}
-			}
-			if b.steerInto(busy, msg, text, plan) {
-				return
-			}
-		}
-	}
-
 	conv := b.getConversation(key, msg.ChatID, plan)
 	if cmd == "/new" {
+		admission := b.submitConversation(conv, job{kind: jobReset, msg: msg, plan: plan})
+		if !admission.accepted {
+			b.replyText(msg.MessageID, admission.reason)
+			return
+		}
 		b.cancelPendingForConversation(key, "已开始新会话")
-		b.enqueuePlanChange(conv, plan, msg)
 		conv.sess.Cancel()
 		if msg.MessageID != "" {
 			// /new resets the gap clock so the next turn does not ask about a
 			// session that was just reset explicitly.
-			b.store.MarkLastMessage(key, msg.MessageID)
+			_ = b.store.MarkLastMessage(key, msg.MessageID)
 		}
-		b.enqueue(conv, job{kind: jobReset, msg: msg})
 		return
 	}
 	if strings.HasPrefix(cmd, "/workspace") {
@@ -825,10 +891,13 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 			b.replyText(msg.MessageID, "目录不存在："+abs)
 			return
 		}
+		admission := b.submitConversation(conv, job{kind: jobWorkspace, msg: msg, workspace: abs, plan: plan})
+		if !admission.accepted {
+			b.replyText(msg.MessageID, admission.reason)
+			return
+		}
 		b.cancelPendingForConversation(key, "已切换工作区")
-		b.enqueuePlanChange(conv, plan, msg)
 		conv.sess.Cancel()
-		b.enqueue(conv, job{kind: jobWorkspace, msg: msg, workspace: abs})
 		return
 	}
 
@@ -844,82 +913,16 @@ func (b *Bridge) handleMessage(msg *feishu.Message) {
 		if b.resolvePending(pending, text, false, "", msg.SenderOpenID) {
 			return
 		}
-		// The prompt was resolved concurrently (card click racing this
-		// message): fall through so the text is not lost.
 	}
 
-	// Route the message into the busy conversation according to the chat's
-	// queue policy: steer it into the running turn (fx absorbs the new input
-	// mid-turn), interrupt the running turn, or queue behind it.
-	if conv.sess.Status().Busy {
-		// Steering forwards the message into the RUNNING turn, which keeps
-		// executing under its own capability plan. That must never hand the
-		// sender more privilege than they already hold, so the running plan
-		// has to be no wider than the sender's own plan (same
-		// restrictionCount comparison as the widening/narrowing decision in
-		// applyCapabilities): an admin or a fully granted sender may steer
-		// into any turn of the conversation — their text then runs with the
-		// running turn's narrower limits — while a plain user steering into
-		// a wider, e.g. admin, turn would run beyond their own limits and
-		// falls back to queue/interrupt so the plan switch happens between
-		// turns. Exact key equality here would also block the common case of
-		// an admin replying inside a busy alarm-topic turn. Text, images and
-		// files all steer: attachments are fetched like a normal turn's and
-		// ride along as ACP blocks.
-		runningKey, _ := conv.planKey.Load().(string)
-		steerEligible := maySteer(plan, runningKey)
-		switch nextTurnAction(b.effectiveQueuePolicy(msg.ChatID), steerEligible, len(conv.jobs) == 0) {
-		case "steer":
-			conv.addSteered(msg.MessageID)
-			if b.steerRunningTurn(conv, msg, text) {
-				return
-			}
-			// No running turn absorbed the input. Steer sends nothing to fx
-			// unless a turn is active, so fx will not run the text on its
-			// own: drop the marker and fall through to a normal new turn
-			// through the queue.
-			conv.removeSteered(msg.MessageID)
-		case "interrupt":
-			if old := conv.replyTarget(); old != "" && old != msg.MessageID {
-				b.replyText(old, "已被新消息打断，正在处理最新消息。")
-			}
-			conv.sess.Cancel()
-		default:
-			b.replyText(msg.MessageID, fmt.Sprintf("已排队（前面还有 %d 条），当前处理完成后自动继续。", len(conv.jobs)+1))
-		}
+	admission := b.submitConversation(conv, b.promptJob(msg, text, plan))
+	if !admission.accepted {
+		b.replyText(msg.MessageID, admission.reason)
+		return
 	}
-	b.enqueuePlanChange(conv, plan, msg)
-	b.enqueue(conv, job{kind: jobPrompt, msg: msg, text: text})
-}
-
-// addSteered records a message id that was steered into the running turn.
-func (c *conversation) addSteered(msgID string) {
-	c.steeredMu.Lock()
-	c.steeredMsgs = append(c.steeredMsgs, msgID)
-	c.steeredMu.Unlock()
-}
-
-// removeSteered drops a message id from the steered list (the turn ended
-// before fx accepted the steer).
-func (c *conversation) removeSteered(msgID string) {
-	c.steeredMu.Lock()
-	kept := c.steeredMsgs[:0]
-	for _, id := range c.steeredMsgs {
-		if id != msgID {
-			kept = append(kept, id)
-		}
+	if admission.action == "queued" {
+		b.replyText(msg.MessageID, fmt.Sprintf("已排队（前面还有 %d 条），当前处理完成后自动继续。", admission.queued))
 	}
-	c.steeredMsgs = kept
-	c.steeredMu.Unlock()
-}
-
-// takeSteered drains the steered message ids of the running turn.
-func (c *conversation) takeSteered() []string {
-	c.steeredMu.Lock()
-	ids := c.steeredMsgs
-	c.steeredMsgs = nil
-	c.steeredMu.Unlock()
-	return ids
 }
 
 // maySteer reports whether a sender may steer into a turn running under
@@ -932,103 +935,31 @@ func (c *conversation) takeSteered() []string {
 // shaped plans (paths vs domains) compare equal without being equally narrow,
 // which would let a plain user steer into a turn whose limits differ from
 // their own.
+func (p capabilityPlan) unrestricted() bool {
+	return p.mcpFilter.IsAll() && p.skillsFilter.IsAll() && len(p.policy().Env()) == 0
+}
+
 func maySteer(sender capabilityPlan, runningKey string) bool {
-	return sender.restrictionCount() == 0 || sender.Key() == runningKey
+	return sender.unrestricted() || sender.Key() == runningKey
 }
 
-// busyConvReplyingTo finds a conversation of the chat whose worker is
-// currently answering rootID — the thread root an incoming reply points at.
-// replyTarget spans the whole prompt turn (set at processPrompt entry), so
-// this matches turns that are streaming as well as turns still preparing.
-func (b *Bridge) busyConvReplyingTo(chatID, rootID string) *conversation {
-	if rootID == "" {
-		return nil
+// runSteer performs one caller-owned steering effect. The actor supplies a
+// turn-scoped context and routes the result back through its urgent event
+// channel; no goroutine is created here or in fxsession.
+func (b *Bridge) runSteer(ctx context.Context, conv *conversation, msg *feishu.Message, text string) (fxsession.SteerResult, bool, error) {
+	images := b.fetchMessageImages(ctx, msg.MessageID, feishu.ExtractImageKeys(msg))
+	files := b.fetchMessageFiles(ctx, b.conversationWorkspace(conv), msg.MessageID, feishu.ExtractFileRefs(msg))
+	result, submitted, err := conv.sess.SteerContext(ctx, text, images, files)
+	if !submitted {
+		return result, false, err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, conv := range b.convs {
-		if conv.chatID == chatID && conv.replyTarget() == rootID {
-			return conv
+	if err == nil && result.Delivery != "dropped" {
+		if rep := conv.activeRep.Load(); rep != nil {
+			heading, caption := steerNote(text, len(images), feishu.ExtractFileRefs(msg))
+			rep.InsertBlock(card.Block{Note: heading, Body: caption, Size: "heading-1"})
 		}
 	}
-	return nil
-}
-
-// steerInto forwards msg into conv's running turn when the queue policy is
-// steer and the privilege rule allows it; it never interrupts or queues —
-// those fall back to the message's own conversation via the caller.
-func (b *Bridge) steerInto(conv *conversation, msg *feishu.Message, text string, plan capabilityPlan) bool {
-	runningKey, _ := conv.planKey.Load().(string)
-	if !maySteer(plan, runningKey) {
-		return false
-	}
-	if nextTurnAction(b.effectiveQueuePolicy(conv.chatID), true, len(conv.jobs) == 0) != "steer" {
-		return false
-	}
-	conv.addSteered(msg.MessageID)
-	if b.steerRunningTurn(conv, msg, text) {
-		return true
-	}
-	conv.removeSteered(msg.MessageID)
-	return false
-}
-
-// steerRunningTurn forwards the message into the conversation's running turn
-// and surfaces it on the streaming card the user is watching. When the prompt
-// is still being prepared (no active fx turn yet) it waits briefly for fx to
-// accept steers; images and files are fetched once a turn is actually there
-// and ride along as ACP blocks. Returns false when no running turn absorbed
-// the input.
-func (b *Bridge) steerRunningTurn(conv *conversation, msg *feishu.Message, text string) bool {
-	if !b.waitSteerable(conv) {
-		return false
-	}
-	images := b.fetchMessageImages(context.Background(), msg.MessageID, feishu.ExtractImageKeys(msg))
-	files := b.fetchMessageFiles(context.Background(), b.conversationWorkspace(conv), msg.MessageID, feishu.ExtractFileRefs(msg))
-	if !conv.sess.Steer(text, images, files) {
-		// The turn ended while the attachments were being fetched.
-		return false
-	}
-	if rep := conv.activeRep.Load(); rep != nil {
-		// The note and caption form a fixed block at the current end of the
-		// stream: later agent output lands below it instead of pushing it to
-		// the card bottom. Only the receipt heading is sized up (heading-1);
-		// the caption stays at body size. Images are not rendered on the card
-		// (CardKit rejects img elements here) — the heading names the count.
-		heading, caption := steerNote(text, len(images), feishu.ExtractFileRefs(msg))
-		rep.InsertBlock(card.Block{
-			Note: heading,
-			Body: caption,
-			Size: "heading-1",
-		})
-	}
-	return true
-}
-
-// waitSteerable reports whether a steer target is available now or appears
-// within b.steerWait: building the streaming card, assembling the prompt and
-// (on a cold session) spawning the fx process all happen before fx marks the
-// turn active, and a message arriving in that window belongs to the turn
-// whose card the user is already watching — it should land on that card, not
-// open a new one.
-func (b *Bridge) waitSteerable(conv *conversation) bool {
-	if conv.sess.Status().Busy {
-		return true
-	}
-	deadline := time.Now().Add(b.steerWait)
-	for time.Now().Before(deadline) {
-		// Keep waiting only while a prompt is actually being prepared
-		// (replyTarget spans the whole processPrompt); once the worker moves
-		// on, the message becomes a new turn.
-		if conv.replyTarget() == "" {
-			return false
-		}
-		if conv.sess.Status().Busy {
-			return true
-		}
-		time.Sleep(b.steerPoll)
-	}
-	return false
+	return result, true, err
 }
 
 // steerCaption trims the "[图片]"-style placeholders ParseContent writes for
@@ -1071,14 +1002,26 @@ func steerNote(text string, imageCount int, fileRefs []feishu.FileRef) (heading,
 	return heading, caption
 }
 
-// enqueuePlanChange queues a capability-plan switch when the message sender's
-// plan differs from the conversation's current one. The switch runs in the
-// serialized worker, so it never interrupts an active turn.
-func (b *Bridge) enqueuePlanChange(conv *conversation, plan capabilityPlan, msg *feishu.Message) {
-	if cur, _ := conv.planKey.Load().(string); cur == plan.Key() {
-		return
+// promptJob builds one atomic queue item carrying both the input and its
+// capability-plan snapshot. The actor/worker applies the plan immediately
+// before sending this exact input, so a full queue cannot admit one without the
+// other.
+func (b *Bridge) promptJob(msg *feishu.Message, text string, plan capabilityPlan) job {
+	return job{
+		kind: jobPrompt,
+		msg:  msg,
+		text: text,
+		plan: plan,
 	}
-	b.enqueue(conv, job{kind: jobCapabilities, msg: msg, plan: plan})
+}
+
+func (b *Bridge) submitConversation(conv *conversation, j job) commandAdmission {
+	ctx, cancel := actorSubmitContext(b.rootCtx)
+	defer cancel()
+	if conv == nil || conv.actor == nil {
+		return commandAdmission{reason: "会话尚未就绪，请稍后再试。"}
+	}
+	return conv.actor.submit(ctx, j)
 }
 
 func isSlashCommand(text string) bool {
@@ -1088,23 +1031,6 @@ func isSlashCommand(text string) bool {
 		return true
 	}
 	return strings.HasPrefix(cmd, "/workspace") || strings.HasPrefix(cmd, "/reply ") || strings.HasPrefix(cmd, "/mode ") || strings.HasPrefix(cmd, "/queue ") || strings.HasPrefix(cmd, "/provider ") || strings.HasPrefix(cmd, "/model ")
-}
-
-func (b *Bridge) enqueue(conv *conversation, j job) {
-	select {
-	case conv.jobs <- j:
-	default:
-		b.replyText(j.msg.MessageID, "消息排队已满，请稍后再试。")
-	}
-}
-
-// tryEnqueue enqueues without blocking or user feedback; used by the idle
-// reaper, which can simply retry on the next tick when the queue is full.
-func (b *Bridge) tryEnqueue(conv *conversation, j job) {
-	select {
-	case conv.jobs <- j:
-	default:
-	}
 }
 
 // idleTimeout returns the configured idle timeout for fx acp sessions; 0
@@ -1165,7 +1091,10 @@ func (b *Bridge) idleReaper(ctx context.Context) {
 			b.mu.Unlock()
 			for _, conv := range convs {
 				if conv.sess.ProcActive() {
-					b.tryEnqueue(conv, job{kind: jobIdleReap})
+					snapshot := conv.actor.status()
+					if !snapshot.Busy && snapshot.Queued == 0 {
+						conv.actor.tryIdleCheck()
+					}
 				}
 			}
 		}
@@ -1205,7 +1134,7 @@ func (b *Bridge) lookupConversation(key string) *conversation {
 }
 
 // getConversation returns the conversation for key, creating it (and its
-// worker) with the message's capability plan when missing.
+// actor) with the message's capability plan when missing.
 func (b *Bridge) getConversation(key, chatID string, plan capabilityPlan) *conversation {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1230,11 +1159,9 @@ func (b *Bridge) getConversation(key, chatID string, plan capabilityPlan) *conve
 		key:          key,
 		chatID:       chatID,
 		sess:         sess,
-		jobs:         make(chan job, 16),
 		lastActivity: time.Now(),
 	}
 	conv.planKey.Store(plan.Key())
-	conv.oldCount.Store(int64(plan.restrictionCount()))
 	isAdmin := plan.Key() == b.adminPlan.Key()
 	conv.admin.Store(isAdmin)
 	conv.feishuMCP.Store(plan.mcpFilter.Allows("feishu"))
@@ -1244,9 +1171,14 @@ func (b *Bridge) getConversation(key, chatID string, plan capabilityPlan) *conve
 	} else {
 		b.logger.Printf("[%s] question MCP server unavailable", key)
 	}
+	actor := newConversationActor(b, conv)
+	conv.actor = actor
 	b.convs[key] = conv
 	b.wg.Add(1)
-	go b.runWorker(conv)
+	go func() {
+		defer b.wg.Done()
+		actor.run()
+	}()
 	return conv
 }
 
@@ -1340,6 +1272,18 @@ func (p capabilityPlan) Key() string {
 	return strings.Join(parts, "|")
 }
 
+func (b *Bridge) capabilityFingerprint(chatID string, plan capabilityPlan) string {
+	servers, _ := json.Marshal(plan.profileMCP.Servers)
+	payload := strings.Join([]string{
+		plan.Key(),
+		"profileServers=" + string(servers),
+		"systemPrompt=" + b.cfg.SystemPromptForChat(chatID),
+		"permissionMode=" + b.cfg.PermissionModeForChat(chatID),
+	}, "\x00")
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
 // setCurrentSender records the open_id of the message being processed.
 func (c *conversation) setCurrentSender(openID string) { c.sender.Store(openID) }
 
@@ -1356,6 +1300,7 @@ func (c *conversation) currentSender() string {
 // environment, so a plan change requires a new fx acp process.
 func (b *Bridge) newSession(key, chatID string, plan capabilityPlan, workspace string, logf, debugf func(string, ...any)) *fxsession.Session {
 	sess := fxsession.New(key, workspace, b.cfg.FXBin, b.cfg.PermissionModeForChat(chatID), b.store, logf, debugf)
+	sess.CapabilityPlanKey = b.capabilityFingerprint(chatID, plan)
 	sess.AppName = b.cfg.AppName
 	sess.SetPreferredProvider(b.effectiveDefaultProvider(chatID))
 	sess.SetPreferredModel(b.effectiveDefaultModel(chatID))
@@ -1606,64 +1551,24 @@ func (b *Bridge) handleQueueCommand(msg *feishu.Message, arg string) string {
 	}
 }
 
-func (b *Bridge) runWorker(conv *conversation) {
-	defer b.wg.Done()
-	defer conv.sess.Close()
-	for {
-		select {
-		case <-b.rootCtx.Done():
-			return
-		case j := <-conv.jobs:
-			switch j.kind {
-			case jobPrompt:
-				b.touchActivity(conv)
-				b.processPrompt(b.rootCtx, conv, j.msg, j.text)
-			case jobReset:
-				b.touchActivity(conv)
-				// /new is a full reset: fall back to the configured global
-				// workspace, so changing workspace in config.toml applies to
-				// existing conversations with /new instead of being pinned to
-				// the saved per-conversation workspace forever.
-				if err := b.resetConversationSession(conv); err != nil {
-					b.replyText(j.msg.MessageID, "已结束旧会话，但新建 fx 会话失败："+err.Error())
-					break
-				}
-				st := conv.sess.Status()
-				if st.SessionID != "" {
-					reply := fmt.Sprintf("已开始新会话。\n会话 ID: %s\n工作区: %s", st.SessionID, st.Workspace)
-					if st.Provider != "" {
-						model := st.Provider
-						if st.Model != "" {
-							model = st.Provider + "/" + st.Model
-						}
-						reply += "\n模型: " + model
-					}
-					if hint := b.topicHint(j.msg); hint != "" {
-						reply += "\n" + hint
-					}
-					b.replyTextAuto(b.rootCtx, j.msg, reply)
-				} else {
-					b.replyText(j.msg.MessageID, "已开始新会话。")
-				}
-			case jobWorkspace:
-				b.touchActivity(conv)
-				conv.sess.Reset(b.rootCtx)
-				conv.sess.SetWorkspace(j.workspace)
-				reply := fmt.Sprintf("已切换工作区：%s\n下一条消息将使用新工作区并创建新会话。", j.workspace)
-				if hint := b.topicHint(j.msg); hint != "" {
-					reply += "\n" + hint
-				}
-				b.replyTextAuto(b.rootCtx, j.msg, reply)
-			case jobCapabilities:
-				b.touchActivity(conv)
-				b.applyCapabilities(conv, j.plan)
-			case jobConfig:
-				b.applyConfigSwitch(conv, j.msg, j.configID, j.value)
-			case jobIdleReap:
-				b.reapIfIdle(conv)
-			}
-		}
+func (b *Bridge) replyResetDone(conv *conversation, msg *feishu.Message) {
+	st := conv.sess.Status()
+	if st.SessionID == "" {
+		b.replyText(msg.MessageID, "已开始新会话。")
+		return
 	}
+	replyText := fmt.Sprintf("已开始新会话。\n会话 ID: %s\n工作区: %s", st.SessionID, st.Workspace)
+	if st.Provider != "" {
+		model := st.Provider
+		if st.Model != "" {
+			model = st.Provider + "/" + st.Model
+		}
+		replyText += "\n模型: " + model
+	}
+	if hint := b.topicHint(msg); hint != "" {
+		replyText += "\n" + hint
+	}
+	b.replyTextAuto(b.rootCtx, msg, replyText)
 }
 
 // topicHint returns a reminder appended to bot replies when the user message
@@ -1689,18 +1594,16 @@ func (b *Bridge) topicHint(msg *feishu.Message) string {
 	return "💡 已为本次对话创建话题：在该话题内引用/回复即可继续（无需 @），上下文会延续；直接再次 @ 机器人会创建新话题（全新会话）。"
 }
 
-// applyCapabilities switches a conversation's fx process to the message
-// sender's capability plan. Widening the plan (a bypass grant or admin
-// takeover) restarts the process but keeps the fx session context; narrowing
-// it also resets the context so unrestricted-session content cannot leak into
-// a restricted session.
+// applyCapabilities switches a conversation to a different capability plan.
+// Every plan-key change discards the old fx session and context: policy env,
+// MCP visibility and system prompts are fixed at process creation, and context
+// must never cross administrator/user/bypass plan boundaries. Workspace and
+// preferred provider/model settings remain on the Session object.
 func (b *Bridge) applyCapabilities(conv *conversation, plan capabilityPlan) {
 	current, _ := conv.planKey.Load().(string)
 	if current == plan.Key() {
 		return
 	}
-	oldCount, _ := conv.oldCount.Load().(int64)
-	widening := plan.restrictionCount() <= int(oldCount)
 	env := plan.policy().Env()
 	if !plan.skillsFilter.IsAll() {
 		env = append([]string{skillhook.EnvFilter + "=" + plan.skillsFilter.String()}, env...)
@@ -1713,13 +1616,13 @@ func (b *Bridge) applyCapabilities(conv *conversation, plan capabilityPlan) {
 	} else {
 		conv.mcpToken = ""
 	}
-	conv.sess.Reconfigure(
+	conv.sess.ReplaceCapabilityPlan(
+		b.capabilityFingerprint(conv.chatID, plan),
 		plan.profileMCP.UseProfileAll,
 		plan.profileMCP.Servers,
 		b.cfg.SystemPromptForChat(conv.chatID),
 		mcpURL,
 		env,
-		!widening,
 	)
 	if oldToken != "" && oldToken != conv.mcpToken {
 		b.qMu.Lock()
@@ -1729,11 +1632,10 @@ func (b *Bridge) applyCapabilities(conv *conversation, plan capabilityPlan) {
 		b.qMu.Unlock()
 	}
 	conv.planKey.Store(plan.Key())
-	conv.oldCount.Store(int64(plan.restrictionCount()))
 	conv.admin.Store(plan.Key() == b.adminPlan.Key())
 	conv.feishuMCP.Store(plan.mcpFilter.Allows("feishu"))
-	b.logger.Printf("[%s] capabilities switched: admin=%v mcp=%s skills=%s resetSession=%v",
-		conv.key, conv.admin.Load(), plan.mcpFilter.String(), plan.skillsFilter.String(), !widening)
+	b.logger.Printf("[%s] capabilities switched: admin=%v mcp=%s skills=%s sessionReset=true",
+		conv.key, conv.admin.Load(), plan.mcpFilter.String(), plan.skillsFilter.String())
 }
 
 // replyInThread reports whether the bot's reply should ask Feishu to create a
@@ -1800,12 +1702,18 @@ func (b *Bridge) cachedChatInfo(ctx context.Context, chatID string) *feishu.Chat
 // does not support topics).
 func (b *Bridge) replyTextAuto(ctx context.Context, msg *feishu.Message, text string) {
 	content, _ := json.Marshal(map[string]string{"text": text})
+	convID, _ := b.resolveRoute(msg)
 	if b.replyInThread(ctx, msg) {
-		if _, err := b.feishu.ReplyInThread(ctx, msg.MessageID, "text", string(content)); err == nil {
+		if messageID, err := b.feishu.ReplyInThread(ctx, msg.MessageID, "text", string(content)); err == nil {
+			b.bindReplySurface(convID.ConversationID, msg, reply.Surface{MessageID: messageID, InThread: true})
 			return
 		}
 	}
-	b.replyText(msg.MessageID, text)
+	if messageID, err := b.feishu.Reply(ctx, msg.MessageID, "text", string(content)); err == nil {
+		b.bindReplySurface(convID.ConversationID, msg, reply.Surface{MessageID: messageID})
+	} else {
+		b.logger.Printf("reply text failed: %v", err)
+	}
 }
 
 // sessionGapExceeded reports whether a turn follows a gap longer than the
@@ -1840,42 +1748,15 @@ func gapHumanized(sec int) string {
 	return fmt.Sprintf("%d 秒", sec)
 }
 
-// askSessionGap renders an ask_user card asking whether to start a new fx
-// session, returning the user's choice; timeouts and cancellations keep the
-// current session.
-func (b *Bridge) askSessionGap(ctx context.Context, conv *conversation, msg *feishu.Message) bool {
-	replyTo := conv.replyTarget()
-	if replyTo == "" {
-		return false
-	}
-	question := ask.Question{
-		Header:   "新会话",
-		Question: fmt.Sprintf("距离上一条消息已超过 %s，是否开启新会话？", gapHumanized(b.cfg.SessionGapAskSecForChat(msg.ChatID))),
-		Options: []ask.Option{
-			{Label: "开启新会话", Description: "清空上下文后处理本条消息"},
-			{Label: "继续当前会话", Description: "沿用现有上下文"},
-		},
-	}
-	answer, cancelled, err := b.askQuestionCard(ctx, pendingKindGap, conv.key, replyTo, question, 0, 1)
-	if err != nil {
-		b.logger.Printf("[%s] session gap prompt failed: %v", conv.key, err)
-		return false
-	}
-	if cancelled {
-		return false
-	}
-	return strings.Contains(answer, "开启新会话")
-}
-
 // resetConversationSession restarts the conversation's fx session with /new
 // semantics (workspace falls back to the configured global workspace).
-func (b *Bridge) resetConversationSession(conv *conversation) error {
+func (b *Bridge) resetConversationSession(ctx context.Context, conv *conversation) error {
 	if b.cfg.Workspace != "" {
 		conv.sess.SetWorkspace(b.cfg.Workspace)
 	}
-	conv.sess.Reset(b.rootCtx)
-	ctx, cancel := context.WithTimeout(b.rootCtx, 90*time.Second)
-	err := conv.sess.Connect(ctx)
+	conv.sess.Reset(ctx)
+	connectCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	err := conv.sess.Connect(connectCtx)
 	cancel()
 	if err == nil {
 		b.dropChatModelUnsupported(conv)
@@ -1900,52 +1781,18 @@ func (b *Bridge) dropChatModelUnsupported(conv *conversation) {
 	b.logger.Printf("[%s] dropped chat model %q: not offered by the session's provider", conv.key, choice)
 }
 
-func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *feishu.Message, text string) {
+func (b *Bridge) runPrompt(ctx context.Context, conv *conversation, msg *feishu.Message, text, autoResetNote string) *promptOutcome {
 	conv.setCurrentSender(msg.SenderOpenID)
-	defer conv.setCurrentSender("")
 	conv.setReplyTarget(msg.MessageID)
-	defer conv.setReplyTarget("")
-	defer b.cancelPendingForConversation(conv.key, "已结束")
-
-	// A shared-session turn after a long gap starts a fresh fx session —
-	// automatically when sessionGapAutoReset is set, otherwise after the
-	// user confirms via the ask_user card — so unrelated follow-ups do not
-	// silently inherit stale context.
-	autoResetNote := ""
-	if b.sessionGapExceeded(conv, msg) {
-		if b.cfg.SessionGapAutoResetForChat(msg.ChatID) {
-			if err := b.resetConversationSession(conv); err != nil {
-				b.logger.Printf("[%s] auto-reset fx session after gap failed: %v", conv.key, err)
-			} else {
-				autoResetNote = fmt.Sprintf("\n\n🔄 已自动开启新会话（距上一条消息超过 %s）。", gapHumanized(b.cfg.SessionGapAskSecForChat(msg.ChatID)))
-			}
-		} else if b.askSessionGap(ctx, conv, msg) {
-			if err := b.resetConversationSession(conv); err != nil {
-				b.logger.Printf("[%s] reset fx session after gap prompt failed: %v", conv.key, err)
-			}
-		}
-	}
 
 	runID := fmt.Sprintf("%d", time.Now().UnixNano())
 	rep := reply.New(b.feishu, msg.MessageID, conv.key, runID, b.cfg.StreamingEnabled(), b.replyInThread(ctx, msg), b.logger.Printf)
+	convID := routing.ConversationID(conv.key)
+	rep.OnSurface(func(surface reply.Surface) {
+		b.bindReplySurface(convID, msg, surface)
+	})
 	rep.Start(ctx)
 	conv.activeRep.Store(rep)
-	// Steered messages are answered here (and the streaming card cleared) when
-	// this turn ends, whatever the outcome.
-	turnOutcome := ""
-	defer func() {
-		conv.activeRep.Store(nil)
-		steered := conv.takeSteered()
-		for _, id := range steered {
-			if turnOutcome == "ok" {
-				// A ✅ reaction marks the steered message as processed; the
-				// result lives in the reply above.
-				b.reactMessage(id, "DONE")
-			} else {
-				b.replyText(id, "本轮处理已结束，这条转达的消息可能未完成，需要时请重新发送。")
-			}
-		}
-	}()
 
 	workspace := b.conversationWorkspace(conv)
 	promptText, att := b.buildPrompt(ctx, workspace, msg, text)
@@ -1960,52 +1807,55 @@ func (b *Bridge) processPrompt(ctx context.Context, conv *conversation, msg *fei
 		if rootID == "" && strings.Contains(conv.key, ":thread:") && msg.MessageID != "" &&
 			msg.RootID == "" && msg.ThreadID == "" && msg.ParentID == "" &&
 			strings.HasSuffix(conv.key, ":"+msg.MessageID) {
-			// The top-level mention was processed in its own topic session;
-			// remember it as the root so replies do not inject it again.
 			rootID = msg.MessageID
 		}
 		if rootID != "" {
-			if err := b.store.MarkTopicRoot(conv.key, rootID); err != nil {
-				b.logger.Printf("[%s] mark topic root %s failed: %v", conv.key, rootID, err)
+			if markErr := b.store.MarkTopicRoot(conv.key, rootID); markErr != nil {
+				b.logger.Printf("[%s] mark topic root %s failed: %v", conv.key, rootID, markErr)
 			}
 		}
-		// Advance the missed-context catch-up window / gap watermark.
 		if msg.MessageID != "" {
-			if err := b.store.MarkLastMessage(conv.key, msg.MessageID); err != nil {
-				b.logger.Printf("[%s] mark last message %s failed: %v", conv.key, msg.MessageID, err)
+			if markErr := b.store.MarkLastMessage(conv.key, msg.MessageID); markErr != nil {
+				b.logger.Printf("[%s] mark last message %s failed: %v", conv.key, msg.MessageID, markErr)
 			}
 		}
 	}
-	finishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	return &promptOutcome{rep: rep, result: result, err: err, autoResetNote: autoResetNote}
+}
 
-	if err != nil {
-		if ctx.Err() != nil {
-			turnOutcome = "stopped"
-			rep.Finish(finishCtx, "", card.StatusStopped, "")
-			return
-		}
-		turnOutcome = "failed"
-		b.logger.Printf("[%s] prompt failed: %v", conv.key, err)
-		rep.Finish(finishCtx, "", card.StatusFailed, err.Error())
+func (b *Bridge) finishPrompt(ctx context.Context, conv *conversation, msg *feishu.Message, outcome *promptOutcome) {
+	if outcome == nil || outcome.rep == nil {
 		return
 	}
-	switch result.StopReason {
+	defer conv.setCurrentSender("")
+	defer conv.setReplyTarget("")
+	defer conv.activeRep.Store(nil)
+	defer b.cancelPendingForConversation(conv.key, "已结束")
+
+	finishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if outcome.err != nil {
+		if ctx.Err() != nil {
+			outcome.rep.Finish(finishCtx, "", card.StatusStopped, "")
+			return
+		}
+		b.logger.Printf("[%s] prompt failed: %v", conv.key, outcome.err)
+		outcome.rep.Finish(finishCtx, "", card.StatusFailed, outcome.err.Error())
+		return
+	}
+	switch outcome.result.StopReason {
 	case "cancelled":
-		turnOutcome = "stopped"
-		rep.Finish(finishCtx, "", card.StatusStopped, "")
+		outcome.rep.Finish(finishCtx, "", card.StatusStopped, "")
 	case "end_turn", "max_tokens", "":
-		turnOutcome = "ok"
 		if hint := b.topicHint(msg); hint != "" {
-			rep.Append("\n\n" + hint)
+			outcome.rep.Append("\n\n" + hint)
 		}
-		if autoResetNote != "" {
-			rep.Append(autoResetNote)
+		if outcome.autoResetNote != "" {
+			outcome.rep.Append(outcome.autoResetNote)
 		}
-		rep.Finish(finishCtx, "", card.StatusDone, "")
+		outcome.rep.Finish(finishCtx, "", card.StatusDone, "")
 	default:
-		turnOutcome = "failed"
-		rep.Finish(finishCtx, "", card.StatusFailed, "停止原因: "+result.StopReason)
+		outcome.rep.Finish(finishCtx, "", card.StatusFailed, "停止原因: "+outcome.result.StopReason)
 	}
 }
 
@@ -2490,22 +2340,23 @@ func chatPrefix(msg *feishu.Message) string {
 // key, so without this it would miss a running topic session.
 func (b *Bridge) stopChatBusy(self, prefix string) int {
 	b.mu.Lock()
-	keys := make([]string, 0, len(b.convs))
-	for k := range b.convs {
-		if k != self && strings.HasPrefix(k, prefix) {
-			keys = append(keys, k)
+	convs := make([]*conversation, 0, len(b.convs))
+	for key, conv := range b.convs {
+		if key != self && strings.HasPrefix(key, prefix) {
+			convs = append(convs, conv)
 		}
 	}
 	b.mu.Unlock()
 	stopped := 0
-	for _, k := range keys {
-		cancelled := b.cancelPendingForConversation(k, "已停止")
-		if conv := b.lookupConversation(k); conv != nil && conv.sess.Cancel() {
-			cancelled = true
+	for _, conv := range convs {
+		if conv.actor == nil {
+			continue
 		}
-		if cancelled {
+		ctx, cancel := context.WithTimeout(b.rootCtx, 2*time.Second)
+		if conv.actor.stop(ctx) {
 			stopped++
 		}
+		cancel()
 	}
 	return stopped
 }
@@ -2527,20 +2378,20 @@ func (b *Bridge) statusText(key, chatID string) string {
 		if conv.chatID != "" {
 			chatID = conv.chatID
 		}
-		st := conv.sess.Status()
-		workspace = st.Workspace
-		if st.SessionID != "" {
-			sessionID = st.SessionID
+		snapshot := conv.actor.status()
+		workspace = snapshot.Workspace
+		if snapshot.SessionID != "" {
+			sessionID = snapshot.SessionID
 		}
-		if st.Model != "" {
-			if st.Provider != "" {
-				model = st.Provider + "/" + st.Model
+		if snapshot.Model != "" {
+			if snapshot.Provider != "" {
+				model = snapshot.Provider + "/" + snapshot.Model
 			} else {
-				model = st.Model
+				model = snapshot.Model
 			}
 		}
-		busy = st.Busy
-		queued = len(conv.jobs)
+		busy = snapshot.Busy
+		queued = snapshot.Queued
 	} else if saved := b.store.Get(key); saved.SessionID != "" {
 		sessionID = saved.SessionID
 	}
@@ -2838,13 +2689,15 @@ func (b *Bridge) handleConfigChoiceCommand(key string, msg *feishu.Message, spec
 	b.forEachChatConversation(msg.ChatID, func(c *conversation) {
 		spec.setPreferred(c, arg)
 	})
-	b.enqueuePlanChange(conv, plan, msg)
 	if conv.sess.Status().Busy {
 		// fx refuses config changes mid-turn; the worker runs this job after
 		// the current turn, so the switch lands between turns.
 		b.replyText(msg.MessageID, "正在处理中，当前回合结束后切换 "+spec.noun+"："+arg+"。")
 	}
-	b.enqueue(conv, job{kind: jobConfig, msg: msg, configID: spec.configID, value: arg})
+	admission := b.submitConversation(conv, job{kind: jobConfig, msg: msg, plan: plan, configID: spec.configID, value: arg})
+	if !admission.accepted {
+		b.replyText(msg.MessageID, admission.reason)
+	}
 }
 
 // handleConfigChoiceGlobal sets, views or clears the app-level default

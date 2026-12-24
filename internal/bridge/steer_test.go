@@ -40,6 +40,7 @@ func TestMaySteer(t *testing.T) {
 		{"equal plain plans", paths, paths, true},
 		// 同为一条限制但类别不同：count 相等不代表同样窄，必须拒绝。
 		{"differently shaped plain plans", paths, domains, false},
+		{"mcp-none user into admin turn", capabilityPlan{mcpFilter: caps.Parse("none"), skillsFilter: caps.Parse("all")}, unrestricted, false},
 		// 授予全部 bypass 的发送者与管理员同宽。
 		{"fully granted sender into plain turn", unrestricted, paths, true},
 	}
@@ -50,37 +51,18 @@ func TestMaySteer(t *testing.T) {
 	}
 }
 
-// TestSteerRunningTurnNoTurn: without a running fx turn the steer attempt
-// must give up at once when no prompt is being prepared, so the message
-// falls through to a normal new turn without a pointless wait.
-func TestSteerRunningTurnNoTurn(t *testing.T) {
+// TestRunSteerNoTurn pins immediate fallback: without an active fx turn no
+// request is submitted and the actor can queue the input normally.
+func TestRunSteerNoTurn(t *testing.T) {
 	b, conv, _ := newTestBridge(t)
-	conv.setReplyTarget("") // no prompt job in flight
-	b.steerWait, b.steerPoll = 200*time.Millisecond, 20*time.Millisecond
-
 	msg := &feishu.Message{MessageID: "om_steer", ChatID: "oc_1", ChatType: "p2p", MsgType: "text"}
 	start := time.Now()
-	if b.steerRunningTurn(conv, msg, "补充信息") {
-		t.Fatal("steer must fail without a running turn")
+	_, submitted, err := b.runSteer(context.Background(), conv, msg, "补充信息")
+	if err != nil || submitted {
+		t.Fatalf("runSteer = submitted %v, err %v; want not submitted", submitted, err)
 	}
 	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Fatalf("steer waited %v without a prompt in flight, want immediate fallback", elapsed)
-	}
-}
-
-// TestSteerRunningTurnWaitsForPrompt: while a prompt job is being prepared
-// (replyTarget set, fx turn not yet active) the steer waits for the turn to
-// accept input instead of falling through and opening a second card.
-func TestSteerRunningTurnWaitsForPrompt(t *testing.T) {
-	b, conv, _ := newTestBridge(t)
-	b.steerWait, b.steerPoll = 150*time.Millisecond, 10*time.Millisecond
-	msg := &feishu.Message{MessageID: "om_steer", ChatID: "oc_1", ChatType: "p2p", MsgType: "text"}
-	start := time.Now()
-	if b.steerRunningTurn(conv, msg, "补充信息") {
-		t.Fatal("steer must fail when fx never activates (fake session has no process)")
-	}
-	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
-		t.Fatalf("steer gave up after %v, want it to wait out the prompt-preparation window", elapsed)
+		t.Fatalf("runSteer waited %v without an active turn", elapsed)
 	}
 }
 
@@ -103,48 +85,14 @@ func TestSteerNote(t *testing.T) {
 	}
 }
 
-// TestBusyConvReplyingTo: a reply whose thread root is the message a
-// conversation is currently answering maps back to that conversation — this is
-// the p2p / group topic-mode case where the bot's in-thread reply moves the
-// conversation surface to a topic the running conversation cannot see.
-func TestBusyConvReplyingTo(t *testing.T) {
-	b, conv, _ := newTestBridge(t)
-	conv.setReplyTarget("om_root")
-
-	if got := b.busyConvReplyingTo("oc_1", "om_root"); got != conv {
-		t.Fatal("reply targeting the conversation's answer must map back to it")
-	}
-	if got := b.busyConvReplyingTo("oc_other", "om_root"); got != nil {
-		t.Fatal("a different chat must not match")
-	}
-	conv.setReplyTarget("")
-	if got := b.busyConvReplyingTo("oc_1", "om_root"); got != nil {
-		t.Fatal("a conversation that stopped answering must not match")
-	}
-}
-
-// TestSteerIntoFallback: steerInto only acts when the policy is steer and the
-// privilege rule allows it; when no fx turn absorbs the text the steered
-// marker is rolled back so the caller can fall through cleanly.
-func TestSteerIntoFallback(t *testing.T) {
-	b, conv, _ := newTestBridge(t)
-	b.steerWait, b.steerPoll = 120*time.Millisecond, 10*time.Millisecond
-
-	msg := &feishu.Message{MessageID: "om_steer", ChatID: "oc_1", ChatType: "p2p", MsgType: "text"}
-	plan := b.planForMessage("oc_1", conv.key, "ou_1", false)
-	if b.steerInto(conv, msg, "补充信息", plan) {
-		t.Fatal("steer must fail without a live fx process")
-	}
-	if steered := conv.takeSteered(); len(steered) != 0 {
-		t.Fatalf("failed steer must not leave markers: %v", steered)
-	}
-}
-
 // TestCrossConvReplyResolvesPending: a reply inside the topic of the message a
 // busy conversation is answering resolves that conversation's pending question
 // instead of opening a fresh topic session.
 func TestCrossConvReplyResolvesPending(t *testing.T) {
 	b, conv, fake := newTestBridge(t)
+	if err := b.store.BindRoute("oc_1", "message", "om_in", conv.key); err != nil {
+		t.Fatal(err)
+	}
 
 	raw := json.RawMessage(`{"questions":[{"question":"选择方案？","options":[{"label":"蓝绿"}]}]}`)
 	resultCh := make(chan string, 1)
@@ -154,7 +102,7 @@ func TestCrossConvReplyResolvesPending(t *testing.T) {
 	}()
 	waitPending(t, b, conv.key)
 
-	// The reply carries the thread root of the message being answered.
+	// The reply carries the persisted root binding of the message being answered.
 	b.handleMessage(&feishu.Message{
 		MessageID: "om_topic_reply", ChatID: "oc_1", ChatType: "p2p",
 		SenderOpenID: "ou_1", MsgType: "text", RootID: "om_in",
@@ -186,6 +134,7 @@ func TestInsertBlockSwitchesToFullCardUpdates(t *testing.T) {
 
 	rep := reply.New(b.feishu, "om_in", conv.key, "run_block", true, false, t.Logf)
 	rep.Start(context.Background())
+	t.Cleanup(func() { rep.Finish(context.Background(), "", card.StatusStopped, "") })
 	conv.activeRep.Store(rep)
 	rep.Append("第一段输出")
 

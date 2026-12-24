@@ -22,6 +22,13 @@ type PromptResult struct {
 	Text       string
 }
 
+// SteerResult reports how fx completed a steering prompt. Delivery is
+// "absorbed" when the running turn consumed it and "dropped" when it did not.
+type SteerResult struct {
+	StopReason string
+	Delivery   string
+}
+
 // Status is a snapshot for /status.
 type Status struct {
 	Workspace string
@@ -79,6 +86,10 @@ type Session struct {
 	FXBin     string
 	Mode      string
 	MCPURL    string
+	// CapabilityPlanKey is persisted beside SessionID. A saved session is loaded
+	// only when its plan fingerprint matches; missing legacy fingerprints are
+	// intentionally treated as untrusted and start a new context.
+	CapabilityPlanKey string
 	// AppName is the fx-lark app that owns this session; it is persisted with
 	// the binding so `fx-lark chat --agent` can route to the owning app.
 	AppName string
@@ -192,7 +203,13 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 
 	conv := s.store.Get(s.Key)
 	if s.sessionID == "" && conv.SessionID != "" {
-		s.sessionID = conv.SessionID
+		if conv.CapabilityPlanKey == s.CapabilityPlanKey && s.CapabilityPlanKey != "" {
+			s.sessionID = conv.SessionID
+		} else {
+			s.logf("saved fx session plan mismatch; starting a new session (%s)", s.Key)
+			_ = s.store.DeleteSession(s.Key)
+			conv.SessionID = ""
+		}
 	}
 	if s.Workspace == "" && conv.Workspace != "" {
 		s.Workspace = conv.Workspace
@@ -269,6 +286,7 @@ func (s *Session) ensureProc(ctx context.Context) (*Proc, error) {
 	// session/new within the same conversation.
 	binding := s.store.Get(s.Key)
 	binding.SessionID = s.sessionID
+	binding.CapabilityPlanKey = s.CapabilityPlanKey
 	binding.Workspace = s.Workspace
 	if s.AppName != "" {
 		binding.App = s.AppName
@@ -473,13 +491,13 @@ func promptBlocks(text string, images []Image, files []File) []any {
 func (s *Session) Cancel() bool {
 	s.turnMu.Lock()
 	turn := s.active
-	sessionID := s.sessionID
 	s.turnMu.Unlock()
 	if turn == nil {
 		return false
 	}
 	s.procMu.Lock()
 	p := s.proc
+	sessionID := s.sessionID
 	s.procMu.Unlock()
 	if p != nil && sessionID != "" {
 		_ = p.Notify("session/cancel", map[string]any{"sessionId": sessionID})
@@ -488,38 +506,45 @@ func (s *Session) Cancel() bool {
 	return true
 }
 
-// Steer forwards input into the running turn as an fx steering prompt
-// (session/prompt with _meta.fx.steer): fx queues it and the turn absorbs the
-// new input at its next step boundary. Images and files ride along as the
-// same ACP blocks a normal prompt uses, so a busy turn can absorb image or
-// file replies too. Fire-and-forget — fx answers the steering request
-// asynchronously, so a short-timeout reply is discarded.
-// Returns false when the session is idle (no running turn to steer).
-func (s *Session) Steer(text string, images []Image, files []File) bool {
+// SteerContext forwards input into the running turn as an fx steering prompt
+// and waits for its final delivery result. The caller owns goroutine lifetime
+// and cancellation; submitted is false only when no active turn/process could
+// accept the request before any write was attempted.
+func (s *Session) SteerContext(ctx context.Context, text string, images []Image, files []File) (result SteerResult, submitted bool, err error) {
 	s.turnMu.Lock()
 	turn := s.active
-	sessionID := s.sessionID
 	s.turnMu.Unlock()
-	if turn == nil || sessionID == "" || strings.TrimSpace(text) == "" {
-		return false
+	if turn == nil || strings.TrimSpace(text) == "" {
+		return SteerResult{}, false, nil
 	}
 	s.procMu.Lock()
 	p := s.proc
+	sessionID := s.sessionID
 	s.procMu.Unlock()
-	if p == nil {
-		return false
+	if p == nil || sessionID == "" {
+		return SteerResult{}, false, nil
 	}
 	blocks := promptBlocks(text, images, files)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = p.Request(ctx, "session/prompt", map[string]any{
-			"sessionId": sessionID,
-			"prompt":    blocks,
-			"_meta":     map[string]any{"fx": map[string]any{"steer": true}},
-		})
-	}()
-	return true
+	raw, submitted, err := p.RequestWithSubmission(ctx, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    blocks,
+		"_meta":     map[string]any{"fx": map[string]any{"steer": true}},
+	})
+	if err != nil {
+		return SteerResult{}, submitted, err
+	}
+	var wire struct {
+		StopReason string `json:"stopReason"`
+		Meta       struct {
+			FX struct {
+				Steering string `json:"steering"`
+			} `json:"fx"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(raw, &wire) != nil {
+		return SteerResult{}, true, errors.New("invalid steering response")
+	}
+	return SteerResult{StopReason: wire.StopReason, Delivery: wire.Meta.FX.Steering}, true, nil
 }
 
 // Reset ends the current fx session and forgets its persisted binding.
@@ -552,39 +577,20 @@ func (s *Session) Reset(ctx context.Context) {
 	s.logf("session reset (%s)", s.Key)
 }
 
-// Reconfigure replaces the capability settings used for the next fx session:
-// policy environment, MCP servers, client system prompt and ask_user MCP URL.
-// With resetSession the live fx acp process, its fx session and the saved
-// binding are discarded so the next prompt starts from an empty context;
-// otherwise only the process is restarted and the fx session (context) is
-// restored from its saved binding. The workspace is preserved either way.
-func (s *Session) Reconfigure(profileAll bool, extraServers []map[string]any, systemPrompt, mcpURL string, extraEnv []string, resetSession bool) {
-	if resetSession {
-		s.Reset(context.Background())
-	} else {
-		s.closeProcOnly("capability plan changed")
-	}
+// ReplaceCapabilityPlan installs capability settings for the next fx process
+// and always discards the old fx session and persisted binding. Capability
+// boundaries must not share model context; workspace and preferred
+// provider/model settings remain on the Session object.
+func (s *Session) ReplaceCapabilityPlan(planKey string, profileAll bool, extraServers []map[string]any, systemPrompt, mcpURL string, extraEnv []string) {
+	s.Reset(context.Background())
 	s.procMu.Lock()
+	s.CapabilityPlanKey = planKey
 	s.ProfileMCPServers = profileAll
 	s.ExtraMCPServers = extraServers
 	s.SystemPrompt = systemPrompt
 	s.MCPURL = mcpURL
 	s.ExtraEnv = extraEnv
 	s.procMu.Unlock()
-}
-
-// closeProcOnly ends the live fx acp process but keeps the fx session id and
-// its saved binding, so the next prompt restores the same context in a new
-// process.
-func (s *Session) closeProcOnly(reason string) {
-	s.procMu.Lock()
-	p := s.proc
-	s.proc = nil
-	s.procMu.Unlock()
-	if p != nil {
-		p.Close()
-		s.logf("fx acp restarted (%s): %s", s.Key, reason)
-	}
 }
 
 // SetWorkspace changes the workspace used for the next fx session.

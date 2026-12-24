@@ -214,6 +214,19 @@ func newTestBridge(t *testing.T) (*Bridge, *conversation, *fakeFeishu) {
 	}
 	conv.feishuMCP.Store(true)
 	conv.setReplyTarget("om_in")
+	actor := newConversationActor(b, conv)
+	actor.active = &activeOperation{
+		token: turnToken{ID: 1}, job: job{kind: jobPrompt, msg: &feishu.Message{MessageID: "om_in"}},
+		ctx: context.Background(), cancel: func() {},
+	}
+	actor.phase = phaseRunning
+	actor.publishSnapshot()
+	conv.actor = actor
+	go actor.run()
+	t.Cleanup(func() {
+		actor.cancel()
+		<-actor.done
+	})
 	b.convs[conv.key] = conv
 	return b, conv, fake
 }
@@ -361,6 +374,19 @@ func TestAskToolTextReplyAndCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("ask tool did not finish")
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		fake.mu.Lock()
+		updates := fake.cardUpdates
+		fake.mu.Unlock()
+		if updates > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("text answer did not patch the question card")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	// Cancel path returns the sentinel.
 	go func() {
@@ -382,9 +408,6 @@ func TestAskToolTextReplyAndCancel(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancel did not finish")
-	}
-	if fake.cardUpdates < 1 {
-		t.Fatalf("text answer should patch the question card; updates=%d", fake.cardUpdates)
 	}
 }
 
@@ -438,6 +461,7 @@ func TestAnsweredQuestionMergedIntoStreamingCard(t *testing.T) {
 	// fake feishu server, tick patches pick up appended text).
 	rep := reply.New(b.feishu, "om_in", conv.key, "run_test", true, false, t.Logf)
 	rep.Start(context.Background())
+	t.Cleanup(func() { rep.Finish(context.Background(), "", card.StatusStopped, "") })
 	conv.activeRep.Store(rep)
 	rep.Append("正在分析部署方案…")
 
@@ -504,52 +528,85 @@ func TestCancelledQuestionCardKept(t *testing.T) {
 	}
 }
 
-// TestSessionGapPromptIgnoresTextMessages: while the session-gap prompt is
-// open, an unrelated text message (e.g. the message the user is forwarding)
-// must not answer it — the prompt only takes its buttons, and the message
-// queues behind the running turn instead of starting a new one. This is the
-// regression behind "it asked about a new session, then started processing
-// before I answered, and the button said the question had ended".
-func TestSessionGapPromptIgnoresTextMessages(t *testing.T) {
+func TestSessionGapActorQueuesTextUntilButton(t *testing.T) {
 	b, conv, _ := newTestBridge(t)
-	conv.setReplyTarget("om_in")
-	conv.feishuMCP.Store(true)
-
-	question := ask.Question{Header: "新会话", Question: "距离上一条消息已超过 30 秒，是否开启新会话？",
-		Options: []ask.Option{{Label: "开启新会话"}, {Label: "继续当前会话"}}}
-	type outcome struct {
-		answer    string
-		cancelled bool
+	gapSec := 1
+	b.cfg.SessionGapAskSec = &gapSec
+	if err := b.store.Set(conv.key, state.Conversation{LastMsgID: "om_old", LastMsgAt: time.Now().Add(-time.Minute).UnixMilli()}); err != nil {
+		t.Fatal(err)
 	}
-	done := make(chan outcome, 1)
-	go func() {
-		answer, cancelled, _ := b.askQuestionCard(context.Background(), pendingKindGap, conv.key, "om_in", question, 0, 1)
-		done <- outcome{answer: answer, cancelled: cancelled}
-	}()
-	p := waitPending(t, b, conv.key)
-	if p.acceptsText() {
-		t.Fatal("the session-gap prompt must not accept text answers")
-	}
-
-	// An unrelated text message arrives while the prompt is open: it must
-	// leave the prompt pending (no fx process is live, so the steer falls
-	// through and the message just queues).
-	b.handleMessage(&feishu.Message{
-		MessageID: "om_unrelated", ChatID: "oc_1", ChatType: "p2p",
-		SenderOpenID: "ou_1", MsgType: "text", Content: `{"text":"顺便看一下这个"}`,
+	actor := newConversationActor(b, conv)
+	conv.actor = actor
+	b.wg.Add(1)
+	go func() { defer b.wg.Done(); actor.run() }()
+	t.Cleanup(func() {
+		b.cancelRoot()
+		b.wg.Wait()
 	})
-	if b.pendingForKey(conv.key) == nil {
-		t.Fatal("a text message resolved the session-gap prompt")
+
+	plan := b.planForMessage(conv.chatID, conv.key, "ou_1", false)
+	first := b.promptJob(&feishu.Message{MessageID: "om_in", ChatID: conv.chatID, ChatType: "p2p", SenderOpenID: "ou_1", MsgType: "text"}, "第一条", plan)
+	if got := actor.submit(context.Background(), first); !got.accepted {
+		t.Fatalf("first admission = %+v", got)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for actor.status().Phase != phaseAwaitingGap && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	snapshot := actor.status()
+	if snapshot.Phase != phaseAwaitingGap || snapshot.GapQID == "" {
+		t.Fatalf("gap snapshot = %+v", snapshot)
 	}
 
-	// The button still answers it.
-	b.handleQuestionCardAction(map[string]any{"action": card.ActionAnswer, "qid": p.qid, "oi": 0}, "ou_1")
-	select {
-	case out := <-done:
-		if out.answer != "开启新会话" || out.cancelled {
-			t.Fatalf("button answer = %+v", out)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("button did not resolve the session-gap prompt")
+	second := b.promptJob(&feishu.Message{MessageID: "om_next", ChatID: conv.chatID, ChatType: "p2p", SenderOpenID: "ou_1", MsgType: "text"}, "顺便看一下这个", plan)
+	if got := actor.submit(context.Background(), second); !got.accepted || got.action != "queued" {
+		t.Fatalf("second admission = %+v", got)
+	}
+	if got := actor.status().Queued; got != 1 {
+		t.Fatalf("queued = %d, want 1", got)
+	}
+	resp := b.handleGapCardAction(map[string]any{"action": card.ActionAnswer, "qid": snapshot.GapQID, "oi": 1}, "ou_other")
+	if resp.Toast == nil || !strings.Contains(resp.Toast.Content, "只有发起者或管理员") {
+		t.Fatalf("other user gap response = %+v", resp)
+	}
+	if actor.status().Phase != phaseAwaitingGap {
+		t.Fatal("unauthorized gap action changed actor state")
+	}
+	resp = b.handleGapCardAction(map[string]any{"action": card.ActionAnswer, "qid": snapshot.GapQID, "oi": 1}, "ou_1")
+	if resp.Toast == nil || !strings.Contains(resp.Toast.Content, "继续当前会话") {
+		t.Fatalf("gap response = %+v", resp)
+	}
+}
+
+func TestSessionGapStopEndsAwaitingTurn(t *testing.T) {
+	b, conv, _ := newTestBridge(t)
+	actor := newConversationActor(b, conv)
+	conv.actor = actor
+	actor.active = &activeOperation{token: turnToken{ID: 1}, job: job{kind: jobPrompt, msg: &feishu.Message{MessageID: "om_in"}}, ctx: context.Background(), cancel: func() {}}
+	actor.gap = &gapState{qid: "gap_stop", token: actor.active.token}
+	actor.phase = phaseAwaitingGap
+	b.registerGap("gap_stop", actor)
+	actor.publishSnapshot()
+	b.wg.Add(1)
+	go func() { defer b.wg.Done(); actor.run() }()
+	t.Cleanup(func() {
+		b.cancelRoot()
+		b.wg.Wait()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if !actor.stop(ctx) {
+		t.Fatal("stop did not reach awaiting gap")
+	}
+	deadline := time.Now().Add(time.Second)
+	for actor.status().Busy && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if snapshot := actor.status(); snapshot.Busy || snapshot.Phase != phaseIdle {
+		t.Fatalf("after stop = %+v", snapshot)
+	}
+	if b.gapActor("gap_stop") != nil {
+		t.Fatal("gap route survived stop")
 	}
 }

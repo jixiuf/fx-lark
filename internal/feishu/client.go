@@ -475,7 +475,12 @@ func (c *Client) reply(ctx context.Context, messageID, msgType, content string, 
 	var resp struct {
 		MessageID string `json:"message_id"`
 	}
-	_ = json.Unmarshal(raw, &resp)
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("parse reply response: %w", err)
+	}
+	if resp.MessageID == "" {
+		return "", fmt.Errorf("reply response missing message_id")
+	}
 	return resp.MessageID, nil
 }
 

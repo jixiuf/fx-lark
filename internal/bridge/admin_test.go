@@ -123,8 +123,7 @@ func TestApplyCapabilitiesSwitchesSession(t *testing.T) {
 		t.Fatal("loopback MCP should stay attached for ask_user")
 	}
 
-	// Switch to admin: policy env cleared, workspace kept, fx context kept
-	// (widening).
+	// Switch to admin: policy env cleared, workspace kept, fx context reset.
 	b.applyCapabilities(conv, b.adminPlan)
 	if !conv.admin.Load() {
 		t.Fatal("conversation should be admin after switch")

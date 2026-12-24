@@ -377,7 +377,7 @@ func TestResetDropsUnsupportedChatModel(t *testing.T) {
 	}
 	conv.sess.SetPreferredModel(bogus)
 
-	if err := b.resetConversationSession(conv); err != nil {
+	if err := b.resetConversationSession(context.Background(), conv); err != nil {
 		t.Fatalf("resetConversationSession: %v", err)
 	}
 	if got := conv.sess.PreferredModel(); got != "" {

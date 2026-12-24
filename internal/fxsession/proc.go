@@ -165,6 +165,10 @@ func (p *Proc) SetOnExit(fn func(error)) {
 	p.stateMu.Unlock()
 }
 
+var errProcClosed = errors.New("fx acp process closed")
+
+// writeLine writes one JSON-RPC frame. errProcClosed means no write was
+// attempted; any other write error may have written a partial/complete frame.
 func (p *Proc) writeLine(v any) error {
 	encoded, err := json.Marshal(v)
 	if err != nil {
@@ -177,7 +181,7 @@ func (p *Proc) writeLine(v any) error {
 	closed := p.closed
 	p.stateMu.Unlock()
 	if closed {
-		return errors.New("fx acp process closed")
+		return errProcClosed
 	}
 	_, err = p.stdin.Write(encoded)
 	if err != nil {
@@ -188,12 +192,20 @@ func (p *Proc) writeLine(v any) error {
 
 // Request sends a JSON-RPC request and waits for its response.
 func (p *Proc) Request(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	raw, _, err := p.RequestWithSubmission(ctx, method, params)
+	return raw, err
+}
+
+// RequestWithSubmission distinguishes requests known not to have been written
+// from requests whose final delivery is unknown. submitted=false is safe to
+// retry; submitted=true must not be retried solely because waiting failed.
+func (p *Proc) RequestWithSubmission(ctx context.Context, method string, params any) (raw json.RawMessage, submitted bool, err error) {
 	id := p.nextID.Add(1)
 	ch := make(chan acpMessage, 1)
 	p.pendMu.Lock()
 	if p.isClosed() {
 		p.pendMu.Unlock()
-		return nil, errors.New("fx acp process closed")
+		return nil, false, errProcClosed
 	}
 	p.pending[id] = ch
 	p.pendMu.Unlock()
@@ -204,26 +216,27 @@ func (p *Proc) Request(ctx context.Context, method string, params any) (json.Raw
 	}()
 
 	p.debugf("acp -> %s (id=%d)", method, id)
-	err := p.writeLine(map[string]any{
+	err = p.writeLine(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"method":  method,
 		"params":  params,
 	})
 	if err != nil {
-		return nil, err
+		return nil, !errors.Is(err, errProcClosed), err
 	}
+	submitted = true
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, submitted, ctx.Err()
 	case msg := <-ch:
 		if msg.Error != nil {
-			return nil, fmt.Errorf("%s: %s (code %d)", method, msg.Error.Message, msg.Error.Code)
+			return nil, submitted, fmt.Errorf("%s: %s (code %d)", method, msg.Error.Message, msg.Error.Code)
 		}
 		if len(msg.Result) == 0 {
-			return json.RawMessage("{}"), nil
+			return json.RawMessage("{}"), submitted, nil
 		}
-		return msg.Result, nil
+		return msg.Result, submitted, nil
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"fx-lark/internal/bypass"
 	"fx-lark/internal/card"
 	"fx-lark/internal/mcphttp"
+	"fx-lark/internal/routing"
 )
 
 type questionOutcome struct {
@@ -26,10 +27,6 @@ type questionOutcome struct {
 const (
 	pendingKindAsk    = "ask"
 	pendingKindBypass = "bypass"
-	// pendingKindGap is the session-gap prompt. It only accepts card buttons:
-	// an unrelated text message arriving while the prompt is open (e.g. the
-	// message the user is forwarding) must not answer it.
-	pendingKindGap = "gap"
 )
 
 // Fixed bypass approval card options.
@@ -45,7 +42,7 @@ type pendingQuestion struct {
 	qi       int
 	total    int
 	question ask.Question
-	kind     string // pendingKindAsk, pendingKindBypass or pendingKindGap
+	kind     string // pendingKindAsk or pendingKindBypass
 
 	// Bypass request metadata; only set when kind == pendingKindBypass.
 	restriction string
@@ -59,8 +56,11 @@ type pendingQuestion struct {
 	resolved bool
 	// answeredBy is the open_id of whoever resolved the question (card
 	// operator or text-reply sender); empty when nobody answered.
-	answeredBy string
-	ch         chan questionOutcome
+	answeredBy     string
+	finalAnswer    string
+	finalNote      string
+	finalCancelled bool
+	ch             chan questionOutcome
 }
 
 func (b *Bridge) ensureQuestionServer() (*mcphttp.Server, error) {
@@ -106,9 +106,8 @@ func (b *Bridge) lookupPending(qid string) *pendingQuestion {
 }
 
 // acceptsText reports whether a plain text message may answer this pending
-// question: ask_user questions yes, button-only prompts (session gap) no —
-// an unrelated message arriving while such a prompt is open must queue
-// behind it instead of silently choosing an option.
+// question. ask_user questions do; bypass approvals require an administrator
+// action.
 func (p *pendingQuestion) acceptsText() bool {
 	return p.kind == pendingKindAsk
 }
@@ -161,11 +160,8 @@ func (b *Bridge) handleAskTool(ctx context.Context, key string, rawArgs json.Raw
 }
 
 // askQuestionCard renders one question card and waits for a button click,
-// multi-select submit, or — for pendingKindAsk only — a text reply from the
-// conversation; the session-gap prompt (pendingKindGap) is answered by its
-// buttons alone. cancelled is true when the card was cancelled or the wait
-// timed out. The MCP tool adds the feishuMCP capability gate on top;
-// internal callers (session-gap prompt) may ask without it.
+// multi-select submit, or a text reply from the conversation. cancelled is
+// true when the card was cancelled or the wait timed out.
 func (b *Bridge) askQuestionCard(ctx context.Context, kind, key, replyTo string, q ask.Question, qi, total int) (answer string, cancelled bool, err error) {
 	p := &pendingQuestion{
 		qid:      mcphttp.RandomToken(),
@@ -177,7 +173,11 @@ func (b *Bridge) askQuestionCard(ctx context.Context, kind, key, replyTo string,
 		selected: make(map[int]bool),
 		ch:       make(chan questionOutcome, 1),
 	}
-	if err := b.registerPending(p); err != nil {
+	conv := b.lookupConversation(key)
+	if conv == nil || conv.actor == nil {
+		return "", false, fmt.Errorf("conversation not ready")
+	}
+	if err := conv.actor.registerQuestion(ctx, p); err != nil {
 		return "", false, err
 	}
 	if err := b.sendQuestionCard(ctx, replyTo, p); err != nil {
@@ -259,7 +259,10 @@ func (b *Bridge) handleBypassRequest(ctx context.Context, key string, rawArgs js
 		selected:    make(map[int]bool),
 		ch:          make(chan questionOutcome, 1),
 	}
-	if err := b.registerPending(p); err != nil {
+	if conv.actor == nil {
+		return "", fmt.Errorf("conversation not ready")
+	}
+	if err := conv.actor.registerQuestion(ctx, p); err != nil {
 		return "", err
 	}
 	if err := b.sendQuestionCard(ctx, replyTo, p); err != nil {
@@ -354,7 +357,29 @@ func (b *Bridge) sendQuestionCard(ctx context.Context, replyTo string, p *pendin
 	}
 	p.mu.Lock()
 	p.cardID = messageID
+	resolved := p.resolved
+	answer := p.finalAnswer
+	note := p.finalNote
+	cancelled := p.finalCancelled
 	p.mu.Unlock()
+	if conv := b.lookupConversation(p.key); conv != nil {
+		if err := b.router.Bind(routing.ConversationID(p.key), routing.Surface{ChatID: conv.chatID, MessageID: messageID}); err != nil {
+			b.logger.Printf("[%s] persist question surface failed: %v", p.key, err)
+		}
+	}
+	if resolved {
+		// Stop/cancel may resolve the question while Feishu is still sending the
+		// card. Finalize the late card immediately so it cannot remain actionable
+		// after its qid has left the registry.
+		status := card.QuestionAnswered
+		if cancelled {
+			status = card.QuestionCancelled
+		}
+		finalCard := b.buildQuestionCard(p, status, answer, note)
+		if err := b.updateQuestionCard(p, finalCard); err != nil {
+			b.logger.Printf("[%s] finalize late question card failed: %v", p.key, err)
+		}
+	}
 	return nil
 }
 
@@ -417,6 +442,9 @@ func (b *Bridge) resolvePendingWithCard(p *pendingQuestion, answer string, cance
 	}
 	p.resolved = true
 	p.answeredBy = answeredBy
+	p.finalAnswer = answer
+	p.finalNote = note
+	p.finalCancelled = cancelled
 	p.mu.Unlock()
 
 	b.unregisterPending(p)

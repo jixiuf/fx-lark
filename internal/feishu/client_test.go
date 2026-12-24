@@ -146,6 +146,25 @@ func TestSendMessage(t *testing.T) {
 	}
 }
 
+func TestReplyRequiresMessageID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "tenant_access_token": "tok", "expire": 7200})
+		case "/open-apis/im/v1/messages/om_in/reply":
+			io_WriteJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{}})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient("app", "secret", srv.URL)
+	if _, err := c.Reply(context.Background(), "om_in", "text", `{"text":"hi"}`); err == nil || !strings.Contains(err.Error(), "missing message_id") {
+		t.Fatalf("Reply error = %v, want missing message_id", err)
+	}
+}
+
 func TestReplyInThreadSendsFlag(t *testing.T) {
 	var body map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

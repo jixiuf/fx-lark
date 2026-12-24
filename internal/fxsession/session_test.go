@@ -87,6 +87,7 @@ func TestConnectCreatesAndResetsSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess := New("p2p:ou_test", workspace, fxBin, "auto", store, t.Logf, t.Logf)
+	sess.CapabilityPlanKey = "restricted-plan"
 	defer sess.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -114,6 +115,41 @@ func TestConnectCreatesAndResetsSession(t *testing.T) {
 	}
 	if sess.Status().SessionID == "" {
 		t.Fatal("expected a new session id after Reset")
+	}
+}
+
+func TestConnectRejectsSavedSessionFromDifferentCapabilityPlan(t *testing.T) {
+	fxBin, err := exec.LookPath("fx")
+	if err != nil {
+		t.Skip("fx binary not in PATH")
+	}
+	workspace := t.TempDir()
+	store, err := state.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	first := New("p2p:ou_plan", workspace, fxBin, "auto", store, t.Logf, t.Logf)
+	first.CapabilityPlanKey = "admin-plan"
+	if err := first.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	adminSession := first.Status().SessionID
+	first.Close()
+
+	second := New("p2p:ou_plan", workspace, fxBin, "auto", store, t.Logf, t.Logf)
+	second.CapabilityPlanKey = "restricted-plan"
+	defer second.Close()
+	if err := second.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := second.Status().SessionID; got == "" || got == adminSession {
+		t.Fatalf("session after plan change = %q, old admin session = %q", got, adminSession)
+	}
+	if got := store.Get("p2p:ou_plan").CapabilityPlanKey; got != "restricted-plan" {
+		t.Fatalf("saved plan key = %q", got)
 	}
 }
 

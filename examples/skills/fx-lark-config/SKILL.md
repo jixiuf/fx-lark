@@ -177,7 +177,7 @@ cd <运行 fx-lark serve 的工作区> && fx hook trust
 - Agent 在策略拒绝后调用 loopback MCP 的 `request_bypass`（参数 `restriction`: all/skills/tools/paths/domains/commands，`scope`: topic/group，`reason`），桥接发审批卡片。
 - 仅管理员（`admins` 列表中的 open_id，来自卡片回调的 Operator.OpenID 或文本回复发送者）点「允许」才生效；可选「允许（仅请求者）」/「允许（所有人）」/「拒绝」。
 - `scope=topic` 只记录在内存中（当前话题会话，重启失效）；`scope=group` 追加写入 `~/.fx-lark/bypasses.toml`（`[[grant]]` 条目：chat_id/type/open_id/reason/approved_by/created_at），重启仍生效，可手动编辑或删除。
-- 授权按消息发送者生效（open_id 匹配 grant 的 open_id，空 = 所有人），从下一条消息开始应用；放宽时保留 fx 会话上下文（只换进程环境），收紧时清空上下文。
+- 授权按消息发送者生效（open_id 匹配 grant 的 open_id，空 = 所有人），从下一条消息开始应用；任何能力计划变化都会重建 fx 会话并清空上下文，避免不同权限计划共享历史。
 - `ask_user` / `request_bypass` 不受工具策略与 skills 过滤拦截；`mcp = "none"` 的群 `ask_user` 不可用但 `request_bypass` 可用。
 - 未配置 `admins` 时 `request_bypass` 返回错误（无人可批准）。
 

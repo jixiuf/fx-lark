@@ -11,9 +11,10 @@ import (
 
 // Conversation is the persisted per-conversation binding.
 type Conversation struct {
-	SessionID   string `json:"sessionId,omitempty"`
-	Workspace   string `json:"workspace,omitempty"`
-	TopicRootID string `json:"topicRootId,omitempty"`
+	SessionID         string `json:"sessionId,omitempty"`
+	CapabilityPlanKey string `json:"capabilityPlanKey,omitempty"`
+	Workspace         string `json:"workspace,omitempty"`
+	TopicRootID       string `json:"topicRootId,omitempty"`
 	// LastMsgID / LastMsgAt record the last message processed in the
 	// conversation: the missed-context catch-up window for topic sessions
 	// starts after it, and the shared-session gap prompt measures the idle
@@ -24,8 +25,17 @@ type Conversation struct {
 	UpdatedAt int64  `json:"updatedAt,omitempty"`
 }
 
+// RouteBinding connects one external message surface to a conversation. Route
+// data lives beside, rather than inside, conversations so deleting or replacing
+// an fx session does not lose the surface history needed to route later quotes.
+type RouteBinding struct {
+	ConversationID string `json:"conversationId"`
+	UpdatedAt      int64  `json:"updatedAt,omitempty"`
+}
+
 type fileState struct {
-	Conversations map[string]Conversation `json:"conversations"`
+	Conversations map[string]Conversation            `json:"conversations"`
+	Routes        map[string]map[string]RouteBinding `json:"routes,omitempty"`
 }
 
 // Store keeps conversation -> fx session bindings on disk.
@@ -38,7 +48,10 @@ type Store struct {
 func Open(path string) (*Store, error) {
 	s := &Store{
 		path: path,
-		data: fileState{Conversations: map[string]Conversation{}},
+		data: fileState{
+			Conversations: map[string]Conversation{},
+			Routes:        map[string]map[string]RouteBinding{},
+		},
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -55,6 +68,9 @@ func Open(path string) (*Store, error) {
 	}
 	if s.data.Conversations == nil {
 		s.data.Conversations = map[string]Conversation{}
+	}
+	if s.data.Routes == nil {
+		s.data.Routes = map[string]map[string]RouteBinding{}
 	}
 	return s, nil
 }
@@ -125,6 +141,48 @@ func (s *Store) MarkLastMessage(key, messageID string) error {
 	err := s.saveLocked()
 	s.mu.Unlock()
 	return err
+}
+
+// ResolveRoute returns the conversation bound to one chat-local typed surface id.
+func (s *Store) ResolveRoute(chatID, kind, id string) (conversationID string, ok bool) {
+	if chatID == "" || kind == "" || id == "" {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	binding, ok := s.data.Routes[chatID][routeKey(kind, id)]
+	return binding.ConversationID, ok && binding.ConversationID != ""
+}
+
+// BindRoute persists one chat-local typed surface id -> conversation association.
+func (s *Store) BindRoute(chatID, kind, id, conversationID string) error {
+	if chatID == "" {
+		return errors.New("empty route chat id")
+	}
+	if kind == "" {
+		return errors.New("empty route kind")
+	}
+	if id == "" {
+		return errors.New("empty route id")
+	}
+	if conversationID == "" {
+		return errors.New("empty route conversation id")
+	}
+	s.mu.Lock()
+	if s.data.Routes[chatID] == nil {
+		s.data.Routes[chatID] = map[string]RouteBinding{}
+	}
+	s.data.Routes[chatID][routeKey(kind, id)] = RouteBinding{
+		ConversationID: conversationID,
+		UpdatedAt:      time.Now().UnixMilli(),
+	}
+	err := s.saveLocked()
+	s.mu.Unlock()
+	return err
+}
+
+func routeKey(kind, id string) string {
+	return kind + ":" + id
 }
 
 func (s *Store) saveLocked() error {
