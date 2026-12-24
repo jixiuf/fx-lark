@@ -32,6 +32,43 @@ func TestBarrierDiscardsLateDroppedSteer(t *testing.T) {
 	}
 }
 
+// TestStaleDroppedSteerRequeues: the production loss regression. fx reports a
+// steer dropped when its turn ended before absorbing it; that response arrives
+// after the actor has already started the NEXT turn, so the steer's stale token
+// must still requeue the message instead of silently dropping it.
+func TestStaleDroppedSteerRequeues(t *testing.T) {
+	b, conv, _ := newTestBridge(t)
+	actor := newConversationActor(b, conv)
+	conv.actor = actor
+	next := &activeOperation{
+		token: turnToken{ID: 2}, job: job{kind: jobPrompt, msg: &feishu.Message{MessageID: "om_next_turn"}},
+		ctx: context.Background(), cancel: func() {},
+	}
+	actor.active = next
+	actor.phase = phaseRunning
+	actor.publishSnapshot()
+	b.wg.Add(1)
+	go func() { defer b.wg.Done(); actor.run() }()
+	t.Cleanup(func() { b.cancelRoot(); b.wg.Wait() })
+
+	// A steer belonging to the previous turn (token ID 1) reports "dropped".
+	actor.emit(actorEvent{
+		kind: eventSteerDone, token: turnToken{ID: 1},
+		job:    job{kind: jobPrompt, msg: &feishu.Message{MessageID: "om_lost_why"}},
+		result: fxsession.SteerResult{Delivery: "dropped"},
+	})
+	deadline := time.Now().Add(time.Second)
+	for {
+		if actor.status().Queued > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("stale dropped steer was not requeued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestStoppingActorRejectsLateQuestionRegistration(t *testing.T) {
 	b, conv, _ := newTestBridge(t)
 	actor := newConversationActor(b, conv)

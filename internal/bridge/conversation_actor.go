@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -650,6 +651,30 @@ func (a *conversationActor) handleEvent(event actorEvent) {
 		a.finishActive()
 	case eventSteerDone:
 		if a.active == nil || event.token != a.active.token {
+			// The steer belongs to a turn that already finished. fx may still
+			// report it dropped (the turn ended before absorbing it) — dropping
+			// the message here would silently lose user input. Re-queue it as a
+			// normal prompt unless it was genuinely absorbed or discarded by a
+			// barrier.
+			if a.active != nil && !a.active.discardSteers &&
+				event.err == nil && event.result.Delivery != "dropped" {
+				a.bridge.debugf("stale steer result ignored key=%s turn=%d epoch=%d", a.conv.key, event.token.ID, event.token.SessionEpoch)
+				return
+			}
+			if a.active != nil && a.active.discardSteers {
+				a.bridge.debugf("stale steer result discarded key=%s turn=%d epoch=%d", a.conv.key, event.token.ID, event.token.SessionEpoch)
+				return
+			}
+			if event.err == nil && event.result.Delivery == "dropped" || event.err != nil {
+				if len(a.queue) < maxQueuedOperations {
+					a.queue = append(a.queue, event.job)
+					a.publishSnapshot()
+					a.bridge.logger.Printf("[%s] stale steer requeued for %s (delivery=%q err=%v)", a.conv.key, event.job.msg.MessageID, event.result.Delivery, event.err)
+					return
+				}
+				a.bridge.replyText(event.job.msg.MessageID, "消息排队已满，请稍后再试。")
+				return
+			}
 			a.bridge.debugf("stale steer result ignored key=%s turn=%d epoch=%d", a.conv.key, event.token.ID, event.token.SessionEpoch)
 			return
 		}
@@ -668,7 +693,10 @@ func (a *conversationActor) handleEvent(event actorEvent) {
 		}
 		if event.err == nil && event.result.Delivery != "dropped" {
 			a.bridge.reactMessage(event.job.msg.MessageID, "DONE")
-		} else if event.result.Delivery == "dropped" || event.err == errSteerNotSubmitted {
+		} else if event.result.Delivery == "dropped" || event.err == errSteerNotSubmitted || errors.Is(event.err, context.Canceled) {
+			// fx rejected the steer before absorbing it (or never received it),
+			// so the message was NOT consumed by the turn: queue it as a normal
+			// prompt instead of asking the user to retype it.
 			if len(a.queue) < maxQueuedOperations {
 				a.queue = append(a.queue, event.job)
 				a.publishSnapshot()
