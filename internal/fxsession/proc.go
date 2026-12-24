@@ -200,6 +200,13 @@ func (p *Proc) Request(ctx context.Context, method string, params any) (json.Raw
 // from requests whose final delivery is unknown. submitted=false is safe to
 // retry; submitted=true must not be retried solely because waiting failed.
 func (p *Proc) RequestWithSubmission(ctx context.Context, method string, params any) (raw json.RawMessage, submitted bool, err error) {
+	// Check cancellation before anything is sent: a cancelled steer must never
+	// join a turn the actor has already discarded.
+	select {
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	default:
+	}
 	id := p.nextID.Add(1)
 	ch := make(chan acpMessage, 1)
 	p.pendMu.Lock()
@@ -228,6 +235,7 @@ func (p *Proc) RequestWithSubmission(ctx context.Context, method string, params 
 	submitted = true
 	select {
 	case <-ctx.Done():
+		// The frame is already out; delivery is unknown, not retryable.
 		return nil, submitted, ctx.Err()
 	case msg := <-ch:
 		if msg.Error != nil {

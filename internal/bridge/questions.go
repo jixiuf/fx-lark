@@ -453,11 +453,23 @@ func (b *Bridge) resolvePendingWithCard(p *pendingQuestion, answer string, cance
 		status = card.QuestionCancelled
 	}
 	finalCard := b.buildQuestionCard(p, status, answer, note)
+	p.mu.Lock()
+	cardSent := p.cardID != ""
+	p.mu.Unlock()
 	if answer != "" && !cancelled && p.kind == pendingKindAsk {
 		// Record the Q&A on the running turn's streaming card BEFORE waking
 		// the tool call, so the record stays above the agent's continued
-		// output, then remove the question card.
+		// output. The question card is removed afterwards (or finalized by
+		// sendQuestionCard if it is still being sent).
 		b.recordAnsweredQuestion(p, answer)
+	}
+	if cardSent {
+		if cancelled {
+			// Keep cancelled cards: nothing was answered, so nothing to merge.
+			b.resolveQuestionCard(p, false)
+		} else {
+			b.resolveQuestionCard(p, true)
+		}
 	}
 	select {
 	case p.ch <- questionOutcome{answer: answer, cancelled: cancelled}:
@@ -516,8 +528,9 @@ func questionRecord(q ask.Question, answer string) (note, body string) {
 // recordAnsweredQuestion pins the answered question onto the streaming card
 // the user is watching and deletes the separate question card. The block runs
 // before the tool call wakes so the record stays above the agent's continued
-// output; the delete runs asynchronously so card callbacks return promptly,
-// and when it fails the question card simply stays in its answered state.
+// output. The delete runs asynchronously so card callbacks return promptly;
+// when the card has not finished sending yet, resolveQuestionCard finalizes it
+// once the send completes instead.
 func (b *Bridge) recordAnsweredQuestion(p *pendingQuestion, answer string) {
 	conv := b.lookupConversation(p.key)
 	if conv == nil {
@@ -531,19 +544,31 @@ func (b *Bridge) recordAnsweredQuestion(p *pendingQuestion, answer string) {
 			Size: "heading-2",
 		})
 	}
+}
+
+// resolveQuestionCard finalizes one resolved question's card exactly once.
+// It covers two orderings: card already sent (patch or delete), and card still
+// being sent (sendQuestionCard observes resolved and calls this).
+func (b *Bridge) resolveQuestionCard(p *pendingQuestion, deleteCard bool) {
 	p.mu.Lock()
 	messageID := p.cardID
 	p.mu.Unlock()
 	if messageID == "" {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := b.feishu.DeleteMessage(ctx, messageID); err != nil {
-			b.logger.Printf("[%s] delete answered question card failed: %v", p.key, err)
-		}
-	}()
+	if deleteCard {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := b.feishu.DeleteMessage(ctx, messageID); err != nil {
+				b.logger.Printf("[%s] delete answered question card failed: %v", p.key, err)
+			}
+		}()
+		return
+	}
+	if err := b.updateQuestionCard(p, b.buildQuestionCard(p, card.QuestionAnswered, p.finalAnswer, p.finalNote)); err != nil {
+		b.logger.Printf("[%s] finalize late question card failed: %v", p.key, err)
+	}
 }
 
 func (b *Bridge) resolvePending(p *pendingQuestion, answer string, cancelled bool, note string, answeredBy string) bool {

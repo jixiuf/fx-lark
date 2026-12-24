@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"fx-lark/internal/ask"
+	"fx-lark/internal/card"
 	"fx-lark/internal/feishu"
 	"fx-lark/internal/fxsession"
+	"fx-lark/internal/reply"
 )
 
 func TestBarrierDiscardsLateDroppedSteer(t *testing.T) {
@@ -79,5 +81,76 @@ func TestReplyTextAutoBindsCreatedTopicSurface(t *testing.T) {
 	b.replyTextAuto(context.Background(), msg, "已切换")
 	if got, ok := b.store.ResolveRoute("oc_1", "message", "om_out_1"); !ok || got != "p2p:ou_1:thread:om_command" {
 		t.Fatalf("command reply route = %q, %v", got, ok)
+	}
+}
+
+// TestCancelledPendingQuestionCardIsKeptNotDeleted: cancelling a question that
+// already has a card must patch it to the cancelled state, never delete it —
+// the card carries no answer to merge and a deleted card leaves the user
+// without any record of the cancelled prompt.
+func TestCancelledPendingQuestionCardIsKeptNotDeleted(t *testing.T) {
+	b, _, fake := newTestBridge(t)
+	p := &pendingQuestion{
+		qid: "cancel_card", key: "p2p:ou_1",
+		question: ask.Question{Question: "选择？", Options: []ask.Option{{Label: "A"}}},
+		kind:     pendingKindAsk, selected: map[int]bool{}, ch: make(chan questionOutcome, 1),
+	}
+	if err := b.sendQuestionCard(context.Background(), "om_in", p); err != nil {
+		t.Fatal(err)
+	}
+	if !b.resolvePending(p, "", true, "已停止", "") {
+		t.Fatal("resolvePending failed")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		fake.mu.Lock()
+		body := cardJSONString(fake.lastCard)
+		deleted := append([]string(nil), fake.deletes...)
+		fake.mu.Unlock()
+		if len(deleted) > 0 {
+			t.Fatalf("cancelled card was deleted: %v", deleted)
+		}
+		if strings.Contains(body, "已取消") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cancelled card was not patched: %s", body)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestAnsweredPendingQuestionCardIsDeleted: answering a question that already
+// has a card must delete it after merging the Q&A into the streaming card.
+func TestAnsweredPendingQuestionCardIsDeleted(t *testing.T) {
+	b, conv, fake := newTestBridge(t)
+	rep := reply.New(b.feishu, "om_in", conv.key, "run_del", true, false, t.Logf)
+	rep.Start(context.Background())
+	t.Cleanup(func() { rep.Finish(context.Background(), "", card.StatusStopped, "") })
+	conv.activeRep.Store(rep)
+
+	p := &pendingQuestion{
+		qid: "answer_card", key: conv.key,
+		question: ask.Question{Question: "选择？", Options: []ask.Option{{Label: "A"}}},
+		kind:     pendingKindAsk, selected: map[int]bool{}, ch: make(chan questionOutcome, 1),
+	}
+	if err := b.sendQuestionCard(context.Background(), "om_in", p); err != nil {
+		t.Fatal(err)
+	}
+	if !b.resolvePending(p, "A", false, "", "ou_1") {
+		t.Fatal("resolvePending failed")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		fake.mu.Lock()
+		deleted := append([]string(nil), fake.deletes...)
+		fake.mu.Unlock()
+		if len(deleted) > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("answered card was not deleted")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
